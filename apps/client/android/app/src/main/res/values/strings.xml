@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">Polyglot Intel</string>
-    <string name="title_activity_main">Polyglot Intel</string>
+    <string name="app_name">语读</string>
+    <string name="title_activity_main">语读</string>
     <string name="package_name">com.polyglot.intel</string>
     <string name="custom_url_scheme">com.polyglot.intel</string>
 </resources>
