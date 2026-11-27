@@ -1,0 +1,2170 @@
+"""Database client abstraction, LiveSupabaseStore, and SQLite OfflineSupabaseStore (F05)."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Any, Iterator, Sequence
+import uuid
+
+from config import DEFAULT_USER_ID, UserCognitiveProfile, WorkerSettings, get_settings
+from schemas import (
+    CommuteFlagRow,
+    ConceptLedgerRow,
+    DossierRow,
+    LexicalLedgerRow,
+    PulseSummaryZh,
+    SourceSubscriptionRow,
+    StudyArticleRow,
+    ThesisCardRow,
+    UserProfileRow,
+)
+
+try:
+    from supabase import ClientOptions, create_client as create_supabase_sdk_client
+except ImportError:  # pragma: no cover - optional in stripped environments
+    ClientOptions = None  # type: ignore[assignment]
+    create_supabase_sdk_client = None  # type: ignore[assignment]
+
+
+_UTC_FMT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
+def normalize_utc_dt(value: datetime | str | None) -> datetime | None:
+    """Parse or convert a datetime/ISO string into a timezone-aware UTC datetime."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.endswith("Z"):
+            raw = f"{raw[:-1]}+00:00"
+        dt = datetime.fromisoformat(raw)
+    elif isinstance(value, datetime):
+        dt = value
+    else:
+        raise TypeError(f"Expected datetime, str, or None, got {type(value)!r}")
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def normalize_utc_iso(value: datetime | str | None) -> str | None:
+    """Format a datetime/ISO string as fixed-width UTC YYYY-MM-DDTHH:MM:SS.ffffffZ."""
+    dt = normalize_utc_dt(value)
+    if dt is None:
+        return None
+    return dt.strftime(_UTC_FMT)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _json_loads(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return default
+        return json.loads(stripped)
+    return default
+
+
+def _deterministic_flag_id(user_id: str, event_id: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_OID, f"{user_id}:commute_flag:{event_id}"))
+
+
+class DatabaseStore(ABC):
+    """Abstract repository covering all 8 Supabase tables, metabolism RPC, and event dedup."""
+
+    # --- 1. user_profiles ---
+    @abstractmethod
+    def get_user_profile(self, user_id: str) -> UserProfileRow | None: ...
+
+    @abstractmethod
+    def upsert_user_profile(self, row: UserProfileRow) -> UserProfileRow: ...
+
+    def ensure_default_profile(
+        self, profile: UserCognitiveProfile | None = None
+    ) -> UserProfileRow:
+        prof = profile or UserCognitiveProfile()
+        existing = self.get_user_profile(prof.user_id)
+        if existing is not None:
+            return existing
+        row = UserProfileRow(**prof.to_db_row())
+        return self.upsert_user_profile(row)
+
+    def update_lang_profile(
+        self,
+        user_id: str,
+        *,
+        unlocked_kana: Sequence[str] | None = None,
+        unlocked_phonemes: Sequence[str] | None = None,
+        vocab_mastered_delta: dict[str, int] | None = None,
+    ) -> UserProfileRow:
+        profile = self.get_user_profile(user_id)
+        if profile is None:
+            profile = self.ensure_default_profile(UserCognitiveProfile(user_id=user_id))
+        lang_profile = dict(profile.lang_profile)
+        if unlocked_kana:
+            ja = dict(lang_profile.get("ja", {}))
+            merged = list(dict.fromkeys([*ja.get("unlocked_kana", []), *unlocked_kana]))
+            ja["unlocked_kana"] = merged
+            lang_profile["ja"] = ja
+        if unlocked_phonemes:
+            de = dict(lang_profile.get("de", {}))
+            merged = list(
+                dict.fromkeys([*de.get("unlocked_phonemes", []), *unlocked_phonemes])
+            )
+            de["unlocked_phonemes"] = merged
+            lang_profile["de"] = de
+        if vocab_mastered_delta:
+            for lang, delta in vocab_mastered_delta.items():
+                if lang in ("ja", "de"):
+                    section = dict(lang_profile.get(lang, {}))
+                    section["vocab_mastered"] = max(
+                        0, int(section.get("vocab_mastered", 0)) + int(delta)
+                    )
+                    lang_profile[lang] = section
+        updated = profile.model_copy(
+            update={"lang_profile": lang_profile, "updated_at": _utc_now()}
+        )
+        return self.upsert_user_profile(updated)
+
+    # --- 2. source_subscriptions ---
+    @abstractmethod
+    def upsert_source_subscription(
+        self, row: SourceSubscriptionRow
+    ) -> SourceSubscriptionRow: ...
+
+    @abstractmethod
+    def list_source_subscriptions(
+        self,
+        user_id: str,
+        *,
+        active_only: bool = True,
+        lang: str | None = None,
+        domain: str | None = None,
+    ) -> list[SourceSubscriptionRow]: ...
+
+    # --- 3. study_articles ---
+    @abstractmethod
+    def upsert_article(self, row: StudyArticleRow) -> StudyArticleRow: ...
+
+    @abstractmethod
+    def get_article(self, article_id: str, user_id: str) -> StudyArticleRow | None: ...
+
+    @abstractmethod
+    def find_article_by_url(
+        self, user_id: str, original_url: str
+    ) -> StudyArticleRow | None: ...
+
+    @abstractmethod
+    def list_articles(
+        self,
+        user_id: str,
+        *,
+        funnel_stage: str | None = None,
+        funnel_stages: Sequence[str] | None = None,
+        read_status: str | None = None,
+        cluster_id: str | None = None,
+        limit: int = 50,
+    ) -> list[StudyArticleRow]: ...
+
+    @abstractmethod
+    def update_article(
+        self, article_id: str, user_id: str, patch: dict[str, Any]
+    ) -> StudyArticleRow: ...
+
+    @abstractmethod
+    def delete_article(self, article_id: str, user_id: str) -> bool: ...
+
+    @abstractmethod
+    def metabolize_expired_articles(
+        self, target_user: str, *, now: datetime | None = None
+    ) -> list[tuple[str, str | None]]: ...
+
+    # --- 4. lexical_ledger ---
+    @abstractmethod
+    def get_lexical_entry(
+        self, user_id: str, lang: str, lemma: str
+    ) -> LexicalLedgerRow | None: ...
+
+    @abstractmethod
+    def upsert_lexical_entry(self, row: LexicalLedgerRow) -> LexicalLedgerRow: ...
+
+    @abstractmethod
+    def list_lexical_entries(
+        self,
+        user_id: str,
+        *,
+        lang: str | None = None,
+        max_tier: int | None = None,
+    ) -> list[LexicalLedgerRow]: ...
+
+    @abstractmethod
+    def list_due_lexical_entries(
+        self,
+        user_id: str,
+        *,
+        before: datetime | None = None,
+        lang: str | None = None,
+        limit: int = 50,
+    ) -> list[LexicalLedgerRow]: ...
+
+    # --- 5. concept_ledger ---
+    @abstractmethod
+    def get_concept(
+        self, user_id: str, canonical_key: str
+    ) -> ConceptLedgerRow | None: ...
+
+    @abstractmethod
+    def upsert_concept(self, row: ConceptLedgerRow) -> ConceptLedgerRow: ...
+
+    @abstractmethod
+    def list_concepts(
+        self, user_id: str, *, domain: str | None = None
+    ) -> list[ConceptLedgerRow]: ...
+
+    # --- 6. commute_flags ---
+    @abstractmethod
+    def create_commute_flag(
+        self, row: CommuteFlagRow, *, event_id: str | None = None
+    ) -> tuple[CommuteFlagRow, bool]: ...
+
+    @abstractmethod
+    def get_commute_flag(
+        self, flag_id: str, user_id: str
+    ) -> CommuteFlagRow | None: ...
+
+    @abstractmethod
+    def list_commute_flags(
+        self,
+        user_id: str,
+        *,
+        inbox_status: str | None = None,
+        limit: int = 100,
+    ) -> list[CommuteFlagRow]: ...
+
+    @abstractmethod
+    def update_commute_flag(
+        self, flag_id: str, user_id: str, patch: dict[str, Any]
+    ) -> CommuteFlagRow: ...
+
+    # --- 7. dossiers ---
+    @abstractmethod
+    def get_dossier(self, dossier_id: str, user_id: str) -> DossierRow | None: ...
+
+    @abstractmethod
+    def get_dossier_by_slug(self, user_id: str, slug: str) -> DossierRow | None: ...
+
+    @abstractmethod
+    def upsert_dossier(self, row: DossierRow) -> DossierRow: ...
+
+    @abstractmethod
+    def list_dossiers(
+        self, user_id: str, *, domain: str | None = None
+    ) -> list[DossierRow]: ...
+
+    # --- 8. thesis_cards ---
+    @abstractmethod
+    def upsert_thesis_card(self, row: ThesisCardRow) -> ThesisCardRow: ...
+
+    @abstractmethod
+    def get_thesis_card(self, card_id: str, user_id: str) -> ThesisCardRow | None: ...
+
+    @abstractmethod
+    def list_thesis_cards(
+        self, user_id: str, *, dossier_id: str | None = None
+    ) -> list[ThesisCardRow]: ...
+
+    @abstractmethod
+    def update_thesis_card(
+        self, card_id: str, user_id: str, patch: dict[str, Any]
+    ) -> ThesisCardRow: ...
+
+    # --- Idempotent event deduplication ---
+    @abstractmethod
+    def has_processed_event(self, user_id: str, event_id: str) -> bool: ...
+
+    @abstractmethod
+    def record_processed_event(
+        self,
+        user_id: str,
+        event_id: str,
+        *,
+        kind: str,
+        result: dict[str, Any] | None = None,
+    ) -> bool: ...
+
+    @contextmanager
+    def event_guard(self, user_id: str) -> Iterator[None]:
+        """Serialize per-user event check/apply/record transitions."""
+        del user_id
+        yield
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Provide an atomic transaction boundary when supported by the store."""
+        yield
+
+    def claim_processed_event(
+        self, user_id: str, event_id: str, *, kind: str
+    ) -> bool:
+        """Atomically claim an event_id before applying side effects."""
+        return self.record_processed_event(user_id, event_id, kind=kind, result=None)
+
+    def finalize_processed_event(
+        self,
+        user_id: str,
+        event_id: str,
+        *,
+        kind: str,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist final event result metadata after applying side effects."""
+        self.record_processed_event(user_id, event_id, kind=kind, result=result)
+
+    def release_processed_event(self, user_id: str, event_id: str) -> None:
+        """Release a claimed event_id if processing failed before persistence."""
+        del user_id, event_id
+        return None
+
+    def close(self) -> None:  # pragma: no cover - optional lifecycle hook
+        return None
+
+
+_OFFLINE_DDL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS user_profiles (
+    user_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL DEFAULT 'Owner',
+    lang_profile TEXT NOT NULL,
+    commute_prefs TEXT NOT NULL,
+    byok_settings TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS source_subscriptions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    lang TEXT NOT NULL CHECK (lang IN ('en', 'ja', 'de')),
+    domain TEXT NOT NULL CHECK (domain IN ('finance', 'politics', 'ai')),
+    source_type TEXT NOT NULL CHECK (source_type IN ('rss_full', 'rss_headline_only', 'arxiv_api', 'podcast_rss')),
+    feed_url TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS study_articles (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    source_id TEXT REFERENCES source_subscriptions(id) ON DELETE SET NULL,
+    same_event_cluster_id TEXT,
+    funnel_stage TEXT NOT NULL CHECK (funnel_stage IN ('L0_RAW', 'L1_PULSE', 'L2_BUNDLE', 'MORNING_DIGEST', 'COLD_ARCHIVE')),
+    ingest_origin TEXT NOT NULL CHECK (ingest_origin IN ('auto_feed', 'bookmarklet', 'manual_url', 'manual_pdf')),
+    lang TEXT NOT NULL CHECK (lang IN ('en', 'ja', 'de', 'tri_relay')),
+    domain TEXT NOT NULL CHECK (domain IN ('finance', 'politics', 'ai')),
+    title TEXT NOT NULL,
+    original_url TEXT,
+    pulse_summary_zh TEXT,
+    r2_bundle_key TEXT,
+    r2_audio_key TEXT,
+    audio_duration_sec REAL,
+    is_pinned INTEGER NOT NULL DEFAULT 0,
+    read_status TEXT NOT NULL DEFAULT 'unread' CHECK (read_status IN ('unread', 'in_progress', 'completed', 'fluency_loop')),
+    published_at TEXT,
+    expires_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_articles_active_magazine
+    ON study_articles (user_id, funnel_stage, expires_at);
+CREATE INDEX IF NOT EXISTS idx_articles_cluster
+    ON study_articles (user_id, same_event_cluster_id);
+
+CREATE TABLE IF NOT EXISTS lexical_ledger (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    lang TEXT NOT NULL CHECK (lang IN ('en', 'ja', 'de')),
+    lemma TEXT NOT NULL,
+    surface_forms TEXT NOT NULL DEFAULT '[]',
+    pos_or_kind TEXT NOT NULL DEFAULT 'vocab' CHECK (pos_or_kind IN ('vocab', 'collocation', 'syntax_pattern')),
+    zh_core_gloss TEXT NOT NULL,
+    spoken_counterpart TEXT,
+    false_friend_note TEXT,
+    scaffold_tier INTEGER NOT NULL DEFAULT 0 CHECK (scaffold_tier BETWEEN 0 AND 3),
+    fsrs_state INTEGER NOT NULL DEFAULT 0,
+    fsrs_stability REAL NOT NULL DEFAULT 0.0,
+    fsrs_difficulty REAL NOT NULL DEFAULT 5.0,
+    reps INTEGER NOT NULL DEFAULT 0,
+    lapses INTEGER NOT NULL DEFAULT 0,
+    last_review_at TEXT,
+    next_review_at TEXT NOT NULL,
+    fsrs_card_raw TEXT NOT NULL DEFAULT '{}',
+    UNIQUE (user_id, lang, lemma)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lexical_due
+    ON lexical_ledger (user_id, lang, next_review_at)
+    WHERE scaffold_tier < 3;
+
+CREATE TABLE IF NOT EXISTS concept_ledger (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    domain TEXT NOT NULL CHECK (domain IN ('finance', 'politics', 'ai')),
+    depth_level INTEGER NOT NULL DEFAULT 1 CHECK (depth_level BETWEEN 1 AND 3),
+    trilingual_terms TEXT NOT NULL DEFAULT '{"en":"","ja":"","de":""}',
+    mastery_notes TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (user_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS commute_flags (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    article_id TEXT NOT NULL REFERENCES study_articles(id) ON DELETE CASCADE,
+    paragraph_id TEXT NOT NULL,
+    sentence_id TEXT,
+    selected_text TEXT,
+    audio_sec REAL,
+    track_hint TEXT NOT NULL DEFAULT 'both' CHECK (track_hint IN ('track_a_lang', 'track_b_domain', 'both')),
+    voice_memo_r2_key TEXT,
+    voice_memo_transcript TEXT,
+    prewarmed_blue_card TEXT,
+    prewarmed_gold_card TEXT,
+    inbox_status TEXT NOT NULL DEFAULT 'pending' CHECK (inbox_status IN ('pending', 'prewarmed', 'resolved')),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dossiers (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    domain TEXT NOT NULL CHECK (domain IN ('finance', 'politics', 'ai')),
+    evolving_synthesis TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (user_id, slug)
+);
+
+CREATE TABLE IF NOT EXISTS thesis_cards (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    dossier_id TEXT NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+    source_article_id TEXT REFERENCES study_articles(id) ON DELETE SET NULL,
+    paragraph_anchor TEXT,
+    core_claim TEXT NOT NULL,
+    causal_dominoes TEXT NOT NULL DEFAULT '[]',
+    counter_steelman TEXT,
+    key_foreign_expressions TEXT DEFAULT '[]',
+    fsrs_stability REAL NOT NULL DEFAULT 3.0,
+    next_review_at TEXT NOT NULL,
+    fsrs_card_raw TEXT NOT NULL DEFAULT '{}',
+    exported_md_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS _processed_events (
+    user_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    result_json TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, event_id)
+);
+"""
+
+
+class OfflineSupabaseStore(DatabaseStore):
+    """SQLite-backed offline store enforcing 0001_initial_schema.sql constraints and metabolism."""
+
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        default_profile: UserCognitiveProfile | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._tx_depth = 0
+        if str(db_path) != ":memory:":
+            path = Path(db_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            target = str(path)
+        else:
+            target = ":memory:"
+        self._db_path = target
+        self._conn = sqlite3.connect(
+            target,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.executescript(_OFFLINE_DDL)
+        self.ensure_default_profile(UserCognitiveProfile(user_id=DEFAULT_USER_ID))
+        if default_profile is not None and default_profile.user_id != DEFAULT_USER_ID:
+            self.ensure_default_profile(default_profile)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _assert_row_ownership(self, table: str, row_id: str, user_id: str) -> None:
+        existing = self._conn.execute(
+            f"SELECT user_id FROM {table} WHERE id = ?",
+            (row_id,),
+        ).fetchone()
+        if existing is not None and existing["user_id"] != user_id:
+            raise PermissionError(
+                f"Cross-user id collision on {table}.id={row_id}: "
+                f"owned by {existing['user_id']}, cannot write as {user_id}."
+            )
+
+    @contextmanager
+    def event_guard(self, user_id: str) -> Iterator[None]:
+        del user_id
+        with self._lock:
+            yield
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        with self._lock:
+            if self._tx_depth == 0:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._tx_depth += 1
+                try:
+                    yield
+                    self._conn.execute("COMMIT")
+                except Exception:
+                    self._conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    self._tx_depth -= 1
+            else:
+                sp = f"sp_{self._tx_depth}"
+                self._conn.execute(f"SAVEPOINT {sp}")
+                self._tx_depth += 1
+                try:
+                    yield
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp}")
+                except Exception:
+                    self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp}")
+                    raise
+                finally:
+                    self._tx_depth -= 1
+
+    # --- Row deserializers ---
+    @staticmethod
+    def _row_to_user_profile(row: sqlite3.Row) -> UserProfileRow:
+        return UserProfileRow(
+            user_id=row["user_id"],
+            display_name=row["display_name"],
+            lang_profile=_json_loads(row["lang_profile"], {}),
+            commute_prefs=_json_loads(row["commute_prefs"], {}),
+            byok_settings=_json_loads(row["byok_settings"], {}),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_subscription(row: sqlite3.Row) -> SourceSubscriptionRow:
+        return SourceSubscriptionRow(
+            id=row["id"],
+            user_id=row["user_id"],
+            name=row["name"],
+            lang=row["lang"],
+            domain=row["domain"],
+            source_type=row["source_type"],
+            feed_url=row["feed_url"],
+            is_active=bool(row["is_active"]),
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_article(row: sqlite3.Row) -> StudyArticleRow:
+        pulse = _json_loads(row["pulse_summary_zh"], None)
+        return StudyArticleRow(
+            id=row["id"],
+            user_id=row["user_id"],
+            source_id=row["source_id"],
+            same_event_cluster_id=row["same_event_cluster_id"],
+            funnel_stage=row["funnel_stage"],
+            ingest_origin=row["ingest_origin"],
+            lang=row["lang"],
+            domain=row["domain"],
+            title=row["title"],
+            original_url=row["original_url"],
+            pulse_summary_zh=pulse,
+            r2_bundle_key=row["r2_bundle_key"],
+            r2_audio_key=row["r2_audio_key"],
+            audio_duration_sec=row["audio_duration_sec"],
+            is_pinned=bool(row["is_pinned"]),
+            read_status=row["read_status"],
+            published_at=row["published_at"],
+            expires_at=row["expires_at"],
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_lexical(row: sqlite3.Row) -> LexicalLedgerRow:
+        return LexicalLedgerRow(
+            id=row["id"],
+            user_id=row["user_id"],
+            lang=row["lang"],
+            lemma=row["lemma"],
+            surface_forms=_json_loads(row["surface_forms"], []),
+            pos_or_kind=row["pos_or_kind"],
+            zh_core_gloss=row["zh_core_gloss"],
+            spoken_counterpart=row["spoken_counterpart"],
+            false_friend_note=row["false_friend_note"],
+            scaffold_tier=int(row["scaffold_tier"]),
+            fsrs_state=int(row["fsrs_state"]),
+            fsrs_stability=float(row["fsrs_stability"]),
+            fsrs_difficulty=float(row["fsrs_difficulty"]),
+            reps=int(row["reps"]),
+            lapses=int(row["lapses"]),
+            last_review_at=row["last_review_at"],
+            next_review_at=row["next_review_at"],
+            fsrs_card_raw=_json_loads(row["fsrs_card_raw"], {}),
+        )
+
+    @staticmethod
+    def _row_to_concept(row: sqlite3.Row) -> ConceptLedgerRow:
+        return ConceptLedgerRow(
+            id=row["id"],
+            user_id=row["user_id"],
+            canonical_key=row["canonical_key"],
+            domain=row["domain"],
+            depth_level=int(row["depth_level"]),
+            trilingual_terms=_json_loads(
+                row["trilingual_terms"], {"en": "", "ja": "", "de": ""}
+            ),
+            mastery_notes=row["mastery_notes"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_flag(row: sqlite3.Row) -> CommuteFlagRow:
+        return CommuteFlagRow(
+            id=row["id"],
+            user_id=row["user_id"],
+            article_id=row["article_id"],
+            paragraph_id=row["paragraph_id"],
+            sentence_id=row["sentence_id"],
+            selected_text=row["selected_text"],
+            audio_sec=row["audio_sec"],
+            track_hint=row["track_hint"],
+            voice_memo_r2_key=row["voice_memo_r2_key"],
+            voice_memo_transcript=row["voice_memo_transcript"],
+            prewarmed_blue_card=_json_loads(row["prewarmed_blue_card"], None),
+            prewarmed_gold_card=_json_loads(row["prewarmed_gold_card"], None),
+            inbox_status=row["inbox_status"],
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_dossier(row: sqlite3.Row) -> DossierRow:
+        return DossierRow(
+            id=row["id"],
+            user_id=row["user_id"],
+            slug=row["slug"],
+            title=row["title"],
+            domain=row["domain"],
+            evolving_synthesis=row["evolving_synthesis"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_thesis(row: sqlite3.Row) -> ThesisCardRow:
+        return ThesisCardRow(
+            id=row["id"],
+            user_id=row["user_id"],
+            dossier_id=row["dossier_id"],
+            source_article_id=row["source_article_id"],
+            paragraph_anchor=row["paragraph_anchor"],
+            core_claim=row["core_claim"],
+            causal_dominoes=_json_loads(row["causal_dominoes"], []),
+            counter_steelman=row["counter_steelman"],
+            key_foreign_expressions=_json_loads(row["key_foreign_expressions"], []),
+            fsrs_stability=float(row["fsrs_stability"]),
+            next_review_at=row["next_review_at"],
+            fsrs_card_raw=_json_loads(row["fsrs_card_raw"], {}),
+            exported_md_at=row["exported_md_at"],
+            created_at=row["created_at"],
+        )
+
+    # --- 1. user_profiles ---
+    def get_user_profile(self, user_id: str) -> UserProfileRow | None:
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT * FROM user_profiles WHERE user_id = ?", (user_id,)
+            )
+            row = cur.fetchone()
+            return self._row_to_user_profile(row) if row else None
+
+    def upsert_user_profile(self, row: UserProfileRow) -> UserProfileRow:
+        now_iso = normalize_utc_iso(_utc_now())
+        created_at = normalize_utc_iso(row.created_at) or now_iso
+        updated_at = normalize_utc_iso(row.updated_at) or now_iso
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO user_profiles (
+                    user_id, display_name, lang_profile, commute_prefs,
+                    byok_settings, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    lang_profile = excluded.lang_profile,
+                    commute_prefs = excluded.commute_prefs,
+                    byok_settings = excluded.byok_settings,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    row.user_id,
+                    row.display_name,
+                    _json_dumps(row.lang_profile),
+                    _json_dumps(row.commute_prefs),
+                    _json_dumps(row.byok_settings),
+                    created_at,
+                    updated_at,
+                ),
+            )
+            fetched = self.get_user_profile(row.user_id)
+            if fetched is None:
+                raise RuntimeError(f"Failed to reload user_profile for {row.user_id}")
+            return fetched
+
+    # --- 2. source_subscriptions ---
+    def upsert_source_subscription(
+        self, row: SourceSubscriptionRow
+    ) -> SourceSubscriptionRow:
+        created_at = normalize_utc_iso(row.created_at) or normalize_utc_iso(_utc_now())
+        with self._lock:
+            self._assert_row_ownership("source_subscriptions", row.id, row.user_id)
+            self._conn.execute(
+                """
+                INSERT INTO source_subscriptions (
+                    id, user_id, name, lang, domain, source_type, feed_url, is_active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    lang = excluded.lang,
+                    domain = excluded.domain,
+                    source_type = excluded.source_type,
+                    feed_url = excluded.feed_url,
+                    is_active = excluded.is_active
+                WHERE source_subscriptions.user_id = excluded.user_id
+                """,
+                (
+                    row.id,
+                    row.user_id,
+                    row.name,
+                    row.lang,
+                    row.domain,
+                    row.source_type,
+                    row.feed_url,
+                    1 if row.is_active else 0,
+                    created_at,
+                ),
+            )
+            cur = self._conn.execute(
+                "SELECT * FROM source_subscriptions WHERE id = ? AND user_id = ?",
+                (row.id, row.user_id),
+            )
+            saved = cur.fetchone()
+            if saved is None:
+                raise RuntimeError(
+                    f"Failed to reload source_subscription {row.id} for user {row.user_id}"
+                )
+            return self._row_to_subscription(saved)
+
+    def list_source_subscriptions(
+        self,
+        user_id: str,
+        *,
+        active_only: bool = True,
+        lang: str | None = None,
+        domain: str | None = None,
+    ) -> list[SourceSubscriptionRow]:
+        clauses = ["user_id = ?"]
+        params: list[Any] = [user_id]
+        if active_only:
+            clauses.append("is_active = 1")
+        if lang is not None:
+            clauses.append("lang = ?")
+            params.append(lang)
+        if domain is not None:
+            clauses.append("domain = ?")
+            params.append(domain)
+        sql = f"SELECT * FROM source_subscriptions WHERE {' AND '.join(clauses)} ORDER BY created_at DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_subscription(r) for r in rows]
+
+    # --- 3. study_articles ---
+    def upsert_article(self, row: StudyArticleRow) -> StudyArticleRow:
+        created_at = normalize_utc_iso(row.created_at) or normalize_utc_iso(_utc_now())
+        published_at = normalize_utc_iso(row.published_at)
+        expires_at = normalize_utc_iso(row.expires_at)
+        pulse = row.pulse_summary_zh
+        if isinstance(pulse, PulseSummaryZh):
+            pulse_json = _json_dumps(pulse.model_dump(mode="json"))
+        elif pulse is not None:
+            pulse_json = _json_dumps(pulse)
+        else:
+            pulse_json = None
+        with self._lock:
+            self._assert_row_ownership("study_articles", row.id, row.user_id)
+            self._conn.execute(
+                """
+                INSERT INTO study_articles (
+                    id, user_id, source_id, same_event_cluster_id, funnel_stage,
+                    ingest_origin, lang, domain, title, original_url, pulse_summary_zh,
+                    r2_bundle_key, r2_audio_key, audio_duration_sec, is_pinned,
+                    read_status, published_at, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    source_id = excluded.source_id,
+                    same_event_cluster_id = excluded.same_event_cluster_id,
+                    funnel_stage = excluded.funnel_stage,
+                    ingest_origin = excluded.ingest_origin,
+                    lang = excluded.lang,
+                    domain = excluded.domain,
+                    title = excluded.title,
+                    original_url = excluded.original_url,
+                    pulse_summary_zh = excluded.pulse_summary_zh,
+                    r2_bundle_key = excluded.r2_bundle_key,
+                    r2_audio_key = excluded.r2_audio_key,
+                    audio_duration_sec = excluded.audio_duration_sec,
+                    is_pinned = excluded.is_pinned,
+                    read_status = excluded.read_status,
+                    published_at = excluded.published_at,
+                    expires_at = excluded.expires_at
+                WHERE study_articles.user_id = excluded.user_id
+                """,
+                (
+                    row.id,
+                    row.user_id,
+                    row.source_id,
+                    row.same_event_cluster_id,
+                    row.funnel_stage,
+                    row.ingest_origin,
+                    row.lang,
+                    row.domain,
+                    row.title,
+                    row.original_url,
+                    pulse_json,
+                    row.r2_bundle_key,
+                    row.r2_audio_key,
+                    row.audio_duration_sec,
+                    1 if row.is_pinned else 0,
+                    row.read_status,
+                    published_at,
+                    expires_at,
+                    created_at,
+                ),
+            )
+            saved = self.get_article(row.id, row.user_id)
+            if saved is None:
+                raise RuntimeError(
+                    f"Failed to reload study_article {row.id} for user {row.user_id}"
+                )
+            return saved
+
+    def get_article(self, article_id: str, user_id: str) -> StudyArticleRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM study_articles WHERE id = ? AND user_id = ?",
+                (article_id, user_id),
+            ).fetchone()
+            return self._row_to_article(row) if row else None
+
+    def find_article_by_url(
+        self, user_id: str, original_url: str
+    ) -> StudyArticleRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM study_articles WHERE user_id = ? AND original_url = ? LIMIT 1",
+                (user_id, original_url),
+            ).fetchone()
+            return self._row_to_article(row) if row else None
+
+    def list_articles(
+        self,
+        user_id: str,
+        *,
+        funnel_stage: str | None = None,
+        funnel_stages: Sequence[str] | None = None,
+        read_status: str | None = None,
+        cluster_id: str | None = None,
+        limit: int = 50,
+    ) -> list[StudyArticleRow]:
+        clauses = ["user_id = ?"]
+        params: list[Any] = [user_id]
+        if funnel_stage is not None:
+            clauses.append("funnel_stage = ?")
+            params.append(funnel_stage)
+        if funnel_stages:
+            placeholders = ", ".join("?" for _ in funnel_stages)
+            clauses.append(f"funnel_stage IN ({placeholders})")
+            params.extend(funnel_stages)
+        if read_status is not None:
+            clauses.append("read_status = ?")
+            params.append(read_status)
+        if cluster_id is not None:
+            clauses.append("same_event_cluster_id = ?")
+            params.append(cluster_id)
+        params.append(limit)
+        sql = (
+            f"SELECT * FROM study_articles WHERE {' AND '.join(clauses)} "
+            "ORDER BY created_at DESC LIMIT ?"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_article(r) for r in rows]
+
+    def update_article(
+        self, article_id: str, user_id: str, patch: dict[str, Any]
+    ) -> StudyArticleRow:
+        existing = self.get_article(article_id, user_id)
+        if existing is None:
+            raise KeyError(f"Article {article_id} not found for user {user_id}")
+        updated = existing.model_copy(update=patch)
+        return self.upsert_article(updated)
+
+    def delete_article(self, article_id: str, user_id: str) -> bool:
+        with self.transaction():
+            self._conn.execute(
+                "DELETE FROM commute_flags WHERE article_id = ? AND user_id = ?",
+                (article_id, user_id),
+            )
+            self._conn.execute(
+                "UPDATE thesis_cards SET source_article_id = NULL WHERE source_article_id = ? AND user_id = ?",
+                (article_id, user_id),
+            )
+            cur = self._conn.execute(
+                "DELETE FROM study_articles WHERE id = ? AND user_id = ?",
+                (article_id, user_id),
+            )
+            return cur.rowcount > 0
+
+    def metabolize_expired_articles(
+        self, target_user: str, *, now: datetime | None = None
+    ) -> list[tuple[str, str | None]]:
+        cutoff_iso = normalize_utc_iso(now or _utc_now())
+        assert cutoff_iso is not None
+        with self.transaction():
+            rows = self._conn.execute(
+                """
+                SELECT id, r2_audio_key
+                FROM study_articles
+                WHERE user_id = ?
+                  AND is_pinned = 0
+                  AND funnel_stage IN ('L1_PULSE', 'L2_BUNDLE', 'MORNING_DIGEST')
+                  AND read_status = 'unread'
+                  AND expires_at IS NOT NULL
+                  AND expires_at < ?
+                """,
+                (target_user, cutoff_iso),
+            ).fetchall()
+            results = [(r["id"], r["r2_audio_key"]) for r in rows]
+            if results:
+                ids = [item[0] for item in results]
+                placeholders = ", ".join("?" for _ in ids)
+                self._conn.execute(
+                    f"""
+                    UPDATE study_articles
+                    SET funnel_stage = 'COLD_ARCHIVE',
+                        r2_audio_key = NULL
+                    WHERE id IN ({placeholders}) AND user_id = ?
+                    """,
+                    [*ids, target_user],
+                )
+            return results
+
+    # --- 4. lexical_ledger ---
+    def get_lexical_entry(
+        self, user_id: str, lang: str, lemma: str
+    ) -> LexicalLedgerRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM lexical_ledger WHERE user_id = ? AND lang = ? AND lemma = ?",
+                (user_id, lang, lemma),
+            ).fetchone()
+            return self._row_to_lexical(row) if row else None
+
+    def upsert_lexical_entry(self, row: LexicalLedgerRow) -> LexicalLedgerRow:
+        last_review_at = normalize_utc_iso(row.last_review_at)
+        next_review_at = normalize_utc_iso(row.next_review_at) or normalize_utc_iso(
+            _utc_now()
+        )
+        with self._lock:
+            self._assert_row_ownership("lexical_ledger", row.id, row.user_id)
+            self._conn.execute(
+                """
+                INSERT INTO lexical_ledger (
+                    id, user_id, lang, lemma, surface_forms, pos_or_kind,
+                    zh_core_gloss, spoken_counterpart, false_friend_note,
+                    scaffold_tier, fsrs_state, fsrs_stability, fsrs_difficulty,
+                    reps, lapses, last_review_at, next_review_at, fsrs_card_raw
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, lang, lemma) DO UPDATE SET
+                    surface_forms = excluded.surface_forms,
+                    pos_or_kind = excluded.pos_or_kind,
+                    zh_core_gloss = excluded.zh_core_gloss,
+                    spoken_counterpart = excluded.spoken_counterpart,
+                    false_friend_note = excluded.false_friend_note,
+                    scaffold_tier = excluded.scaffold_tier,
+                    fsrs_state = excluded.fsrs_state,
+                    fsrs_stability = excluded.fsrs_stability,
+                    fsrs_difficulty = excluded.fsrs_difficulty,
+                    reps = excluded.reps,
+                    lapses = excluded.lapses,
+                    last_review_at = excluded.last_review_at,
+                    next_review_at = excluded.next_review_at,
+                    fsrs_card_raw = excluded.fsrs_card_raw
+                """,
+                (
+                    row.id,
+                    row.user_id,
+                    row.lang,
+                    row.lemma,
+                    _json_dumps(row.surface_forms),
+                    row.pos_or_kind,
+                    row.zh_core_gloss,
+                    row.spoken_counterpart,
+                    row.false_friend_note,
+                    row.scaffold_tier,
+                    row.fsrs_state,
+                    row.fsrs_stability,
+                    row.fsrs_difficulty,
+                    row.reps,
+                    row.lapses,
+                    last_review_at,
+                    next_review_at,
+                    _json_dumps(row.fsrs_card_raw),
+                ),
+            )
+            saved = self.get_lexical_entry(row.user_id, row.lang, row.lemma)
+            if saved is None:
+                raise RuntimeError(
+                    f"Failed to reload lexical_entry ({row.lang}, {row.lemma}) for user {row.user_id}"
+                )
+            return saved
+
+    def list_lexical_entries(
+        self,
+        user_id: str,
+        *,
+        lang: str | None = None,
+        max_tier: int | None = None,
+    ) -> list[LexicalLedgerRow]:
+        clauses = ["user_id = ?"]
+        params: list[Any] = [user_id]
+        if lang is not None:
+            clauses.append("lang = ?")
+            params.append(lang)
+        if max_tier is not None:
+            clauses.append("scaffold_tier <= ?")
+            params.append(max_tier)
+        sql = f"SELECT * FROM lexical_ledger WHERE {' AND '.join(clauses)} ORDER BY next_review_at ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_lexical(r) for r in rows]
+
+    def list_due_lexical_entries(
+        self,
+        user_id: str,
+        *,
+        before: datetime | None = None,
+        lang: str | None = None,
+        limit: int = 50,
+    ) -> list[LexicalLedgerRow]:
+        cutoff_iso = normalize_utc_iso(before or _utc_now())
+        clauses = ["user_id = ?", "scaffold_tier < 3", "next_review_at <= ?"]
+        params: list[Any] = [user_id, cutoff_iso]
+        if lang is not None:
+            clauses.append("lang = ?")
+            params.append(lang)
+        params.append(limit)
+        sql = (
+            f"SELECT * FROM lexical_ledger WHERE {' AND '.join(clauses)} "
+            "ORDER BY next_review_at ASC LIMIT ?"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_lexical(r) for r in rows]
+
+    # --- 5. concept_ledger ---
+    def get_concept(
+        self, user_id: str, canonical_key: str
+    ) -> ConceptLedgerRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM concept_ledger WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            ).fetchone()
+            return self._row_to_concept(row) if row else None
+
+    def upsert_concept(self, row: ConceptLedgerRow) -> ConceptLedgerRow:
+        updated_at = normalize_utc_iso(row.updated_at) or normalize_utc_iso(_utc_now())
+        with self._lock:
+            self._assert_row_ownership("concept_ledger", row.id, row.user_id)
+            self._conn.execute(
+                """
+                INSERT INTO concept_ledger (
+                    id, user_id, canonical_key, domain, depth_level,
+                    trilingual_terms, mastery_notes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, canonical_key) DO UPDATE SET
+                    domain = excluded.domain,
+                    depth_level = excluded.depth_level,
+                    trilingual_terms = excluded.trilingual_terms,
+                    mastery_notes = excluded.mastery_notes,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    row.id,
+                    row.user_id,
+                    row.canonical_key,
+                    row.domain,
+                    row.depth_level,
+                    _json_dumps(row.trilingual_terms),
+                    row.mastery_notes,
+                    updated_at,
+                ),
+            )
+            saved = self.get_concept(row.user_id, row.canonical_key)
+            if saved is None:
+                raise RuntimeError(
+                    f"Failed to reload concept {row.canonical_key} for user {row.user_id}"
+                )
+            return saved
+
+    def list_concepts(
+        self, user_id: str, *, domain: str | None = None
+    ) -> list[ConceptLedgerRow]:
+        clauses = ["user_id = ?"]
+        params: list[Any] = [user_id]
+        if domain is not None:
+            clauses.append("domain = ?")
+            params.append(domain)
+        sql = f"SELECT * FROM concept_ledger WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_concept(r) for r in rows]
+
+    # --- 6. commute_flags ---
+    def create_commute_flag(
+        self, row: CommuteFlagRow, *, event_id: str | None = None
+    ) -> tuple[CommuteFlagRow, bool]:
+        with self._lock:
+            target_row = row
+            if event_id:
+                deterministic_id = _deterministic_flag_id(row.user_id, event_id)
+                if self.has_processed_event(row.user_id, event_id):
+                    existing = self.get_commute_flag(deterministic_id, row.user_id)
+                    if existing is not None:
+                        return existing, False
+                target_row = row.model_copy(update={"id": deterministic_id})
+                existing = self.get_commute_flag(target_row.id, target_row.user_id)
+                if existing is not None:
+                    self.record_processed_event(
+                        row.user_id,
+                        event_id,
+                        kind="commute_flag",
+                        result={"flag_id": existing.id},
+                    )
+                    return existing, False
+
+            created_at = normalize_utc_iso(target_row.created_at) or normalize_utc_iso(
+                _utc_now()
+            )
+            self._assert_row_ownership("commute_flags", target_row.id, target_row.user_id)
+            self._conn.execute(
+                """
+                INSERT INTO commute_flags (
+                    id, user_id, article_id, paragraph_id, sentence_id,
+                    selected_text, audio_sec, track_hint, voice_memo_r2_key,
+                    voice_memo_transcript, prewarmed_blue_card,
+                    prewarmed_gold_card, inbox_status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    target_row.id,
+                    target_row.user_id,
+                    target_row.article_id,
+                    target_row.paragraph_id,
+                    target_row.sentence_id,
+                    target_row.selected_text,
+                    target_row.audio_sec,
+                    target_row.track_hint,
+                    target_row.voice_memo_r2_key,
+                    target_row.voice_memo_transcript,
+                    _json_dumps(target_row.prewarmed_blue_card)
+                    if target_row.prewarmed_blue_card is not None
+                    else None,
+                    _json_dumps(target_row.prewarmed_gold_card)
+                    if target_row.prewarmed_gold_card is not None
+                    else None,
+                    target_row.inbox_status,
+                    created_at,
+                ),
+            )
+            if event_id:
+                self.record_processed_event(
+                    target_row.user_id,
+                    event_id,
+                    kind="commute_flag",
+                    result={"flag_id": target_row.id},
+                )
+            saved = self.get_commute_flag(target_row.id, target_row.user_id)
+            if saved is None:
+                raise RuntimeError(
+                    f"Failed to reload commute_flag {target_row.id} for user {target_row.user_id}"
+                )
+            return saved, True
+
+    def get_commute_flag(
+        self, flag_id: str, user_id: str
+    ) -> CommuteFlagRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM commute_flags WHERE id = ? AND user_id = ?",
+                (flag_id, user_id),
+            ).fetchone()
+            return self._row_to_flag(row) if row else None
+
+    def list_commute_flags(
+        self,
+        user_id: str,
+        *,
+        inbox_status: str | None = None,
+        limit: int = 100,
+    ) -> list[CommuteFlagRow]:
+        clauses = ["user_id = ?"]
+        params: list[Any] = [user_id]
+        if inbox_status is not None:
+            clauses.append("inbox_status = ?")
+            params.append(inbox_status)
+        params.append(limit)
+        sql = (
+            f"SELECT * FROM commute_flags WHERE {' AND '.join(clauses)} "
+            "ORDER BY created_at DESC LIMIT ?"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_flag(r) for r in rows]
+
+    def update_commute_flag(
+        self, flag_id: str, user_id: str, patch: dict[str, Any]
+    ) -> CommuteFlagRow:
+        with self._lock:
+            existing = self.get_commute_flag(flag_id, user_id)
+            if existing is None:
+                raise KeyError(f"CommuteFlag {flag_id} not found for user {user_id}")
+            updated = existing.model_copy(update=patch)
+            self._conn.execute(
+                """
+                UPDATE commute_flags SET
+                    paragraph_id = ?,
+                    sentence_id = ?,
+                    selected_text = ?,
+                    audio_sec = ?,
+                    track_hint = ?,
+                    voice_memo_r2_key = ?,
+                    voice_memo_transcript = ?,
+                    prewarmed_blue_card = ?,
+                    prewarmed_gold_card = ?,
+                    inbox_status = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (
+                    updated.paragraph_id,
+                    updated.sentence_id,
+                    updated.selected_text,
+                    updated.audio_sec,
+                    updated.track_hint,
+                    updated.voice_memo_r2_key,
+                    updated.voice_memo_transcript,
+                    _json_dumps(updated.prewarmed_blue_card)
+                    if updated.prewarmed_blue_card is not None
+                    else None,
+                    _json_dumps(updated.prewarmed_gold_card)
+                    if updated.prewarmed_gold_card is not None
+                    else None,
+                    updated.inbox_status,
+                    flag_id,
+                    user_id,
+                ),
+            )
+            saved = self.get_commute_flag(flag_id, user_id)
+            if saved is None:
+                raise RuntimeError(
+                    f"Failed to reload commute_flag {flag_id} for user {user_id}"
+                )
+            return saved
+
+    # --- 7. dossiers ---
+    def get_dossier(self, dossier_id: str, user_id: str) -> DossierRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM dossiers WHERE id = ? AND user_id = ?",
+                (dossier_id, user_id),
+            ).fetchone()
+            return self._row_to_dossier(row) if row else None
+
+    def get_dossier_by_slug(self, user_id: str, slug: str) -> DossierRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM dossiers WHERE user_id = ? AND slug = ?",
+                (user_id, slug),
+            ).fetchone()
+            return self._row_to_dossier(row) if row else None
+
+    def upsert_dossier(self, row: DossierRow) -> DossierRow:
+        updated_at = normalize_utc_iso(row.updated_at) or normalize_utc_iso(_utc_now())
+        with self._lock:
+            self._assert_row_ownership("dossiers", row.id, row.user_id)
+            self._conn.execute(
+                """
+                INSERT INTO dossiers (
+                    id, user_id, slug, title, domain, evolving_synthesis, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, slug) DO UPDATE SET
+                    title = excluded.title,
+                    domain = excluded.domain,
+                    evolving_synthesis = excluded.evolving_synthesis,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    row.id,
+                    row.user_id,
+                    row.slug,
+                    row.title,
+                    row.domain,
+                    row.evolving_synthesis,
+                    updated_at,
+                ),
+            )
+            saved = self.get_dossier_by_slug(row.user_id, row.slug)
+            if saved is None:
+                raise RuntimeError(
+                    f"Failed to reload dossier {row.slug} for user {row.user_id}"
+                )
+            return saved
+
+    def list_dossiers(
+        self, user_id: str, *, domain: str | None = None
+    ) -> list[DossierRow]:
+        clauses = ["user_id = ?"]
+        params: list[Any] = [user_id]
+        if domain is not None:
+            clauses.append("domain = ?")
+            params.append(domain)
+        sql = f"SELECT * FROM dossiers WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_dossier(r) for r in rows]
+
+    # --- 8. thesis_cards ---
+    def upsert_thesis_card(self, row: ThesisCardRow) -> ThesisCardRow:
+        now = _utc_now()
+        created_at = normalize_utc_iso(row.created_at) or normalize_utc_iso(now)
+        next_review_at = normalize_utc_iso(row.next_review_at) or normalize_utc_iso(
+            now + timedelta(days=3)
+        )
+        exported_md_at = normalize_utc_iso(row.exported_md_at)
+        with self._lock:
+            self._assert_row_ownership("thesis_cards", row.id, row.user_id)
+            self._conn.execute(
+                """
+                INSERT INTO thesis_cards (
+                    id, user_id, dossier_id, source_article_id, paragraph_anchor,
+                    core_claim, causal_dominoes, counter_steelman,
+                    key_foreign_expressions, fsrs_stability, next_review_at,
+                    fsrs_card_raw, exported_md_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    dossier_id = excluded.dossier_id,
+                    source_article_id = excluded.source_article_id,
+                    paragraph_anchor = excluded.paragraph_anchor,
+                    core_claim = excluded.core_claim,
+                    causal_dominoes = excluded.causal_dominoes,
+                    counter_steelman = excluded.counter_steelman,
+                    key_foreign_expressions = excluded.key_foreign_expressions,
+                    fsrs_stability = excluded.fsrs_stability,
+                    next_review_at = excluded.next_review_at,
+                    fsrs_card_raw = excluded.fsrs_card_raw,
+                    exported_md_at = excluded.exported_md_at
+                WHERE thesis_cards.user_id = excluded.user_id
+                """,
+                (
+                    row.id,
+                    row.user_id,
+                    row.dossier_id,
+                    row.source_article_id,
+                    row.paragraph_anchor,
+                    row.core_claim,
+                    _json_dumps(row.causal_dominoes),
+                    row.counter_steelman,
+                    _json_dumps(row.key_foreign_expressions),
+                    row.fsrs_stability,
+                    next_review_at,
+                    _json_dumps(row.fsrs_card_raw),
+                    exported_md_at,
+                    created_at,
+                ),
+            )
+            saved = self.get_thesis_card(row.id, row.user_id)
+            if saved is None:
+                raise RuntimeError(
+                    f"Failed to reload thesis_card {row.id} for user {row.user_id}"
+                )
+            return saved
+
+    def get_thesis_card(self, card_id: str, user_id: str) -> ThesisCardRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM thesis_cards WHERE id = ? AND user_id = ?",
+                (card_id, user_id),
+            ).fetchone()
+            return self._row_to_thesis(row) if row else None
+
+    def list_thesis_cards(
+        self, user_id: str, *, dossier_id: str | None = None
+    ) -> list[ThesisCardRow]:
+        clauses = ["user_id = ?"]
+        params: list[Any] = [user_id]
+        if dossier_id is not None:
+            clauses.append("dossier_id = ?")
+            params.append(dossier_id)
+        sql = f"SELECT * FROM thesis_cards WHERE {' AND '.join(clauses)} ORDER BY created_at DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_thesis(r) for r in rows]
+
+    def update_thesis_card(
+        self, card_id: str, user_id: str, patch: dict[str, Any]
+    ) -> ThesisCardRow:
+        existing = self.get_thesis_card(card_id, user_id)
+        if existing is None:
+            raise KeyError(f"ThesisCard {card_id} not found for user {user_id}")
+        updated = existing.model_copy(update=patch)
+        return self.upsert_thesis_card(updated)
+
+    # --- Event deduplication ---
+    def has_processed_event(self, user_id: str, event_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM _processed_events WHERE user_id = ? AND event_id = ?",
+                (user_id, event_id),
+            ).fetchone()
+            return row is not None
+
+    def record_processed_event(
+        self,
+        user_id: str,
+        event_id: str,
+        *,
+        kind: str,
+        result: dict[str, Any] | None = None,
+    ) -> bool:
+        created_at = normalize_utc_iso(_utc_now())
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO _processed_events (
+                    user_id, event_id, kind, result_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    event_id,
+                    kind,
+                    _json_dumps(result) if result is not None else None,
+                    created_at,
+                ),
+            )
+            return cur.rowcount > 0
+
+    def claim_processed_event(
+        self, user_id: str, event_id: str, *, kind: str
+    ) -> bool:
+        return self.record_processed_event(user_id, event_id, kind=kind, result=None)
+
+    def finalize_processed_event(
+        self,
+        user_id: str,
+        event_id: str,
+        *,
+        kind: str,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE _processed_events
+                SET kind = ?, result_json = ?
+                WHERE user_id = ? AND event_id = ?
+                """,
+                (
+                    kind,
+                    _json_dumps(result) if result is not None else None,
+                    user_id,
+                    event_id,
+                ),
+            )
+
+    def release_processed_event(self, user_id: str, event_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM _processed_events WHERE user_id = ? AND event_id = ?",
+                (user_id, event_id),
+            )
+
+
+class LiveSupabaseStore(DatabaseStore):
+    """Live Supabase PostgREST + RPC store with local SQLite event_id deduplication sidecar."""
+
+    def __init__(
+        self,
+        *,
+        supabase_url: str | None = None,
+        supabase_key: str | None = None,
+        client: Any | None = None,
+        dedup_db_path: str | Path = ":memory:",
+        settings: WorkerSettings | None = None,
+    ) -> None:
+        cfg = settings or get_settings()
+        if client is not None:
+            self._client = client
+        else:
+            url = supabase_url or cfg.supabase_url
+            key = supabase_key or cfg.supabase_service_role_key or cfg.supabase_anon_key
+            if not url or not key:
+                raise ValueError(
+                    "LiveSupabaseStore requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY or SUPABASE_ANON_KEY."
+                )
+            if create_supabase_sdk_client is None:
+                raise RuntimeError("supabase package is not installed in current Python env.")
+            opts = (
+                ClientOptions(postgrest_client_timeout=30)
+                if ClientOptions is not None
+                else None
+            )
+            self._client = create_supabase_sdk_client(url, key, options=opts)
+
+        self._dedup_lock = threading.RLock()
+        self._user_locks_guard = threading.Lock()
+        self._user_locks: dict[str, threading.RLock] = {}
+        if str(dedup_db_path) != ":memory:":
+            path = Path(dedup_db_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            target = str(path)
+        else:
+            target = ":memory:"
+        self._dedup_conn = sqlite3.connect(
+            target, check_same_thread=False, isolation_level=None
+        )
+        with self._dedup_lock:
+            self._dedup_conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS _processed_events (
+                    user_id TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    result_json TEXT,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, event_id)
+                )
+                """
+            )
+
+    def close(self) -> None:
+        with self._dedup_lock:
+            self._dedup_conn.close()
+
+    @staticmethod
+    def _dump_row(row: Any, *, exclude_none_timestamps: tuple[str, ...] = ()) -> dict[str, Any]:
+        payload = row.model_dump(mode="json")
+        for key in exclude_none_timestamps:
+            if payload.get(key) is None:
+                payload.pop(key, None)
+        return payload
+
+    def _assert_row_ownership(self, table: str, row_id: str, user_id: str) -> None:
+        resp = (
+            self._client.table(table)
+            .select("user_id")
+            .eq("id", row_id)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        if data and data[0].get("user_id") != user_id:
+            raise PermissionError(
+                f"Cross-user id collision on {table}.id={row_id}: "
+                f"owned by {data[0].get('user_id')}, cannot write as {user_id}."
+            )
+
+    # --- 1. user_profiles ---
+    def get_user_profile(self, user_id: str) -> UserProfileRow | None:
+        resp = (
+            self._client.table("user_profiles")
+            .select("*")
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        return UserProfileRow.model_validate(data[0]) if data else None
+
+    def upsert_user_profile(self, row: UserProfileRow) -> UserProfileRow:
+        payload = self._dump_row(row, exclude_none_timestamps=("created_at", "updated_at"))
+        resp = (
+            self._client.table("user_profiles")
+            .upsert(payload, on_conflict="user_id")
+            .execute()
+        )
+        return UserProfileRow.model_validate((resp.data or [payload])[0])
+
+    # --- 2. source_subscriptions ---
+    def upsert_source_subscription(
+        self, row: SourceSubscriptionRow
+    ) -> SourceSubscriptionRow:
+        self._assert_row_ownership("source_subscriptions", row.id, row.user_id)
+        payload = self._dump_row(row, exclude_none_timestamps=("created_at",))
+        resp = (
+            self._client.table("source_subscriptions")
+            .upsert(payload, on_conflict="id")
+            .execute()
+        )
+        return SourceSubscriptionRow.model_validate((resp.data or [payload])[0])
+
+    def list_source_subscriptions(
+        self,
+        user_id: str,
+        *,
+        active_only: bool = True,
+        lang: str | None = None,
+        domain: str | None = None,
+    ) -> list[SourceSubscriptionRow]:
+        q = self._client.table("source_subscriptions").select("*").eq("user_id", user_id)
+        if active_only:
+            q = q.eq("is_active", True)
+        if lang is not None:
+            q = q.eq("lang", lang)
+        if domain is not None:
+            q = q.eq("domain", domain)
+        resp = q.order("created_at", desc=True).execute()
+        return [SourceSubscriptionRow.model_validate(item) for item in (resp.data or [])]
+
+    # --- 3. study_articles ---
+    def upsert_article(self, row: StudyArticleRow) -> StudyArticleRow:
+        self._assert_row_ownership("study_articles", row.id, row.user_id)
+        payload = self._dump_row(row, exclude_none_timestamps=("created_at",))
+        resp = (
+            self._client.table("study_articles")
+            .upsert(payload, on_conflict="id")
+            .execute()
+        )
+        return StudyArticleRow.model_validate((resp.data or [payload])[0])
+
+    def get_article(self, article_id: str, user_id: str) -> StudyArticleRow | None:
+        resp = (
+            self._client.table("study_articles")
+            .select("*")
+            .eq("id", article_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        return StudyArticleRow.model_validate(data[0]) if data else None
+
+    def find_article_by_url(
+        self, user_id: str, original_url: str
+    ) -> StudyArticleRow | None:
+        resp = (
+            self._client.table("study_articles")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("original_url", original_url)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        return StudyArticleRow.model_validate(data[0]) if data else None
+
+    def list_articles(
+        self,
+        user_id: str,
+        *,
+        funnel_stage: str | None = None,
+        funnel_stages: Sequence[str] | None = None,
+        read_status: str | None = None,
+        cluster_id: str | None = None,
+        limit: int = 50,
+    ) -> list[StudyArticleRow]:
+        q = self._client.table("study_articles").select("*").eq("user_id", user_id)
+        if funnel_stage is not None:
+            q = q.eq("funnel_stage", funnel_stage)
+        if funnel_stages:
+            q = q.in_("funnel_stage", list(funnel_stages))
+        if read_status is not None:
+            q = q.eq("read_status", read_status)
+        if cluster_id is not None:
+            q = q.eq("same_event_cluster_id", cluster_id)
+        resp = q.order("created_at", desc=True).limit(limit).execute()
+        return [StudyArticleRow.model_validate(item) for item in (resp.data or [])]
+
+    def update_article(
+        self, article_id: str, user_id: str, patch: dict[str, Any]
+    ) -> StudyArticleRow:
+        serialized = {
+            k: (normalize_utc_iso(v) if isinstance(v, datetime) else v)
+            for k, v in patch.items()
+        }
+        resp = (
+            self._client.table("study_articles")
+            .update(serialized)
+            .eq("id", article_id)
+            .eq("user_id", user_id)
+            .execute()
+        )
+        data = resp.data or []
+        if not data:
+            raise KeyError(f"Article {article_id} not found for user {user_id}")
+        return StudyArticleRow.model_validate(data[0])
+
+    def delete_article(self, article_id: str, user_id: str) -> bool:
+        resp = (
+            self._client.table("study_articles")
+            .delete()
+            .eq("id", article_id)
+            .eq("user_id", user_id)
+            .execute()
+        )
+        return bool(resp.data)
+
+    def metabolize_expired_articles(
+        self, target_user: str, *, now: datetime | None = None
+    ) -> list[tuple[str, str | None]]:
+        del now  # PostgreSQL server uses NOW() inside metabolize_expired_articles
+        resp = self._client.rpc(
+            "metabolize_expired_articles", {"target_user": target_user}
+        ).execute()
+        rows = resp.data or []
+        return [
+            (str(item["archived_id"]), item.get("audio_key_to_purge"))
+            for item in rows
+        ]
+
+    # --- 4. lexical_ledger ---
+    def get_lexical_entry(
+        self, user_id: str, lang: str, lemma: str
+    ) -> LexicalLedgerRow | None:
+        resp = (
+            self._client.table("lexical_ledger")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("lang", lang)
+            .eq("lemma", lemma)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        return LexicalLedgerRow.model_validate(data[0]) if data else None
+
+    def upsert_lexical_entry(self, row: LexicalLedgerRow) -> LexicalLedgerRow:
+        payload = self._dump_row(row, exclude_none_timestamps=("next_review_at",))
+        resp = (
+            self._client.table("lexical_ledger")
+            .upsert(payload, on_conflict="user_id,lang,lemma")
+            .execute()
+        )
+        return LexicalLedgerRow.model_validate((resp.data or [payload])[0])
+
+    def list_lexical_entries(
+        self,
+        user_id: str,
+        *,
+        lang: str | None = None,
+        max_tier: int | None = None,
+    ) -> list[LexicalLedgerRow]:
+        q = self._client.table("lexical_ledger").select("*").eq("user_id", user_id)
+        if lang is not None:
+            q = q.eq("lang", lang)
+        if max_tier is not None:
+            q = q.lte("scaffold_tier", max_tier)
+        resp = q.order("next_review_at", desc=False).execute()
+        return [LexicalLedgerRow.model_validate(item) for item in (resp.data or [])]
+
+    def list_due_lexical_entries(
+        self,
+        user_id: str,
+        *,
+        before: datetime | None = None,
+        lang: str | None = None,
+        limit: int = 50,
+    ) -> list[LexicalLedgerRow]:
+        cutoff_iso = normalize_utc_iso(before or _utc_now())
+        q = (
+            self._client.table("lexical_ledger")
+            .select("*")
+            .eq("user_id", user_id)
+            .lt("scaffold_tier", 3)
+            .lte("next_review_at", cutoff_iso)
+        )
+        if lang is not None:
+            q = q.eq("lang", lang)
+        resp = q.order("next_review_at", desc=False).limit(limit).execute()
+        return [LexicalLedgerRow.model_validate(item) for item in (resp.data or [])]
+
+    # --- 5. concept_ledger ---
+    def get_concept(
+        self, user_id: str, canonical_key: str
+    ) -> ConceptLedgerRow | None:
+        resp = (
+            self._client.table("concept_ledger")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("canonical_key", canonical_key)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        return ConceptLedgerRow.model_validate(data[0]) if data else None
+
+    def upsert_concept(self, row: ConceptLedgerRow) -> ConceptLedgerRow:
+        payload = self._dump_row(row, exclude_none_timestamps=("updated_at",))
+        resp = (
+            self._client.table("concept_ledger")
+            .upsert(payload, on_conflict="user_id,canonical_key")
+            .execute()
+        )
+        return ConceptLedgerRow.model_validate((resp.data or [payload])[0])
+
+    def list_concepts(
+        self, user_id: str, *, domain: str | None = None
+    ) -> list[ConceptLedgerRow]:
+        q = self._client.table("concept_ledger").select("*").eq("user_id", user_id)
+        if domain is not None:
+            q = q.eq("domain", domain)
+        resp = q.order("updated_at", desc=True).execute()
+        return [ConceptLedgerRow.model_validate(item) for item in (resp.data or [])]
+
+    # --- 6. commute_flags ---
+    def create_commute_flag(
+        self, row: CommuteFlagRow, *, event_id: str | None = None
+    ) -> tuple[CommuteFlagRow, bool]:
+        with self.event_guard(row.user_id):
+            target_row = row
+            if event_id:
+                deterministic_id = _deterministic_flag_id(row.user_id, event_id)
+                if self.has_processed_event(row.user_id, event_id):
+                    existing = self.get_commute_flag(deterministic_id, row.user_id)
+                    if existing is not None:
+                        return existing, False
+                target_row = row.model_copy(update={"id": deterministic_id})
+                self._assert_row_ownership(
+                    "commute_flags", target_row.id, target_row.user_id
+                )
+                existing = self.get_commute_flag(target_row.id, target_row.user_id)
+                if existing is not None:
+                    self.record_processed_event(
+                        target_row.user_id,
+                        event_id,
+                        kind="commute_flag",
+                        result={"flag_id": existing.id},
+                    )
+                    return existing, False
+            else:
+                self._assert_row_ownership(
+                    "commute_flags", target_row.id, target_row.user_id
+                )
+
+            payload = self._dump_row(target_row, exclude_none_timestamps=("created_at",))
+            resp = (
+                self._client.table("commute_flags")
+                .upsert(payload, on_conflict="id", ignore_duplicates=True)
+                .execute()
+            )
+            data = resp.data or []
+            if data:
+                saved = CommuteFlagRow.model_validate(data[0])
+                created = True
+            else:
+                existing_after = self.get_commute_flag(target_row.id, target_row.user_id)
+                if existing_after is not None:
+                    saved = existing_after
+                    created = False
+                else:
+                    saved = CommuteFlagRow.model_validate(payload)
+                    created = True
+
+            if event_id:
+                self.record_processed_event(
+                    target_row.user_id,
+                    event_id,
+                    kind="commute_flag",
+                    result={"flag_id": saved.id},
+                )
+            return saved, created
+
+    def get_commute_flag(
+        self, flag_id: str, user_id: str
+    ) -> CommuteFlagRow | None:
+        resp = (
+            self._client.table("commute_flags")
+            .select("*")
+            .eq("id", flag_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        return CommuteFlagRow.model_validate(data[0]) if data else None
+
+    def list_commute_flags(
+        self,
+        user_id: str,
+        *,
+        inbox_status: str | None = None,
+        limit: int = 100,
+    ) -> list[CommuteFlagRow]:
+        q = self._client.table("commute_flags").select("*").eq("user_id", user_id)
+        if inbox_status is not None:
+            q = q.eq("inbox_status", inbox_status)
+        resp = q.order("created_at", desc=True).limit(limit).execute()
+        return [CommuteFlagRow.model_validate(item) for item in (resp.data or [])]
+
+    def update_commute_flag(
+        self, flag_id: str, user_id: str, patch: dict[str, Any]
+    ) -> CommuteFlagRow:
+        resp = (
+            self._client.table("commute_flags")
+            .update(patch)
+            .eq("id", flag_id)
+            .eq("user_id", user_id)
+            .execute()
+        )
+        data = resp.data or []
+        if not data:
+            raise KeyError(f"CommuteFlag {flag_id} not found for user {user_id}")
+        return CommuteFlagRow.model_validate(data[0])
+
+    # --- 7. dossiers ---
+    def get_dossier(self, dossier_id: str, user_id: str) -> DossierRow | None:
+        resp = (
+            self._client.table("dossiers")
+            .select("*")
+            .eq("id", dossier_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        return DossierRow.model_validate(data[0]) if data else None
+
+    def get_dossier_by_slug(self, user_id: str, slug: str) -> DossierRow | None:
+        resp = (
+            self._client.table("dossiers")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("slug", slug)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        return DossierRow.model_validate(data[0]) if data else None
+
+    def upsert_dossier(self, row: DossierRow) -> DossierRow:
+        self._assert_row_ownership("dossiers", row.id, row.user_id)
+        payload = self._dump_row(row, exclude_none_timestamps=("updated_at",))
+        resp = (
+            self._client.table("dossiers")
+            .upsert(payload, on_conflict="user_id,slug")
+            .execute()
+        )
+        return DossierRow.model_validate((resp.data or [payload])[0])
+
+    def list_dossiers(
+        self, user_id: str, *, domain: str | None = None
+    ) -> list[DossierRow]:
+        q = self._client.table("dossiers").select("*").eq("user_id", user_id)
+        if domain is not None:
+            q = q.eq("domain", domain)
+        resp = q.order("updated_at", desc=True).execute()
+        return [DossierRow.model_validate(item) for item in (resp.data or [])]
+
+    # --- 8. thesis_cards ---
+    def upsert_thesis_card(self, row: ThesisCardRow) -> ThesisCardRow:
+        self._assert_row_ownership("thesis_cards", row.id, row.user_id)
+        payload = self._dump_row(
+            row, exclude_none_timestamps=("next_review_at", "created_at")
+        )
+        resp = (
+            self._client.table("thesis_cards")
+            .upsert(payload, on_conflict="id")
+            .execute()
+        )
+        return ThesisCardRow.model_validate((resp.data or [payload])[0])
+
+    def get_thesis_card(self, card_id: str, user_id: str) -> ThesisCardRow | None:
+        resp = (
+            self._client.table("thesis_cards")
+            .select("*")
+            .eq("id", card_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        return ThesisCardRow.model_validate(data[0]) if data else None
+
+    def list_thesis_cards(
+        self, user_id: str, *, dossier_id: str | None = None
+    ) -> list[ThesisCardRow]:
+        q = self._client.table("thesis_cards").select("*").eq("user_id", user_id)
+        if dossier_id is not None:
+            q = q.eq("dossier_id", dossier_id)
+        resp = q.order("created_at", desc=True).execute()
+        return [ThesisCardRow.model_validate(item) for item in (resp.data or [])]
+
+    def update_thesis_card(
+        self, card_id: str, user_id: str, patch: dict[str, Any]
+    ) -> ThesisCardRow:
+        serialized = {
+            k: (normalize_utc_iso(v) if isinstance(v, datetime) else v)
+            for k, v in patch.items()
+        }
+        resp = (
+            self._client.table("thesis_cards")
+            .update(serialized)
+            .eq("id", card_id)
+            .eq("user_id", user_id)
+            .execute()
+        )
+        data = resp.data or []
+        if not data:
+            raise KeyError(f"ThesisCard {card_id} not found for user {user_id}")
+        return ThesisCardRow.model_validate(data[0])
+
+    # --- Event deduplication ---
+    def has_processed_event(self, user_id: str, event_id: str) -> bool:
+        with self._dedup_lock:
+            row = self._dedup_conn.execute(
+                "SELECT 1 FROM _processed_events WHERE user_id = ? AND event_id = ?",
+                (user_id, event_id),
+            ).fetchone()
+            return row is not None
+
+    def record_processed_event(
+        self,
+        user_id: str,
+        event_id: str,
+        *,
+        kind: str,
+        result: dict[str, Any] | None = None,
+    ) -> bool:
+        created_at = normalize_utc_iso(_utc_now())
+        with self._dedup_lock:
+            cur = self._dedup_conn.execute(
+                """
+                INSERT OR IGNORE INTO _processed_events (
+                    user_id, event_id, kind, result_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    event_id,
+                    kind,
+                    _json_dumps(result) if result is not None else None,
+                    created_at,
+                ),
+            )
+            return cur.rowcount > 0
+
+    @contextmanager
+    def event_guard(self, user_id: str) -> Iterator[None]:
+        with self._user_locks_guard:
+            lock = self._user_locks.setdefault(user_id, threading.RLock())
+        with lock:
+            yield
+
+    def claim_processed_event(
+        self, user_id: str, event_id: str, *, kind: str
+    ) -> bool:
+        return self.record_processed_event(user_id, event_id, kind=kind, result=None)
+
+    def finalize_processed_event(
+        self,
+        user_id: str,
+        event_id: str,
+        *,
+        kind: str,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        with self._dedup_lock:
+            self._dedup_conn.execute(
+                """
+                UPDATE _processed_events
+                SET kind = ?, result_json = ?
+                WHERE user_id = ? AND event_id = ?
+                """,
+                (
+                    kind,
+                    _json_dumps(result) if result is not None else None,
+                    user_id,
+                    event_id,
+                ),
+            )
+
+    def release_processed_event(self, user_id: str, event_id: str) -> None:
+        with self._dedup_lock:
+            self._dedup_conn.execute(
+                "DELETE FROM _processed_events WHERE user_id = ? AND event_id = ?",
+                (user_id, event_id),
+            )
+
+
+def create_db_client(
+    settings: WorkerSettings | None = None,
+    *,
+    force_offline: bool = False,
+    db_path: str | Path | None = None,
+) -> DatabaseStore:
+    """Create either OfflineSupabaseStore or LiveSupabaseStore based on configuration."""
+    cfg = settings or get_settings()
+    if force_offline or cfg.is_offline_mode:
+        target = (
+            db_path
+            if db_path is not None
+            else (cfg.resolved_local_data_dir / "offline_supabase.db")
+        )
+        return OfflineSupabaseStore(
+            db_path=target,
+            default_profile=cfg.default_user_profile,
+        )
+    dedup_path = cfg.resolved_local_data_dir / "event_dedup.db"
+    return LiveSupabaseStore(dedup_db_path=dedup_path, settings=cfg)

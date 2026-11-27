@@ -1,0 +1,1092 @@
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  CommuteHotzone,
+  CommuteView,
+  InlinePeekCapsule,
+  deduplicateSyntaxArcs,
+  getDeterministicMcqOptions,
+  sanitizeSvgFormula,
+  segmentSentenceText,
+} from "@/features/commute";
+import {
+  createMemoryMagazineBackend,
+  resetMagazineBackend,
+  setMagazineBackend,
+} from "@/lib/offlineMagazine";
+import {
+  SEED_ARTICLE_AI_ID,
+  SEED_ARTICLE_DE_ID,
+  SEED_ARTICLE_DIGEST_ID,
+  SEED_ARTICLE_FINANCE_ID,
+  SEED_BUNDLES_BY_ID,
+} from "@/lib/seedData";
+import { useAppStore } from "@/store/useAppStore";
+
+describe("M4.2 Mobile Commute Mode (F17)", () => {
+  beforeEach(() => {
+    resetMagazineBackend();
+    setMagazineBackend(createMemoryMagazineBackend());
+    useAppStore.getState().resetStoreForTesting();
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("segments overlapping & nested CharRanges without duplicating or dropping text, deduplicates Satzklammer arcs, and sanitizes SVG", () => {
+    const finBundle = SEED_BUNDLES_BY_ID[SEED_ARTICLE_FINANCE_ID];
+    const finS1 = finBundle.paragraphs[0].sentences[0];
+    const finArcs = deduplicateSyntaxArcs(
+      finS1.xray,
+      finS1.jaDeMorphology,
+      finS1.rawText.length
+    );
+    const finSegments = segmentSentenceText(
+      finS1.rawText,
+      finS1.xray,
+      finS1.targets,
+      finArcs
+    );
+    expect(finSegments.map((s) => s.text).join("")).toBe(finS1.rawText);
+    expect(finSegments.some((s) => s.target?.lemma === "tail" && s.isDimClause)).toBe(
+      true
+    );
+    expect(
+      finSegments.some((s) => s.target?.lemma === "anticipate" && s.isDimClause)
+    ).toBe(true);
+
+    const deBundle = SEED_BUNDLES_BY_ID[SEED_ARTICLE_DE_ID];
+    const deS1 = deBundle.paragraphs[0].sentences[0];
+    const deArcs = deduplicateSyntaxArcs(
+      deS1.xray,
+      deS1.jaDeMorphology,
+      deS1.rawText.length
+    );
+    expect(deArcs).toHaveLength(1);
+    expect(deArcs[0].kind).toBe("satzklammer");
+    const deSegments = segmentSentenceText(
+      deS1.rawText,
+      deS1.xray,
+      deS1.targets,
+      deArcs
+    );
+    expect(deSegments.map((s) => s.text).join("")).toBe(deS1.rawText);
+
+    const pareTarget = finBundle.paragraphs[1].sentences[0].targets[0];
+    const mcqOpts = getDeterministicMcqOptions(pareTarget, "s2");
+    expect(mcqOpts).toHaveLength(2);
+    expect(mcqOpts.find((o) => o.isCorrect)?.choice).toBe(
+      pareTarget.mcqChoices[0]
+    );
+
+    const dirtySvg =
+      '<svg onload="alert(1)"><script>alert(2)</script><foreignObject><div>bad</div></foreignObject><text onclick="evil()">OK</text></svg>';
+    const cleanSvg = sanitizeSvgFormula(dirtySvg);
+    expect(cleanSvg).not.toContain("<script");
+    expect(cleanSvg).not.toContain("<foreignObject");
+    expect(cleanSvg).not.toContain("onload");
+    expect(cleanSvg).not.toContain("onclick");
+    expect(cleanSvg).toContain("<text>OK</text>");
+  });
+
+  it("renders MorningPulseFeed with MORNING_DIGEST pinned, excludes COLD_ARCHIVE, zero 999+ red dots, and handles sync/offline/navigation", async () => {
+    const coldArticle = {
+      ...useAppStore.getState().articles[0],
+      id: "99999999-9999-4999-8999-999999999999",
+      funnel_stage: "COLD_ARCHIVE" as const,
+      title: "Archived Old Story Should Not Appear",
+    };
+    useAppStore.setState((s) => ({
+      articles: [...s.articles, coldArticle],
+    }));
+
+    render(<CommuteView />);
+
+    expect(
+      screen.getByTestId(`morning-digest-card-${SEED_ARTICLE_DIGEST_ID}`)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId(`feed-card-${SEED_ARTICLE_FINANCE_ID}`)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Archived Old Story Should Not Appear")
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/999\+/)).not.toBeInTheDocument();
+
+    // Toggle offline simulation & sync magazine
+    fireEvent.click(screen.getByTestId("offline-sim-toggle"));
+    expect(useAppStore.getState().isOfflineSimulated).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("sync-magazine-btn"));
+    });
+    expect(screen.getByText(/3 天离线弹匣已对账同步/)).toBeInTheDocument();
+
+    // Play morning digest radio
+    await act(async () => {
+      fireEvent.click(screen.getByTestId(`play-digest-${SEED_ARTICLE_DIGEST_ID}`));
+    });
+    expect(useAppStore.getState().audioState.articleId).toBe(
+      SEED_ARTICLE_DIGEST_ID
+    );
+
+    // Click Finance card -> opens reader
+    await act(async () => {
+      fireEvent.click(screen.getByTestId(`feed-card-${SEED_ARTICLE_FINANCE_ID}`));
+    });
+    expect(useAppStore.getState().commuteSubView).toBe("reader");
+    expect(useAppStore.getState().activeArticleId).toBe(
+      SEED_ARTICLE_FINANCE_ID
+    );
+  });
+
+  it("syncs sticky mini audio bar with paragraph spotlight, auto-scroll, and handles folded L1 concepts & Inline Peek", async () => {
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_AI_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+    useAppStore.getState().setOfflineSimulated(true);
+
+    render(<CommuteView />);
+
+    // Folded L1 concept p1 is collapsed initially
+    const foldedBtn = screen.getByTestId("folded-concept-p1");
+    expect(foldedBtn).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByTestId("sentence-card-s1")
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(foldedBtn);
+    expect(foldedBtn).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("sentence-card-s1")).toBeInTheDocument();
+
+    // Audio play + seek to p2 (26s)
+    await act(async () => {
+      await useAppStore
+        .getState()
+        .playArticleParagraph(SEED_ARTICLE_AI_ID, "p1", 0);
+      await useAppStore.getState().seekAudio(26);
+    });
+
+    const p2El = document.querySelector('[data-pid="p2"]');
+    expect(p2El).toHaveAttribute("data-active-audio", "true");
+    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalled();
+
+    // Inline Peek capsules collapsed by default -> expand formula & figure
+    const formulaCapsule = screen.getByTestId("inline-peek-eq_sparse_attn");
+    expect(
+      screen.queryByTestId("inline-svg-eq_sparse_attn")
+    ).not.toBeInTheDocument();
+    fireEvent.click(within(formulaCapsule).getByRole("button"));
+    expect(screen.getByTestId("inline-svg-eq_sparse_attn")).toBeInTheDocument();
+    expect(
+      screen.getByText(/筛选后的子集 K_B 替代全量序列 K/)
+    ).toBeInTheDocument();
+
+    const figCapsule = screen.getByTestId("inline-peek-fig_sparse_router");
+    await act(async () => {
+      fireEvent.click(within(figCapsule).getByRole("button"));
+    });
+    expect(
+      screen.getByTestId("inline-img-fallback-fig_sparse_router")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/图1展示路由头先对KV块做粗粒度打分/)
+    ).toBeInTheDocument();
+  });
+
+  it("toggles Syntax X-Ray with 45% dimmed clause, German Satzklammer SVG arc, and 4-Tier scaffolds + MCQ + Slash Mastered + Paragraph Pass", async () => {
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+
+    render(<CommuteView />);
+
+    // Toggle X-Ray on FIN_S1
+    const s1Card = screen.getByTestId("sentence-card-s1");
+    fireEvent.click(s1Card);
+    expect(s1Card).toHaveAttribute("data-xray-active", "true");
+    expect(screen.getByTestId("satzklammer-svg")).toBeInTheDocument();
+
+    // Verify 45% opacity dim class present in s1 while targets remain intact
+    const s1Html = screen.getByTestId("sentence-raw-s1").innerHTML;
+    expect(s1Html).toContain("opacity-45");
+
+    // Tier 0 inline gloss visible immediately
+    expect(screen.getByTestId("tier0-gloss-tail")).toBeInTheDocument();
+
+    // Tier 1 (pare) -> Yanagisawa 2-choice MCQ
+    const pareEl = document.querySelector('[data-target-lemma="pare"]')!;
+    expect(pareEl).toHaveAttribute("data-scaffold-tier", "1");
+    fireEvent.click(pareEl);
+    const popoverPare = screen.getByTestId("target-popover-pare");
+    expect(popoverPare).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(within(popoverPare).getByText("削减仓位"));
+    });
+    expect(
+      within(popoverPare).getByText(/判断准确，记忆稳定性已提升/)
+    ).toBeInTheDocument();
+
+    // Tier 2 (anticipate) -> bg-amber-400/12, click triggers recordLookup (Lapse)
+    const anticipateEl = document.querySelector(
+      '[data-target-lemma="anticipate"]'
+    )!;
+    expect(anticipateEl.className).toContain("bg-amber-400/12");
+
+    // Tier 3 (repo) -> completely clean plain text, clickable for silent lookup
+    const repoEl = document.querySelector('[data-target-lemma="repo"]')!;
+    expect(repoEl.className).not.toContain("bg-amber-400/12");
+    expect(repoEl.className).not.toContain("border-b");
+    await act(async () => {
+      fireEvent.click(repoEl);
+    });
+    expect(
+      useAppStore
+        .getState()
+        .lexicalLedger.find((r) => r.lemma === "repo")?.lapses
+    ).toBeGreaterThanOrEqual(1);
+
+    // Slash Mastered on tail -> tier=3, S=365
+    const tailEl = document.querySelector('[data-target-lemma="tail"]')!;
+    fireEvent.click(tailEl);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("slash-mastered-tail"));
+    });
+    const tailRow = useAppStore
+      .getState()
+      .lexicalLedger.find((r) => r.lemma === "tail");
+    expect(tailRow?.scaffold_tier).toBe(3);
+    expect(tailRow?.fsrs_stability).toBe(365);
+
+    // Paragraph pass on p1 without clicking anticipate -> anticipate upgrades
+    const antBefore = useAppStore
+      .getState()
+      .lexicalLedger.find((r) => r.lemma === "anticipate")?.reps ?? 0;
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("pass-paragraph-p1"));
+    });
+    const antAfter = useAppStore
+      .getState()
+      .lexicalLedger.find((r) => r.lemma === "anticipate")?.reps ?? 0;
+    expect(antAfter).toBe(antBefore + 1);
+  });
+
+  it("reveals single-sentence zhTranslation via toggle, long-press, and swipe-right, triggers lookup Lapse, and auto-collapses on scroll/switch", async () => {
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+
+    render(<CommuteView />);
+
+    // 1. Swipe-right on s1 reveals translation & triggers silent lookup for Tier 2 'anticipate'
+    const s1Card = screen.getByTestId("sentence-card-s1");
+    await act(async () => {
+      fireEvent.pointerDown(s1Card, { clientX: 20, clientY: 50, button: 0 });
+      fireEvent.pointerUp(s1Card, { clientX: 90, clientY: 52, button: 0 });
+    });
+    expect(
+      screen.getByTestId("sentence-translation-s1")
+    ).toBeInTheDocument();
+    expect(
+      useAppStore
+        .getState()
+        .lexicalLedger.find((r) => r.lemma === "anticipate")?.lapses
+    ).toBeGreaterThanOrEqual(1);
+
+    // 2. Opening s2 translation auto-collapses s1
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("toggle-translation-s2"));
+    });
+    expect(
+      screen.queryByTestId("sentence-translation-s1")
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId("sentence-translation-s2")
+    ).toBeInTheDocument();
+
+    // 3. Scrolling reader auto-collapses translation
+    fireEvent.scroll(screen.getByTestId("syntax-xray-reader"));
+    expect(
+      screen.queryByTestId("sentence-translation-s2")
+    ).not.toBeInTheDocument();
+
+    // 4. Long-press (>=450ms) reveals translation
+    vi.useFakeTimers();
+    await act(async () => {
+      fireEvent.pointerDown(s1Card, { clientX: 40, clientY: 40, button: 0 });
+      vi.advanceTimersByTime(500);
+      fireEvent.pointerUp(s1Card, { clientX: 40, clientY: 40, button: 0 });
+    });
+    expect(
+      screen.getByTestId("sentence-translation-s1")
+    ).toBeInTheDocument();
+  });
+
+  it("renders TriLingualRelayPanel (JA hideFurigana, verbLego, falseFriends, DE compoundSplits, DiglotWeave) and toggles kana/phonemes", async () => {
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+
+    render(<CommuteView />);
+
+    const jaCard = screen.getByTestId("ja-atomic-card");
+    expect(jaCard).toBeInTheDocument();
+    expect(within(jaCard).getByText("意識された")).toBeInTheDocument();
+    expect(within(jaCard).getAllByText(/不調/).length).toBeGreaterThanOrEqual(1);
+    // hideFurigana: false -> reading shown
+    expect(within(jaCard).getByText("べいちょうききんり")).toBeInTheDocument();
+
+    // Click kana chip 'あ' or 'き' (き is already unlocked, let's click 'ゆ' which is not in initial unlockedKana)
+    const yuBtn = within(jaCard).getByRole("button", { name: "ゆ" });
+    expect(useAppStore.getState().unlockedKana).not.toContain("ゆ");
+    fireEvent.click(yuBtn);
+    expect(useAppStore.getState().unlockedKana).toContain("ゆ");
+
+    // Click DE phoneme 'st' -> toggles off since 'st' starts unlocked, or click again to restore
+    const deCard = screen.getByTestId("de-atomic-card");
+    expect(within(deCard).getByText("Anleiherenditen")).toBeInTheDocument();
+    const stBtn = within(deCard).getByRole("button", { name: "st" });
+    fireEvent.click(stBtn);
+    expect(useAppStore.getState().unlockedPhonemes).not.toContain("st");
+
+    // Switch to MORNING_DIGEST -> verify DIGLOT_WEAVE + jaAtomic hideFurigana
+    await act(async () => {
+      await useAppStore.getState().selectArticle(SEED_ARTICLE_DIGEST_ID);
+    });
+    expect(screen.getByTestId("diglot-weave-s1")).toBeInTheDocument();
+    const digestJaCard = screen.getByTestId("ja-atomic-card");
+    // 日銀 has hideFurigana: true -> reading 'にちぎん' hidden in auto mode
+    expect(
+      within(digestJaCard).queryByText("にちぎん")
+    ).not.toBeInTheDocument();
+    // Toggle furigana mode to 'show' -> 'にちぎん' appears
+    fireEvent.click(screen.getByTestId("furigana-toggle-btn"));
+    expect(within(digestJaCard).getByText("にちぎん")).toBeInTheDocument();
+
+    // Switch to German L1_PULSE -> verify Satzklammer SVG on DE_S1
+    await act(async () => {
+      await useAppStore.getState().selectArticle(SEED_ARTICLE_DE_ID);
+    });
+    fireEvent.click(screen.getByTestId("sentence-card-s1"));
+    expect(screen.getByTestId("satzklammer-svg")).toBeInTheDocument();
+  });
+
+  it("handles CommuteHotzone 1s Flag & 10s Voice Memo (hold + release and offline outbox)", async () => {
+    useAppStore.getState().setOfflineSimulated(true);
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+
+    render(<CommuteView />);
+
+    const initialFlagCount = useAppStore.getState().commuteFlags.length;
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("hotzone-flag-btn"));
+    });
+    expect(useAppStore.getState().commuteFlags.length).toBe(
+      initialFlagCount + 1
+    );
+    expect(
+      useAppStore
+        .getState()
+        .articles.find((a) => a.id === SEED_ARTICLE_FINANCE_ID)?.is_pinned
+    ).toBe(true);
+    expect(useAppStore.getState().pendingOutboxCount).toBeGreaterThanOrEqual(1);
+
+    // 10s Voice Memo pointerDown -> pointerUp
+    const memoBtn = screen.getByTestId("hotzone-memo-btn");
+    await act(async () => {
+      fireEvent.pointerDown(memoBtn, { button: 0 });
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+    await act(async () => {
+      fireEvent.pointerUp(memoBtn);
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+    expect(useAppStore.getState().commuteFlags[0].voice_memo_transcript).toBe(
+      "[语音备忘待转写]"
+    );
+  });
+
+  it("supports FsrsFastDeck (lexical review, ⚡ 已熟斩掉, and causal-domino thesis_cards) & FluencyLoopPlayer + Personal-Phase Compliance", async () => {
+    render(<CommuteView />);
+
+    // 1. Fast Deck
+    fireEvent.click(screen.getByTestId("commute-tab-fast_deck"));
+    expect(screen.getByTestId("fsrs-fast-deck")).toBeInTheDocument();
+    expect(screen.getByTestId("lexical-card-tail")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("reveal-lexical-answer"));
+    expect(screen.getByText(/missed by a couple basis points/)).toBeInTheDocument();
+
+    // Slash Mastered on 'tail' -> S=365, tier=3
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("fast-deck-slash-btn"));
+    });
+    const tailRow = useAppStore
+      .getState()
+      .lexicalLedger.find((r) => r.lemma === "tail");
+    expect(tailRow?.scaffold_tier).toBe(3);
+    expect(tailRow?.fsrs_stability).toBe(365);
+
+    // Review next lexical card ('pare') with Good (3)
+    const pareBefore =
+      useAppStore.getState().lexicalLedger.find((r) => r.lemma === "pare")
+        ?.fsrs_stability ?? 0;
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("lex-rate-3"));
+    });
+    const pareAfter =
+      useAppStore.getState().lexicalLedger.find((r) => r.lemma === "pare")
+        ?.fsrs_stability ?? 0;
+    expect(pareAfter).toBeGreaterThan(pareBefore);
+
+    // Switch to causal-domino thesis cards
+    fireEvent.click(screen.getByTestId("fast-deck-tab-thesis"));
+    expect(screen.getByText(/请回想此关键因果传导环/)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("reveal-thesis-answer"));
+    expect(screen.getByText(/Counter-Steelman/)).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("thesis-rate-4"));
+    });
+    expect(useAppStore.getState().pendingOutboxCount).toBeGreaterThanOrEqual(3);
+
+    // 2. Fluency Loop
+    fireEvent.click(screen.getByTestId("commute-tab-fluency_loop"));
+    expect(screen.getByTestId("fluency-loop-player")).toBeInTheDocument();
+    expect(screen.getAllByText(/7天清理豁免/).length).toBeGreaterThanOrEqual(1);
+    expect(
+      screen.getByTestId(`fluency-item-${SEED_ARTICLE_DIGEST_ID}`)
+    ).toBeInTheDocument();
+
+    // Promote finance article into fluency_loop
+    await act(async () => {
+      fireEvent.click(
+        screen.getByTestId(`promote-fluency-${SEED_ARTICLE_FINANCE_ID}`)
+      );
+    });
+    expect(
+      screen.getByTestId(`fluency-item-${SEED_ARTICLE_FINANCE_ID}`)
+    ).toBeInTheDocument();
+
+    // Play fluency track
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("fluency-play-pause-btn"));
+    });
+    expect(useAppStore.getState().audioState.isPlaying).toBe(true);
+
+    // Personal-phase compliance: no login/signup/billing/plaza
+    const bodyText = document.body.textContent ?? "";
+    expect(bodyText).not.toMatch(/login|signup|stripe|subscription_billing|public_plaza/i);
+  });
+
+  it("handles Tier 1 wrong MCQ lapse, cached InlinePeek image bytes, 10s memo auto-stop, and fluency track removal", async () => {
+    // 1. Cached .webp image in InlinePeekCapsule
+    const backend = createMemoryMagazineBackend();
+    setMagazineBackend(backend);
+    await backend.writeBytes(
+      `magazine/${SEED_ARTICLE_AI_ID}/figures/fig_sparse_router.webp`,
+      new Uint8Array([82, 73, 70, 70])
+    );
+
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_AI_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+
+    render(<CommuteView />);
+
+    // Wrong MCQ answer on p2 'prune' (Tier 1)
+    const pruneEl = document.querySelector('[data-target-lemma="prune"]')!;
+    fireEvent.click(pruneEl);
+    const popoverPrune = screen.getByTestId("target-popover-prune");
+    await act(async () => {
+      fireEvent.click(within(popoverPrune).getByText("预先填充"));
+    });
+    expect(within(popoverPrune).getByText(/已记为 Lapse/)).toBeInTheDocument();
+
+    // Expand cached InlinePeek figure -> renders <img> instead of fallback
+    const figCapsule = screen.getByTestId("inline-peek-fig_sparse_router");
+    await act(async () => {
+      fireEvent.click(within(figCapsule).getByRole("button"));
+    });
+    expect(
+      screen.getByAltText("Figure 1: Block-Sparse KV Router Architecture")
+    ).toBeInTheDocument();
+
+    // 2. 10s Voice Memo auto-stop at 10s
+    vi.useFakeTimers();
+    const memoBtn = screen.getByTestId("hotzone-memo-btn");
+    await act(async () => {
+      fireEvent.click(memoBtn);
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+    expect(useAppStore.getState().commuteFlags[0].voice_memo_transcript).toBe(
+      "[语音备忘待转写]"
+    );
+
+    // 3. Remove from Fluency Loop
+    vi.useRealTimers();
+    fireEvent.click(screen.getByTestId("commute-tab-fluency_loop"));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByTestId(`remove-fluency-${SEED_ARTICLE_DIGEST_ID}`)
+      );
+    });
+    expect(
+      screen.queryByTestId(`fluency-item-${SEED_ARTICLE_DIGEST_ID}`)
+    ).not.toBeInTheDocument();
+  });
+
+  it("sanitizes XSS vectors in SVG formulas with DOM allowlist and upgrades satzklammer arc kind on collision", () => {
+    const vectors = [
+      '<svg/onload=alert(1)><text>x</text></svg>',
+      '<svg><img/onerror=alert(1) src=x></svg>',
+      '<svg><a href=javascript:alert(1)><text>x</text></a></svg>',
+      '<svg><style>body{background:url(javascript:alert(1))}<text>x</text></svg>',
+      '<svg><set attributeName="href" to="javascript:alert(1)"/></svg>',
+      '<svg><animate attributeName="xlink:href" values="javascript:alert(1)"/><text style="background:url(javascript:alert(1))">safe</text></svg>',
+    ];
+
+    for (const vec of vectors) {
+      const clean = sanitizeSvgFormula(vec);
+      const container = document.createElement("div");
+      container.innerHTML = clean;
+
+      expect(
+        container.querySelectorAll(
+          "script,style,foreignObject,iframe,object,embed,img,a,set,animate,animateTransform,animateMotion"
+        ).length
+      ).toBe(0);
+
+      for (const el of Array.from(container.querySelectorAll("*"))) {
+        for (const attr of Array.from(el.attributes)) {
+          expect(attr.name.toLowerCase().startsWith("on")).toBe(false);
+          expect(attr.value.toLowerCase()).not.toContain("javascript:");
+          expect(attr.value.toLowerCase()).not.toContain("vbscript:");
+          expect(attr.value.toLowerCase()).not.toContain("data:text/html");
+          expect(attr.value.toLowerCase()).not.toContain("data:image/svg+xml");
+        }
+      }
+    }
+
+    const legitimateSvg =
+      '<svg viewBox="0 0 120 40"><defs><linearGradient id="grad" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8"/></linearGradient></defs><text x="10" y="24" fill="url(#grad)">E=mc^2</text></svg>';
+    const cleanLegit = sanitizeSvgFormula(legitimateSvg);
+    expect(cleanLegit).toContain("<svg");
+    expect(cleanLegit).toContain("linearGradient");
+    expect(cleanLegit).toContain("E=mc^2");
+
+    // deduplicateSyntaxArcs upgrades kind to "satzklammer" on collision with untyped xray arc
+    const text = "Die Bank hat neue Regeln angekündigt.";
+    const upgraded = deduplicateSyntaxArcs(
+      {
+        subjectRanges: [],
+        verbRanges: [],
+        objectRanges: [],
+        dimClauseRanges: [],
+        syntaxArcs: [
+          {
+            fromRange: [9, 12],
+            toRange: [25, 36],
+            label: "arc",
+          },
+        ],
+      },
+      {
+        satzklammerArc: {
+          auxRange: [9, 12],
+          verbEndRange: [25, 36],
+          label: "hat ... angekündigt",
+        },
+      },
+      text.length
+    );
+    expect(upgraded).toHaveLength(1);
+    expect(upgraded[0].kind).toBe("satzklammer");
+    expect(upgraded[0].label).toBe("hat ... angekündigt");
+  });
+
+  it("auto-collapses sentence translation on window scroll and prevents sticky audio bar top-0 collision", async () => {
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+
+    render(<CommuteView />);
+
+    const audioBar = screen.getByTestId("sticky-audio-bar");
+    expect(audioBar.style.top).toContain("--commute-header-offset");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("toggle-translation-s1"));
+    });
+    expect(screen.getByTestId("sentence-translation-s1")).toBeInTheDocument();
+
+    fireEvent.scroll(window);
+    expect(
+      screen.queryByTestId("sentence-translation-s1")
+    ).not.toBeInTheDocument();
+  });
+
+  it("prevents stuck voice memo on empty store and prevents duplicate flags on rapid pointerDown + pointerUp + 10s timer", async () => {
+    // Empty store check
+    useAppStore.setState({
+      articles: [],
+      activeArticleId: null,
+      activeBundle: null,
+      audioState: {
+        articleId: null,
+        paragraphId: null,
+        positionSec: 0,
+        isPlaying: false,
+        durationSec: 0,
+      },
+    });
+    const emptyFlagsBefore = useAppStore.getState().commuteFlags.length;
+    const { unmount } = render(<CommuteHotzone />);
+    const emptyMemoBtn = screen.getByTestId("hotzone-memo-btn");
+    await act(async () => {
+      fireEvent.pointerDown(emptyMemoBtn, { button: 0 });
+      fireEvent.pointerUp(emptyMemoBtn);
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+    expect(useAppStore.getState().commuteFlags).toHaveLength(emptyFlagsBefore);
+    unmount();
+
+    // Rapid pointerDown + pointerUp + 10s timer advance -> exactly 1 flag
+    useAppStore.getState().resetStoreForTesting();
+    useAppStore.getState().setOfflineSimulated(true);
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    vi.useFakeTimers();
+
+    render(<CommuteHotzone />);
+    const memoBtn = screen.getByTestId("hotzone-memo-btn");
+    const flagsBefore = useAppStore.getState().commuteFlags.length;
+
+    await act(async () => {
+      fireEvent.pointerDown(memoBtn, { button: 0 });
+      fireEvent.pointerUp(memoBtn);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+    expect(useAppStore.getState().commuteFlags).toHaveLength(flagsBefore + 1);
+  });
+
+  it("does not skip next lexical card in FsrsFastDeck when current card graduates to Tier 3", async () => {
+    const baseRow = useAppStore.getState().lexicalLedger[0];
+    useAppStore.setState({
+      lexicalLedger: [
+        {
+          ...baseRow,
+          id: "lex-alpha",
+          lemma: "alpha",
+          scaffold_tier: 2,
+          fsrs_stability: 15,
+        },
+        {
+          ...baseRow,
+          id: "lex-beta",
+          lemma: "beta",
+          scaffold_tier: 1,
+          fsrs_stability: 5,
+        },
+        {
+          ...baseRow,
+          id: "lex-gamma",
+          lemma: "gamma",
+          scaffold_tier: 0,
+          fsrs_stability: 1,
+        },
+      ],
+      commuteSubView: "fast_deck",
+    });
+
+    render(<CommuteView />);
+    expect(screen.getByTestId("lexical-card-alpha")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("lex-rate-4"));
+    });
+
+    const alphaAfter = useAppStore
+      .getState()
+      .lexicalLedger.find((r) => r.lemma === "alpha");
+    expect(alphaAfter?.scaffold_tier).toBe(3);
+    expect(screen.getByTestId("lexical-card-beta")).toBeInTheDocument();
+  });
+
+  it("resets InlinePeekCapsule cached blob URL when switching from cached article to uncached article", async () => {
+    const backend = createMemoryMagazineBackend();
+    setMagazineBackend(backend);
+    useAppStore.getState().setOfflineSimulated(true);
+
+    const artA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+    const artB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+    await backend.writeBytes(
+      `magazine/${artA}/figures/fig1.webp`,
+      new Uint8Array([82, 73, 70, 70])
+    );
+
+    const asset = {
+      assetId: "fig1",
+      kind: "figure" as const,
+      label: "Figure 1 Shared Id",
+      r2ImageKey: "users/00000000-0000-0000-0000-000000000001/bundles/fig1.webp",
+      svgFormula: null,
+      audioIntuitionZh: "测试缓存切换",
+    };
+
+    const { rerender } = render(
+      <InlinePeekCapsule articleId={artA} asset={asset} />
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button"));
+    });
+    const imgEl = screen.getByAltText("Figure 1 Shared Id") as HTMLImageElement;
+    expect(imgEl.getAttribute("src")).toMatch(/^blob:/);
+
+    await act(async () => {
+      rerender(<InlinePeekCapsule articleId={artB} asset={asset} />);
+    });
+
+    expect(screen.getByTestId("inline-img-fallback-fig1")).toBeInTheDocument();
+    expect(screen.queryByAltText("Figure 1 Shared Id")).not.toBeInTheDocument();
+  });
+
+  it("disables Tier 1 MCQ option buttons after first selection to prevent duplicate answerMcq", async () => {
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+
+    render(<CommuteView />);
+
+    const pareEl = document.querySelector('[data-target-lemma="pare"]')!;
+    fireEvent.click(pareEl);
+
+    const popoverPare = screen.getByTestId("target-popover-pare");
+    const opt1 = within(popoverPare).getByRole("button", { name: "削减仓位" });
+    const opt2 = within(popoverPare).getByRole("button", { name: "成对匹配" });
+
+    await act(async () => {
+      fireEvent.click(opt1);
+    });
+
+    expect(opt1).toBeDisabled();
+    expect(opt2).toBeDisabled();
+
+    const mcqCountBefore = useAppStore
+      .getState()
+      .outbox.filter((e) => e.type === "fsrs_event" && e.payload.kind === "mcq_answer").length;
+
+    await act(async () => {
+      fireEvent.click(opt2);
+    });
+
+    const mcqCountAfter = useAppStore
+      .getState()
+      .outbox.filter((e) => e.type === "fsrs_event" && e.payload.kind === "mcq_answer").length;
+
+    expect(mcqCountBefore).toBe(1);
+    expect(mcqCountAfter).toBe(1);
+  });
+
+  it("preserves active voice memo across fast_deck tab switch and stops cleanly via click or 10s timer", async () => {
+    useAppStore.getState().setOfflineSimulated(true);
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+
+    // 1. Start in reader -> switch to fast_deck -> switch back to reader -> click stop
+    render(<CommuteView />);
+    const flagsBefore = useAppStore.getState().commuteFlags.length;
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+
+    fireEvent.click(screen.getByTestId("commute-tab-fast_deck"));
+    expect(screen.getByTestId("fsrs-fast-deck")).toBeInTheDocument();
+    expect(screen.getByTestId("commute-hotzone")).toHaveAttribute("hidden");
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+
+    fireEvent.click(screen.getByTestId("commute-tab-reader"));
+    expect(screen.getByTestId("commute-hotzone")).not.toHaveAttribute("hidden");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+    expect(useAppStore.getState().commuteFlags).toHaveLength(flagsBefore + 1);
+    expect(useAppStore.getState().commuteFlags[0].voice_memo_transcript).toBe(
+      "[语音备忘待转写]"
+    );
+
+    // 2. Start in reader -> switch to fast_deck -> switch back to reader -> 10s auto-stop timer
+    vi.useFakeTimers();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+
+    fireEvent.click(screen.getByTestId("commute-tab-fast_deck"));
+    fireEvent.click(screen.getByTestId("commute-tab-reader"));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+    expect(useAppStore.getState().commuteFlags).toHaveLength(flagsBefore + 2);
+  });
+
+  it("recovers cleanly when standalone CommuteHotzone mounts with isRecordingMemo=true or unmounts mid-recording", async () => {
+    useAppStore.getState().setOfflineSimulated(true);
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+
+    // 1. Mount while store is already recording -> click stops cleanly
+    await act(async () => {
+      await useAppStore.getState().startVoiceMemo();
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+
+    const flagsBefore = useAppStore.getState().commuteFlags.length;
+    const { unmount } = render(<CommuteHotzone />);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+    expect(useAppStore.getState().commuteFlags).toHaveLength(flagsBefore + 1);
+    unmount();
+
+    // 2. Mount while store is already recording -> pointerDown stops cleanly without restarting
+    await act(async () => {
+      await useAppStore.getState().startVoiceMemo();
+    });
+    const view2 = render(<CommuteHotzone />);
+    await act(async () => {
+      fireEvent.pointerDown(screen.getByTestId("hotzone-memo-btn"), { button: 0 });
+      fireEvent.pointerUp(screen.getByTestId("hotzone-memo-btn"));
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+    expect(useAppStore.getState().commuteFlags).toHaveLength(flagsBefore + 2);
+    view2.unmount();
+
+    // 3. Unmount while recording -> finalizes recording so store is not wedged on remount
+    const view3 = render(<CommuteHotzone />);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+    await act(async () => {
+      view3.unmount();
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+    expect(useAppStore.getState().commuteFlags).toHaveLength(flagsBefore + 3);
+  });
+
+  it("strips unclosed and external CSS url(...) in SVG attributes across DOMParser, template, and non-DOM fallback paths", () => {
+    const unclosedVectors = [
+      '<svg><path style="background:url(https://evil.com/unclosed"/></svg>',
+      '<svg><path d="M0 0" fill="url(https://evil.com/unclosed"/></svg>',
+      '<svg><path style="fill:url(#grad1); background:url(https://evil.com/unclosed"/></svg>',
+    ];
+    const safeSvg =
+      '<svg viewBox="0 0 10 10"><path d="M0 0" fill="url(#grad1)"/></svg>';
+
+    const assertSanitized = () => {
+      for (const vec of unclosedVectors) {
+        const clean = sanitizeSvgFormula(vec);
+        expect(clean.toLowerCase()).not.toContain("evil.com");
+        expect(clean.toLowerCase()).not.toContain("style=");
+        expect(clean.toLowerCase()).not.toContain("fill=");
+      }
+      const cleanSafe = sanitizeSvgFormula(safeSvg);
+      expect(cleanSafe).toContain("url(#grad1)");
+      expect(cleanSafe).toContain('d="M0 0"');
+    };
+
+    // 1. Default DOMParser path
+    assertSanitized();
+
+    // 2. <template> fallback path (DOMParser unavailable)
+    const origDOMParser = globalThis.DOMParser;
+    vi.stubGlobal("DOMParser", undefined);
+    try {
+      assertSanitized();
+    } finally {
+      vi.stubGlobal("DOMParser", origDOMParser);
+    }
+
+    // 3. Non-DOM regex/allowlist fallback path (DOMParser and document unavailable)
+    const origDocument = globalThis.document;
+    vi.stubGlobal("DOMParser", undefined);
+    vi.stubGlobal("document", undefined);
+    try {
+      assertSanitized();
+    } finally {
+      vi.stubGlobal("DOMParser", origDOMParser);
+      vi.stubGlobal("document", origDocument);
+    }
+  });
+
+  it("handles unmount while startVoiceMemo is pending with immediate remount, external stop on standalone CommuteHotzone, and slow >300ms stop tap", async () => {
+    useAppStore.getState().setOfflineSimulated(true);
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+
+    // 1. Unmount while startVoiceMemo is pending -> immediate remount BEFORE resolve -> resolve -> click on remount starts cleanly
+    const origStartVoiceMemo = useAppStore.getState().startVoiceMemo;
+    let resolvePendingStart!: (val: boolean) => void;
+    let startCallCount = 0;
+    const startSpy = vi.fn(async (flagId?: string) => {
+      startCallCount += 1;
+      if (startCallCount === 1) {
+        return await new Promise<boolean>((resolve) => {
+          resolvePendingStart = (ok: boolean) => {
+            useAppStore.setState({ isRecordingMemo: ok });
+            resolve(ok);
+          };
+        });
+      }
+      return origStartVoiceMemo(flagId);
+    });
+    useAppStore.setState({ startVoiceMemo: startSpy });
+
+    try {
+      const viewA = render(<CommuteView />);
+      fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+
+      // Unmount and immediately remount BEFORE startVoiceMemo resolves
+      viewA.unmount();
+      const viewB = render(<CommuteView />);
+
+      await act(async () => {
+        resolvePendingStart(true);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useAppStore.getState().isRecordingMemo).toBe(false);
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
+      });
+      expect(startSpy).toHaveBeenCalledTimes(2);
+      expect(useAppStore.getState().isRecordingMemo).toBe(true);
+
+      // Stop cleanly and restore store
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
+      });
+      expect(useAppStore.getState().isRecordingMemo).toBe(false);
+      viewB.unmount();
+    } finally {
+      useAppStore.setState({ startVoiceMemo: origStartVoiceMemo });
+    }
+
+    useAppStore.getState().resetStoreForTesting();
+    useAppStore.getState().setOfflineSimulated(true);
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+
+    // 2. Standalone CommuteHotzone mounted with isRecordingMemo=true -> stopped externally -> click starts new recording
+    await act(async () => {
+      await useAppStore.getState().startVoiceMemo();
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+
+    const standalone = render(<CommuteHotzone />);
+    const flagsBeforeExternalStop = useAppStore.getState().commuteFlags.length;
+    await act(async () => {
+      await useAppStore.getState().stopVoiceMemoAndFlag({
+        articleId: SEED_ARTICLE_FINANCE_ID,
+        paragraphId: "p1",
+        trackHint: "both",
+      });
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+    expect(useAppStore.getState().commuteFlags).toHaveLength(
+      flagsBeforeExternalStop + 1
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+    // No phantom stop flag created by click
+    expect(useAppStore.getState().commuteFlags).toHaveLength(
+      flagsBeforeExternalStop + 1
+    );
+    standalone.unmount();
+
+    // 3. Slow >300ms stop tap (pointerDown -> advanceTimersByTime(350) -> pointerUp -> click) does not restart recording
+    useAppStore.getState().resetStoreForTesting();
+    useAppStore.getState().setOfflineSimulated(true);
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    vi.useFakeTimers();
+
+    const slowTapView = render(<CommuteHotzone />);
+    const memoBtn = screen.getByTestId("hotzone-memo-btn");
+    await act(async () => {
+      fireEvent.click(memoBtn);
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+
+    await act(async () => {
+      fireEvent.pointerDown(memoBtn, { button: 0 });
+      await vi.advanceTimersByTimeAsync(350);
+      fireEvent.pointerUp(memoBtn);
+      fireEvent.click(memoBtn);
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(false);
+
+    // Also verify a subsequent standalone click (after fallback timer clears) starts a new recording cleanly
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+      fireEvent.click(memoBtn);
+    });
+    expect(useAppStore.getState().isRecordingMemo).toBe(true);
+    slowTapView.unmount();
+  });
+
+  it("neutralizes CSS hex escapes, HTML entity url(, and quoted '>' attributes across DOMParser, template, and non-DOM fallback", () => {
+    const cssEscapeVectors = [
+      '<svg><path style="background:\\75rl(https://evil.com/hex)"/></svg>',
+      '<svg><path style="background:u\\72 l(https://evil.com/hex2)"/></svg>',
+      '<svg><path style="width:\\65xpression(alert(1))"/></svg>',
+      '<svg><path aria-label="a>b" style="background:&#x75;rl(https://evil.com/entity)"/></svg>',
+    ];
+
+    const assertVectorsStripped = () => {
+      for (const vec of cssEscapeVectors) {
+        const clean = sanitizeSvgFormula(vec);
+        expect(clean.toLowerCase()).not.toContain("evil.com");
+        expect(clean.toLowerCase()).not.toContain("alert(");
+        expect(clean.toLowerCase()).not.toContain("style=");
+      }
+      const quotedGtClean = sanitizeSvgFormula(cssEscapeVectors[3]);
+      expect(quotedGtClean).toContain('aria-label="a&gt;b"');
+    };
+
+    // 1. DOMParser path
+    assertVectorsStripped();
+
+    // 2. <template> fallback path
+    const origDOMParser = globalThis.DOMParser;
+    vi.stubGlobal("DOMParser", undefined);
+    try {
+      assertVectorsStripped();
+    } finally {
+      vi.stubGlobal("DOMParser", origDOMParser);
+    }
+
+    // 3. Non-DOM fallback path
+    const origDocument = globalThis.document;
+    vi.stubGlobal("DOMParser", undefined);
+    vi.stubGlobal("document", undefined);
+    try {
+      assertVectorsStripped();
+    } finally {
+      vi.stubGlobal("DOMParser", origDOMParser);
+      vi.stubGlobal("document", origDocument);
+    }
+  });
+});

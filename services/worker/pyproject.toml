@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "polyglot-intel-worker"
+version = "0.1.0"
+description = "Pure-CPU Python 3.13 local worker for Global Trilingual Anti-Noise Intelligence Engine"
+requires-python = ">=3.13"
+dependencies = [
+    "pydantic>=2.12.5,<3.0.0",
+    "pydantic-settings>=2.3.0,<3.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.46.0",
+    "fsrs>=6.3.0,<7.0.0",
+    "google-genai>=3.5.0",
+    "google-antigravity>=0.1.24",
+    "edge-tts>=7.0.0",
+    "httpx[http2]>=0.28.1,<0.29",
+    "websockets>=14.0,<16.0",
+    "feedparser>=6.0.11",
+    "trafilatura>=2.0.0",
+    "boto3>=1.35.0",
+    "supabase>=2.10.0",
+    "docling>=2.18.0",
+    "python-dotenv>=1.0.0,<2.0.0",
+    "python-multipart>=0.0.18",
+    "pillow>=10.0.0,<14.0.0",
+    "jsonschema>=4.23.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "sqlglot>=25.0.0",
+]
+
+[tool.setuptools]
+py-modules = ["config", "schemas", "server"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["db*", "providers*", "pipelines*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

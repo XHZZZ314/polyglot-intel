@@ -1,0 +1,136 @@
+name: Build Android Release APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish polyglot-intel-release.apk as a GitHub Release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Signed Polyglot Intel APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/client/package-lock.json
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install client dependencies
+        working-directory: apps/client
+        run: npm ci
+
+      - name: Build production web bundle
+        working-directory: apps/client
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_R2_PUBLIC_OR_SIGNED_ENDPOINT: ${{ vars.VITE_R2_PUBLIC_OR_SIGNED_ENDPOINT || secrets.VITE_R2_PUBLIC_OR_SIGNED_ENDPOINT }}
+          VITE_WORKER_API_URL: ${{ vars.VITE_WORKER_API_URL || secrets.VITE_WORKER_API_URL || 'http://127.0.0.1:8787' }}
+          VITE_USER_ID: ${{ vars.VITE_USER_ID || secrets.VITE_USER_ID || '00000000-0000-0000-0000-000000000001' }}
+        run: npm run build
+
+      - name: Sync Capacitor Android shell
+        working-directory: apps/client
+        run: npx cap sync android
+
+      - name: Validate and decode Android signing keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+            echo "ERROR: Missing one or more required Android signing secrets:"
+            echo "  - ANDROID_KEYSTORE_BASE64"
+            echo "  - KEYSTORE_PASSWORD"
+            echo "  - KEY_ALIAS"
+            echo "  - KEY_PASSWORD"
+            echo "Generate a release keystore locally with scripts/init-keystore.ps1 or scripts/init-keystore.sh and configure GitHub Repository Secrets."
+            exit 1
+          fi
+          KEYSTORE_OUT="${RUNNER_TEMP}/polyglot-intel-release.jks"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n' | base64 --decode > "${KEYSTORE_OUT}"
+          if [ ! -s "${KEYSTORE_OUT}" ]; then
+            echo "ERROR: Decoded keystore at ${KEYSTORE_OUT} is empty."
+            exit 1
+          fi
+          echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_OUT}" >> "${GITHUB_ENV}"
+
+      - name: Build signed release APK
+        working-directory: apps/client/android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Verify and package release APK
+        shell: bash
+        working-directory: apps/client/android
+        run: |
+          set -euo pipefail
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "${RELEASE_APK}" ]; then
+            echo "ERROR: Expected signed release APK not found at ${RELEASE_APK}"
+            ls -la app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          OUT_DIR="${GITHUB_WORKSPACE}/release-artifacts"
+          mkdir -p "${OUT_DIR}"
+          cp "${RELEASE_APK}" "${OUT_DIR}/polyglot-intel-release.apk"
+          ls -lh "${OUT_DIR}/polyglot-intel-release.apk"
+
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/polyglot-intel-release.jks"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: polyglot-intel-release-apk
+          path: release-artifacts/polyglot-intel-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('apk-build-{0}', github.run_number) }}
+          name: Polyglot Intel Android APK (${{ github.ref_name }})
+          files: release-artifacts/polyglot-intel-release.apk
+          generate_release_notes: true

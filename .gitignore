@@ -1,0 +1,28 @@
+# Environment & secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Android signing keystores & base64 exports (M5 scripts/init-keystore.*)
+*.jks
+*.keystore
+*.base64.txt
+
+# Local worker data, SQLite & mock R2 store
+.local_data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python / pytest caches & virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Node / Vite / Capacitor build & dependencies
+node_modules/
+dist/
+release-artifacts/

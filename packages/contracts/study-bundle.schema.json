@@ -1,0 +1,482 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://polyglot-intel.local/schemas/study-bundle.v1.json",
+  "title": "StudyBundle v1.0",
+  "description": "Canonical StudyBundle v1.0 contract decoupling Python 3.13 worker pipelines from React 19 / Capacitor clients.",
+  "type": "object",
+  "required": [
+    "bundleVersion",
+    "articleId",
+    "lang",
+    "renderMode",
+    "domain",
+    "title",
+    "sourceMeta",
+    "executivePulse",
+    "paragraphs"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "bundleVersion": {
+      "const": "1.0"
+    },
+    "articleId": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "lang": {
+      "$ref": "#/$defs/BundleLang"
+    },
+    "renderMode": {
+      "$ref": "#/$defs/RenderMode"
+    },
+    "domain": {
+      "$ref": "#/$defs/Domain"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sourceMeta": {
+      "$ref": "#/$defs/SourceMeta"
+    },
+    "executivePulse": {
+      "$ref": "#/$defs/ExecutivePulse"
+    },
+    "audioTrack": {
+      "anyOf": [
+        { "$ref": "#/$defs/AudioTrack" },
+        { "type": "null" }
+      ]
+    },
+    "paragraphs": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Paragraph" }
+    },
+    "triLingualRelayAttach": {
+      "anyOf": [
+        { "$ref": "#/$defs/TriLingualRelayAttach" },
+        { "type": "null" }
+      ]
+    }
+  },
+  "$defs": {
+    "BundleLang": {
+      "type": "string",
+      "enum": ["en", "ja", "de", "tri_relay"]
+    },
+    "CoreLang": {
+      "type": "string",
+      "enum": ["en", "ja", "de"]
+    },
+    "RenderMode": {
+      "type": "string",
+      "enum": ["FULL_ARTICLE", "PULSE_CARD", "DIGLOT_WEAVE", "ATOMIC_HEADLINE"]
+    },
+    "Domain": {
+      "type": "string",
+      "enum": ["finance", "politics", "ai"]
+    },
+    "ScaffoldTier": {
+      "type": "integer",
+      "enum": [0, 1, 2, 3]
+    },
+    "CharRange": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "integer", "minimum": 0 },
+        { "type": "integer", "minimum": 0 }
+      ],
+      "minItems": 2,
+      "maxItems": 2,
+      "items": false
+    },
+    "SourceMeta": {
+      "type": "object",
+      "required": ["publisher", "publishedAt", "originalUrl", "hasLocalPdf"],
+      "additionalProperties": false,
+      "properties": {
+        "publisher": { "type": "string", "minLength": 1 },
+        "publishedAt": { "type": "string", "format": "date-time" },
+        "originalUrl": { "type": ["string", "null"] },
+        "hasLocalPdf": { "type": "boolean" }
+      }
+    },
+    "ExecutivePulse": {
+      "type": "object",
+      "required": ["coreThesis", "causalChain", "knownConceptsFolded"],
+      "additionalProperties": false,
+      "properties": {
+        "coreThesis": { "type": "string", "minLength": 1 },
+        "causalChain": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "knownConceptsFolded": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "AudioTrack": {
+      "type": "object",
+      "required": ["r2Key", "durationSec"],
+      "additionalProperties": false,
+      "properties": {
+        "r2Key": { "type": "string", "minLength": 1 },
+        "durationSec": { "type": "number", "minimum": 0 }
+      }
+    },
+    "SyntaxArc": {
+      "type": "object",
+      "required": ["fromRange", "toRange", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "fromRange": { "$ref": "#/$defs/CharRange" },
+        "toRange": { "$ref": "#/$defs/CharRange" },
+        "label": { "type": "string" },
+        "kind": {
+          "type": "string",
+          "enum": ["satzklammer", "particle_predicate", "modifier"]
+        }
+      }
+    },
+    "SentenceXray": {
+      "type": "object",
+      "required": [
+        "subjectRanges",
+        "verbRanges",
+        "objectRanges",
+        "dimClauseRanges",
+        "syntaxArcs"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "subjectRanges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CharRange" }
+        },
+        "verbRanges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CharRange" }
+        },
+        "objectRanges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CharRange" }
+        },
+        "dimClauseRanges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CharRange" }
+        },
+        "syntaxArcs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SyntaxArc" }
+        }
+      }
+    },
+    "Target": {
+      "type": "object",
+      "required": [
+        "lemma",
+        "charRange",
+        "scaffoldTier",
+        "inlineGloss",
+        "mcqChoices",
+        "etymologyOrTransfer",
+        "falseFriendNote"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "lemma": { "type": "string", "minLength": 1 },
+        "charRange": { "$ref": "#/$defs/CharRange" },
+        "scaffoldTier": { "$ref": "#/$defs/ScaffoldTier" },
+        "inlineGloss": { "type": "string" },
+        "mcqChoices": {
+          "type": "array",
+          "items": { "type": "string" },
+          "anyOf": [{ "maxItems": 0 }, { "minItems": 2, "maxItems": 2 }]
+        },
+        "etymologyOrTransfer": { "type": ["string", "null"] },
+        "falseFriendNote": { "type": ["string", "null"] }
+      }
+    },
+    "InlineAsset": {
+      "type": "object",
+      "required": [
+        "assetId",
+        "kind",
+        "label",
+        "r2ImageKey",
+        "svgFormula",
+        "audioIntuitionZh"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "assetId": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": ["figure", "formula", "table"]
+        },
+        "label": { "type": "string" },
+        "r2ImageKey": { "type": ["string", "null"] },
+        "svgFormula": { "type": ["string", "null"] },
+        "audioIntuitionZh": { "type": "string" }
+      }
+    },
+    "BunsetsuToken": {
+      "type": "object",
+      "required": ["surface", "reading", "gloss", "hideFurigana"],
+      "additionalProperties": false,
+      "properties": {
+        "surface": { "type": "string" },
+        "reading": { "type": ["string", "null"] },
+        "gloss": { "type": ["string", "null"] },
+        "hideFurigana": { "type": "boolean" }
+      }
+    },
+    "VerbLego": {
+      "type": "object",
+      "required": ["surface", "bricks", "meaningZh"],
+      "additionalProperties": false,
+      "properties": {
+        "surface": { "type": "string" },
+        "bricks": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "meaningZh": { "type": "string" }
+      }
+    },
+    "FalseFriendAlert": {
+      "type": "object",
+      "required": ["term", "misleadingZh", "actualMeaning"],
+      "additionalProperties": false,
+      "properties": {
+        "term": { "type": "string" },
+        "misleadingZh": { "type": "string" },
+        "actualMeaning": { "type": "string" }
+      }
+    },
+    "CompoundSplit": {
+      "type": "object",
+      "required": ["word", "parts", "meaningZh"],
+      "additionalProperties": false,
+      "properties": {
+        "word": { "type": "string" },
+        "parts": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "meaningZh": { "type": "string" }
+      }
+    },
+    "SatzklammerArc": {
+      "type": "object",
+      "required": ["auxRange", "verbEndRange", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "auxRange": { "$ref": "#/$defs/CharRange" },
+        "verbEndRange": { "$ref": "#/$defs/CharRange" },
+        "label": { "type": "string" }
+      }
+    },
+    "DiglotToken": {
+      "type": "object",
+      "required": ["surface", "lang"],
+      "additionalProperties": false,
+      "properties": {
+        "surface": { "type": "string" },
+        "lang": {
+          "type": "string",
+          "enum": ["en", "ja", "de", "zh"]
+        },
+        "reading": { "type": ["string", "null"] },
+        "gloss": { "type": ["string", "null"] }
+      }
+    },
+    "JaDeMorphology": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bunsetsuTokens": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BunsetsuToken" }
+        },
+        "verbLego": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/VerbLego" }
+        },
+        "falseFriends": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FalseFriendAlert" }
+        },
+        "activatedKana": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "compoundSplits": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CompoundSplit" }
+        },
+        "satzklammerArc": {
+          "anyOf": [
+            { "$ref": "#/$defs/SatzklammerArc" },
+            { "type": "null" }
+          ]
+        },
+        "activatedPhonemes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "diglotTokens": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DiglotToken" }
+        }
+      }
+    },
+    "Sentence": {
+      "type": "object",
+      "required": [
+        "sid",
+        "audioStartSec",
+        "audioEndSec",
+        "rawText",
+        "zhTranslation",
+        "xray",
+        "targets",
+        "jaDeMorphology"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "sid": { "type": "string", "minLength": 1 },
+        "audioStartSec": { "type": "number", "minimum": 0 },
+        "audioEndSec": { "type": "number", "minimum": 0 },
+        "rawText": { "type": "string" },
+        "zhTranslation": { "type": "string" },
+        "xray": { "$ref": "#/$defs/SentenceXray" },
+        "targets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Target" }
+        },
+        "jaDeMorphology": {
+          "anyOf": [
+            { "$ref": "#/$defs/JaDeMorphology" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "Paragraph": {
+      "type": "object",
+      "required": [
+        "pid",
+        "isFoldedL1Concept",
+        "foldedSummaryZh",
+        "audioStartSec",
+        "audioEndSec",
+        "sentences",
+        "inlineAssets"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "pid": { "type": "string", "minLength": 1 },
+        "isFoldedL1Concept": { "type": "boolean" },
+        "foldedSummaryZh": { "type": ["string", "null"] },
+        "audioStartSec": { "type": "number", "minimum": 0 },
+        "audioEndSec": { "type": "number", "minimum": 0 },
+        "sentences": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Sentence" }
+        },
+        "inlineAssets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/InlineAsset" }
+        }
+      }
+    },
+    "JaAtomic": {
+      "type": "object",
+      "required": [
+        "headline",
+        "audioStartSec",
+        "audioEndSec",
+        "bunsetsuTokens",
+        "verbLego",
+        "falseFriends",
+        "activatedKana"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "headline": { "type": "string" },
+        "audioStartSec": { "type": "number", "minimum": 0 },
+        "audioEndSec": { "type": "number", "minimum": 0 },
+        "bunsetsuTokens": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BunsetsuToken" }
+        },
+        "verbLego": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/VerbLego" }
+        },
+        "falseFriends": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FalseFriendAlert" }
+        },
+        "activatedKana": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "DeAtomic": {
+      "type": "object",
+      "required": [
+        "headline",
+        "audioStartSec",
+        "audioEndSec",
+        "compoundSplits",
+        "satzklammerArc",
+        "activatedPhonemes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "headline": { "type": "string" },
+        "audioStartSec": { "type": "number", "minimum": 0 },
+        "audioEndSec": { "type": "number", "minimum": 0 },
+        "compoundSplits": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CompoundSplit" }
+        },
+        "satzklammerArc": {
+          "anyOf": [
+            { "$ref": "#/$defs/SatzklammerArc" },
+            { "type": "null" }
+          ]
+        },
+        "activatedPhonemes": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "TriLingualRelayAttach": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jaAtomic": {
+          "anyOf": [
+            { "$ref": "#/$defs/JaAtomic" },
+            { "type": "null" }
+          ]
+        },
+        "deAtomic": {
+          "anyOf": [
+            { "$ref": "#/$defs/DeAtomic" },
+            { "type": "null" }
+          ]
+        }
+      }
+    }
+  }
+}

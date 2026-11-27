@@ -1,0 +1,1094 @@
+"""FastAPI local backend server exposing all 21 REST endpoints (F15)."""
+
+from __future__ import annotations
+
+import base64
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import statistics
+from typing import Any
+import uuid
+
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+
+from config import DEFAULT_USER_ID, UserCognitiveProfile, WorkerSettings, get_settings
+from db.supabase_client import (
+    DatabaseStore,
+    _deterministic_flag_id,
+    create_db_client,
+    normalize_utc_dt,
+)
+from pipelines.flag_prewarmer import (
+    build_offline_track_a,
+    build_offline_track_b,
+    run_flag_prewarmer,
+)
+from pipelines.fsrs_engine import FSRS6Engine
+from pipelines.ingest_funnel import (
+    ingest_bookmarklet,
+    ingest_pdf_bytes,
+    ingest_url,
+    run_ingest_pipeline,
+)
+from pipelines.morning_digest import run_morning_digest
+from providers.antigravity_provider import AntigravityProvider
+from providers.gemini_api_provider import GeminiAPIProvider
+from providers.llm_base import LLMProvider
+from providers.storage_r2 import (
+    R2StorageBackend,
+    build_memo_audio_key,
+    create_r2_store,
+    validate_r2_key,
+)
+from providers.transcribe_provider import TranscribeProvider
+from providers.tts_provider import TTSProvider
+from schemas import (
+    ArticleBundleResponse,
+    ArticleListResponse,
+    ArticleResponse,
+    CommuteFlagRow,
+    CommuteInboxResponse,
+    ConceptHeatmapCell,
+    CoreLang,
+    CreateCommuteFlagRequest,
+    CreateCommuteFlagResponse,
+    DashboardMetricsResponse,
+    Domain,
+    DossierListResponse,
+    DossierPurifyRequest,
+    DossierPurifyResponse,
+    DossierRow,
+    EscapeCurvePoint,
+    ExportMarkdownResponse,
+    FsrsEventsRequest,
+    FsrsEventsResponse,
+    FunnelStage,
+    HealthResponse,
+    InboxStatus,
+    IngestBookmarkletRequest,
+    IngestUrlRequest,
+    KanaPhonicsMatrix,
+    LexicalLedgerRow,
+    MetabolizeResponse,
+    RunFlagPrewarmerResponse,
+    RunIngestRequest,
+    RunIngestResponse,
+    ScissorsMetricPoint,
+    StudyArticleRow,
+    StudyBundle,
+    ThesisCardRow,
+    TrackARequest,
+    TrackAResponse,
+    TrackBRequest,
+    TrackBResponse,
+    TransferAuditSummary,
+    TtsPreviewRequest,
+    TtsPreviewResponse,
+    UpdateArticleRequest,
+    UpdateCommuteFlagRequest,
+    UserScopedRequest,
+)
+
+_CORS_ORIGINS: list[str] = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+    "capacitor://localhost",
+    "http://localhost",
+    "https://localhost",
+]
+
+_MEDIA_CONTENT_TYPES: dict[str, str] = {
+    ".opus": "audio/ogg",
+    ".ogg": "audio/ogg",
+    ".json": "application/json",
+    ".webp": "image/webp",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".md": "text/markdown; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+
+
+def _validate_uuid_param(value: str | None, *, default: str | None = None, label: str = "user_id") -> str:
+    raw = (value if value is not None else default)
+    if raw is None:
+        raise HTTPException(status_code=422, detail=f"{label} is required.")
+    cleaned = raw.strip()
+    try:
+        parsed = uuid.UUID(cleaned)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail=f"Invalid UUID for {label}: {raw!r}"
+        ) from exc
+    if str(parsed) != cleaned.lower():
+        raise HTTPException(
+            status_code=422, detail=f"UUID for {label} must be canonical 36-char format: {raw!r}"
+        )
+    return str(parsed)
+
+
+_WINDOWS_RESERVED_SLUG_RE = re.compile(
+    r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$", re.IGNORECASE
+)
+_YAML_PLAIN_UNSAFE_RE = re.compile(
+    r"""^[-?:,\[\]{}#&*!|>'"%@`~]|^\s|\s$|:\s|:$|\s#|---|^(?:true|false|yes|no|on|off|null|~)$""",
+    re.IGNORECASE,
+)
+_YAML_NUMERIC_LIKE_RE = re.compile(
+    r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$"
+)
+_LINE_BREAK_CTRL_RE = re.compile(r"[\r\n\t\u000b\u000c\u0085\u2028\u2029]+")
+_OTHER_CTRL_RE = re.compile(r"[\u0000-\u001f\u007f]+")
+
+
+def _sanitize_single_line(value: str | None, fallback: str = "") -> str:
+    raw = value or ""
+    cleaned = _LINE_BREAK_CTRL_RE.sub(" ", raw)
+    cleaned = _OTHER_CTRL_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if cleaned:
+        return cleaned
+    if fallback:
+        return _sanitize_single_line(fallback, "")
+    return ""
+
+
+def _sanitize_yaml_scalar(value: str | None, fallback: str = "") -> str:
+    clean = _sanitize_single_line(value, fallback)
+    if not clean:
+        return '""'
+    if (
+        _YAML_PLAIN_UNSAFE_RE.search(clean)
+        or _YAML_NUMERIC_LIKE_RE.match(clean)
+        or '"' in clean
+        or "\\" in clean
+    ):
+        return json.dumps(clean, ensure_ascii=False)
+    return clean
+
+
+def _sanitize_dossier_slug(slug: str | None, *, fallback_seed: str = "") -> str:
+    raw = (slug or "").strip()
+    raw = raw.replace("..", "").replace("/", "-").replace("\\", "-")
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", raw).strip("-_")[:96].strip("-_")
+    safe_seed = re.sub(r"[^A-Za-z0-9_-]+", "", fallback_seed)
+    suffix = (safe_seed or uuid.uuid4().hex)[:8]
+    if not cleaned:
+        return f"dossier-{suffix}"
+    if _WINDOWS_RESERVED_SLUG_RE.fullmatch(cleaned):
+        reserved_tag = cleaned.lower()
+        max_prefix_len = max(1, 96 - len(f"-{suffix}"))
+        prefix = f"dossier-{reserved_tag}"[:max_prefix_len]
+        return f"{prefix}-{suffix}"
+    return cleaned
+
+
+def _resolve_llm_provider(cfg: WorkerSettings, llm_override: LLMProvider | None) -> LLMProvider | None:
+    if llm_override is not None:
+        return llm_override
+    if cfg.llm_provider == "offline":
+        return None
+    if cfg.llm_provider == "gemini_api":
+        return GeminiAPIProvider(settings=cfg)
+    if cfg.is_offline_mode and not cfg.is_gemini_configured:
+        return None
+    return AntigravityProvider(settings=cfg)
+
+
+def _build_dossier_markdown(
+    dossier: DossierRow,
+    thesis_cards: list[ThesisCardRow],
+    articles_by_id: dict[str, StudyArticleRow],
+    exported_at: datetime,
+) -> str:
+    exported_iso = exported_at.isoformat()
+    safe_slug = _sanitize_dossier_slug(dossier.slug, fallback_seed=dossier.id)
+    safe_title = _sanitize_single_line(dossier.title, safe_slug)
+    safe_synthesis = (dossier.evolving_synthesis or "").strip()
+    updated_iso = (
+        dossier.updated_at.isoformat() if dossier.updated_at is not None else exported_iso
+    )
+
+    lines: list[str] = [
+        "---",
+        f"title: {_sanitize_yaml_scalar(safe_title, safe_slug)}",
+        f"domain: {_sanitize_yaml_scalar(dossier.domain, 'general')}",
+        f"slug: {_sanitize_yaml_scalar(safe_slug, 'dossier')}",
+        f"dossier_id: {_sanitize_yaml_scalar(dossier.id, 'dossier')}",
+        f"updated_at: {_sanitize_yaml_scalar(updated_iso, exported_iso)}",
+        f"exported_at: {_sanitize_yaml_scalar(exported_iso)}",
+        "---",
+        "",
+        f"# {safe_title}",
+        "",
+        f"- Dossier Link: [[{safe_slug}]]",
+        "",
+    ]
+    if safe_synthesis:
+        lines.extend(["## Evolving Synthesis", "", safe_synthesis, ""])
+
+    lines.extend(["## Thesis Cards", ""])
+    for card in thesis_cards:
+        article_ref = (card.source_article_id or "article").strip()
+        anchor_ref = (card.paragraph_anchor or "p1").strip()
+        linked_art = (
+            articles_by_id.get(card.source_article_id)
+            if card.source_article_id
+            else None
+        )
+        article_suffix = f" ({linked_art.title})" if linked_art else ""
+
+        lines.append(f"### {card.core_claim}")
+        lines.append(f"- Dossier: [[{safe_slug}]]")
+        lines.append(f"- Source: [[{article_ref}#{anchor_ref}]]{article_suffix}")
+
+        dominoes = [d.strip() for d in card.causal_dominoes if d and d.strip()]
+        if dominoes:
+            lines.append("- Causal Dominoes:")
+            for dom in dominoes:
+                lines.append(f"  - -> {dom}")
+
+        if card.counter_steelman and card.counter_steelman.strip():
+            lines.append(f"- Counter Steelman: {card.counter_steelman.strip()}")
+
+        expressions = [e.strip() for e in card.key_foreign_expressions if e and e.strip()]
+        if expressions:
+            links = ", ".join(f"[[{expr}]]" for expr in expressions)
+            lines.append(f"- Key Foreign Expressions: {links}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def create_app(
+    *,
+    settings: WorkerSettings | None = None,
+    db: DatabaseStore | None = None,
+    r2: R2StorageBackend | None = None,
+    llm: LLMProvider | None = None,
+    tts: TTSProvider | None = None,
+    transcribe: TranscribeProvider | None = None,
+    fsrs_engine: FSRS6Engine | None = None,
+    feed_fetcher: Any | None = None,
+    audio_fetcher: Any | None = None,
+    docling_converter: Any | None = None,
+) -> FastAPI:
+    """Create configured FastAPI app with dependency injection for offline/test and live modes."""
+    cfg = settings or get_settings()
+    owns_db = db is None
+    _state: dict[str, Any] = {
+        "db": db,
+        "r2": r2,
+    }
+
+    def _get_db() -> DatabaseStore:
+        if _state["db"] is None:
+            _state["db"] = create_db_client(cfg)
+        return _state["db"]
+
+    def _get_r2() -> R2StorageBackend:
+        if _state["r2"] is None:
+            _state["r2"] = create_r2_store(cfg)
+        return _state["r2"]
+
+    llm_provider = _resolve_llm_provider(cfg, llm)
+    tts_provider = tts or TTSProvider(
+        settings=cfg,
+        backend="offline" if cfg.is_offline_mode else "auto",
+    )
+    transcribe_provider = transcribe or TranscribeProvider(settings=cfg)
+    fsrs = fsrs_engine or FSRS6Engine()
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        application.state.db = _get_db()
+        application.state.r2 = _get_r2()
+        try:
+            yield
+        finally:
+            if owns_db and _state["db"] is not None:
+                _state["db"].close()
+                _state["db"] = None
+
+    app = FastAPI(
+        title="Polyglot Intel Local Worker API",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.state.settings = cfg
+    app.state.db = db
+    app.state.r2 = r2
+    app.state.llm = llm_provider
+    app.state.tts = tts_provider
+    app.state.transcribe = transcribe_provider
+    app.state.fsrs_engine = fsrs
+
+    # 1. GET /health
+    @app.get("/health", response_model=HealthResponse)
+    def health() -> HealthResponse:
+        return HealthResponse(
+            status="ok",
+            cpu_only=cfg.cpu_only,
+            mode=cfg.effective_mode,
+            providers={
+                "llm": llm_provider.provider_name if llm_provider else "offline",
+                "llm_available": bool(llm_provider and llm_provider.is_available()),
+                "tts": tts_provider.backend,
+                "transcribe": transcribe_provider.model,
+                "r2": "local" if cfg.is_offline_mode or not cfg.is_r2_configured else "s3",
+                "db": "offline_sqlite" if cfg.is_offline_mode else "supabase",
+            },
+        )
+
+    # 2. GET /api/articles
+    @app.get("/api/articles", response_model=ArticleListResponse)
+    def list_articles(
+        user_id: str | None = Query(default=None),
+        funnel_stage: FunnelStage | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> ArticleListResponse:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        articles = _get_db().list_articles(
+            uid, funnel_stage=funnel_stage, limit=limit
+        )
+        return ArticleListResponse(articles=articles)
+
+    # 3. GET /api/articles/{article_id}/bundle
+    @app.get("/api/articles/{article_id}/bundle")
+    def get_article_bundle(
+        article_id: str,
+        user_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        aid = _validate_uuid_param(article_id, label="article_id")
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        article = _get_db().get_article(aid, uid)
+        if article is None or not article.r2_bundle_key:
+            raise HTTPException(status_code=404, detail=f"Bundle not found for article {aid}")
+        try:
+            payload = _get_r2().get_json(article.r2_bundle_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404, detail=f"Bundle object missing in R2 for article {aid}"
+            ) from exc
+        bundle = StudyBundle.model_validate(payload)
+        return bundle.model_dump(mode="json", by_alias=True)
+
+    # 3b. PATCH /api/articles/{article_id}
+    @app.patch("/api/articles/{article_id}", response_model=ArticleResponse)
+    def api_update_article(
+        article_id: str,
+        req: UpdateArticleRequest,
+    ) -> ArticleResponse:
+        aid = _validate_uuid_param(article_id, label="article_id")
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        db_store = _get_db()
+        existing = db_store.get_article(aid, uid)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Article {aid} not found")
+
+        patch: dict[str, Any] = {}
+        if req.read_status is not None:
+            patch["read_status"] = req.read_status
+        if req.is_pinned is not None:
+            patch["is_pinned"] = req.is_pinned
+            if req.is_pinned:
+                patch["expires_at"] = None
+            elif existing.expires_at is None and existing.funnel_stage != "COLD_ARCHIVE":
+                profile = db_store.get_user_profile(uid)
+                auto_hours = int(
+                    (profile.commute_prefs.get("auto_archive_hours", 72))
+                    if profile
+                    else 72
+                )
+                patch["expires_at"] = datetime.now(timezone.utc) + timedelta(
+                    hours=auto_hours
+                )
+
+        updated = db_store.update_article(aid, uid, patch)
+        return ArticleResponse(article=updated)
+
+    # 3c. DELETE /api/articles/{article_id}
+    @app.delete("/api/articles/{article_id}")
+    def api_delete_article(
+        article_id: str,
+        user_id: str | None = Query(default=None),
+    ) -> dict[str, bool]:
+        aid = _validate_uuid_param(article_id, label="article_id")
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        deleted = _get_db().delete_article(aid, uid)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Article {aid} not found")
+        return {"deleted": True}
+
+    # 4. POST /api/ingest/url
+    @app.post("/api/ingest/url", response_model=ArticleBundleResponse)
+    async def api_ingest_url(req: IngestUrlRequest) -> ArticleBundleResponse:
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        return await ingest_url(
+            _get_db(),
+            _get_r2(),
+            url=req.url,
+            user_id=uid,
+            domain=req.domain,
+            lang=req.lang,
+            title=req.title,
+            is_pinned=req.is_pinned,
+            llm=llm_provider,
+            tts=tts_provider,
+            fsrs_engine=fsrs,
+            settings=cfg,
+            docling_converter=docling_converter,
+        )
+
+    # 5. POST /api/ingest/bookmarklet
+    @app.post("/api/ingest/bookmarklet", response_model=ArticleBundleResponse)
+    async def api_ingest_bookmarklet(
+        req: IngestBookmarkletRequest,
+    ) -> ArticleBundleResponse:
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        return await ingest_bookmarklet(
+            _get_db(),
+            _get_r2(),
+            url=req.url,
+            user_id=uid,
+            title=req.title,
+            content_text=req.content_text,
+            domain=req.domain,
+            lang=req.lang,
+            llm=llm_provider,
+            tts=tts_provider,
+            fsrs_engine=fsrs,
+            settings=cfg,
+        )
+
+    # 6. POST /api/ingest/pdf
+    @app.post("/api/ingest/pdf", response_model=ArticleBundleResponse)
+    async def api_ingest_pdf(
+        file: UploadFile = File(...),
+        user_id: str | None = Form(default=None),
+        domain: Domain | None = Form(default=None),
+        title: str | None = Form(default=None),
+    ) -> ArticleBundleResponse:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        pdf_bytes = await file.read()
+        if not pdf_bytes:
+            raise HTTPException(status_code=422, detail="Uploaded PDF file is empty.")
+        if not pdf_bytes.lstrip().startswith(b"%PDF"):
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid PDF payload: missing %PDF magic header.",
+            )
+        try:
+            return await ingest_pdf_bytes(
+                _get_db(),
+                _get_r2(),
+                pdf_bytes=pdf_bytes,
+                filename=file.filename or "document.pdf",
+                user_id=uid,
+                domain=domain,
+                title=title,
+                llm=llm_provider,
+                tts=tts_provider,
+                fsrs_engine=fsrs,
+                settings=cfg,
+                docling_converter=docling_converter,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    # 7. POST /api/pipelines/run-ingest
+    @app.post("/api/pipelines/run-ingest", response_model=RunIngestResponse)
+    async def api_run_ingest(
+        req: RunIngestRequest | None = Body(default=None),
+    ) -> RunIngestResponse:
+        uid = _validate_uuid_param(
+            req.user_id if req else None, default=cfg.user_id, label="user_id"
+        )
+        max_l2 = req.max_l2 if req else 3
+        try:
+            return await run_ingest_pipeline(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                max_l2=max_l2,
+                llm=llm_provider,
+                tts=tts_provider,
+                transcribe=transcribe_provider,
+                fsrs_engine=fsrs,
+                settings=cfg,
+                feed_fetcher=feed_fetcher,
+                audio_fetcher=audio_fetcher,
+                docling_converter=docling_converter,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    # 8. POST /api/pipelines/run-morning-digest
+    @app.post("/api/pipelines/run-morning-digest", response_model=ArticleBundleResponse)
+    async def api_run_morning_digest(
+        req: UserScopedRequest | None = Body(default=None),
+    ) -> ArticleBundleResponse:
+        uid = _validate_uuid_param(
+            req.user_id if req else None, default=cfg.user_id, label="user_id"
+        )
+        return await run_morning_digest(
+            _get_db(),
+            _get_r2(),
+            user_id=uid,
+            llm=llm_provider,
+            tts=tts_provider,
+            settings=cfg,
+        )
+
+    # 9. POST /api/pipelines/run-flag-prewarmer
+    @app.post(
+        "/api/pipelines/run-flag-prewarmer", response_model=RunFlagPrewarmerResponse
+    )
+    async def api_run_flag_prewarmer(
+        req: UserScopedRequest | None = Body(default=None),
+    ) -> RunFlagPrewarmerResponse:
+        uid = _validate_uuid_param(
+            req.user_id if req else None, default=cfg.user_id, label="user_id"
+        )
+        try:
+            return await run_flag_prewarmer(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                llm=llm_provider,
+                transcribe=transcribe_provider,
+                settings=cfg,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    # 10. POST /api/pipelines/metabolize
+    @app.post("/api/pipelines/metabolize", response_model=MetabolizeResponse)
+    def api_metabolize(
+        req: UserScopedRequest | None = Body(default=None),
+    ) -> MetabolizeResponse:
+        uid = _validate_uuid_param(
+            req.user_id if req else None, default=cfg.user_id, label="user_id"
+        )
+        expired = _get_db().metabolize_expired_articles(uid)
+        archived_ids = [item[0] for item in expired]
+        audio_keys = [item[1] for item in expired if item[1]]
+        purged_keys: list[str] = []
+        if audio_keys:
+            try:
+                purged_keys = _get_r2().delete_objects(audio_keys)
+            except Exception:
+                purged_keys = []
+        return MetabolizeResponse(
+            archived_ids=archived_ids, purged_audio_keys=purged_keys
+        )
+
+    # 11. GET /api/commute/inbox
+    @app.get("/api/commute/inbox", response_model=CommuteInboxResponse)
+    def api_commute_inbox(
+        user_id: str | None = Query(default=None),
+        inbox_status: InboxStatus | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> CommuteInboxResponse:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        flags = _get_db().list_commute_flags(
+            uid, inbox_status=inbox_status, limit=limit
+        )
+        return CommuteInboxResponse(flags=flags)
+
+    # 12. POST /api/commute/flags
+    @app.post("/api/commute/flags", response_model=CreateCommuteFlagResponse)
+    def api_create_commute_flag(
+        req: CreateCommuteFlagRequest,
+    ) -> CreateCommuteFlagResponse:
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        article = _get_db().get_article(req.article_id, uid)
+        if article is None:
+            raise HTTPException(
+                status_code=404, detail=f"Article {req.article_id} not found"
+            )
+
+        flag_id = (
+            _deterministic_flag_id(uid, req.event_id)
+            if req.event_id
+            else str(uuid.uuid4())
+        )
+
+        db_store = _get_db()
+        if req.event_id and db_store.has_processed_event(uid, req.event_id):
+            existing = db_store.get_commute_flag(flag_id, uid)
+            if existing is not None:
+                return CreateCommuteFlagResponse(flag=existing)
+
+        memo_r2_key: str | None = None
+        if req.voice_memo_base64:
+            try:
+                memo_bytes = base64.b64decode(req.voice_memo_base64, validate=True)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=422, detail="Invalid base64 voice_memo_base64 payload"
+                ) from exc
+            if memo_bytes:
+                memo_r2_key = build_memo_audio_key(uid, flag_id)
+                _get_r2().put_bytes(memo_r2_key, memo_bytes, content_type="audio/ogg")
+
+        # SPEC.md §3: flagging an article automatically pins it (is_pinned=True, expires_at=None)
+        _get_db().update_article(
+            req.article_id,
+            uid,
+            {"is_pinned": True, "expires_at": None},
+        )
+
+        row = CommuteFlagRow(
+            id=flag_id,
+            user_id=uid,
+            article_id=req.article_id,
+            paragraph_id=req.paragraph_id,
+            sentence_id=req.sentence_id,
+            selected_text=req.selected_text,
+            audio_sec=req.audio_sec,
+            track_hint=req.track_hint,
+            voice_memo_r2_key=memo_r2_key,
+            inbox_status="pending",
+            created_at=datetime.now(timezone.utc),
+        )
+        saved_flag, _ = _get_db().create_commute_flag(row, event_id=req.event_id)
+        return CreateCommuteFlagResponse(flag=saved_flag)
+
+    # 12b. PATCH /api/commute/flags/{flag_id}
+    @app.patch("/api/commute/flags/{flag_id}", response_model=CreateCommuteFlagResponse)
+    def api_update_commute_flag(
+        flag_id: str,
+        req: UpdateCommuteFlagRequest,
+    ) -> CreateCommuteFlagResponse:
+        fid = _validate_uuid_param(flag_id, label="flag_id")
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        try:
+            updated = _get_db().update_commute_flag(
+                fid, uid, {"inbox_status": req.inbox_status}
+            )
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404, detail=f"CommuteFlag {fid} not found"
+            ) from exc
+        return CreateCommuteFlagResponse(flag=updated)
+
+    # 13. POST /api/fsrs/events
+    @app.post("/api/fsrs/events", response_model=FsrsEventsResponse)
+    def api_fsrs_events(req: FsrsEventsRequest) -> FsrsEventsResponse:
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        db_store = _get_db()
+        db_store.ensure_default_profile(UserCognitiveProfile(user_id=uid))
+        scoped_req = req.model_copy(update={"user_id": uid})
+        try:
+            return fsrs.apply_events(db_store, scoped_req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    # 14. POST /api/workbench/track-a
+    @app.post("/api/workbench/track-a", response_model=TrackAResponse)
+    async def api_track_a(req: TrackARequest) -> TrackAResponse:
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        resolved_lang: CoreLang = req.lang or "en"
+        if req.lang is None and req.article_id:
+            art = _get_db().get_article(req.article_id, uid)
+            if art and art.lang in ("en", "ja", "de"):
+                resolved_lang = art.lang
+
+        if llm_provider is not None and llm_provider.is_available():
+            prompt = (
+                f"Track A linguistic breakdown ({resolved_lang}):\n"
+                f"Selected text: {req.selected_text}\n"
+                f"Question: {req.question or 'Compare formal news register vs cafe spoken register and flag false friends.'}"
+            )
+            try:
+                return await llm_provider.generate_structured(prompt, TrackAResponse)
+            except Exception:
+                pass
+
+        return build_offline_track_a(
+            selected_text=req.selected_text,
+            lang=resolved_lang,
+            question=req.question,
+        )
+
+    # 15. POST /api/workbench/track-b
+    @app.post("/api/workbench/track-b", response_model=TrackBResponse)
+    async def api_track_b(req: TrackBRequest) -> TrackBResponse:
+        _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        if llm_provider is not None and llm_provider.is_available():
+            prompt = (
+                f"Track B {req.domain} critical reasoning ({req.chip_type or 'general'}):\n"
+                f"Question: {req.question}\n"
+                f"Context: {req.context_text or ''}"
+            )
+            try:
+                return await llm_provider.generate_structured(prompt, TrackBResponse)
+            except Exception:
+                pass
+
+        return build_offline_track_b(
+            domain=req.domain,
+            selected_text=req.context_text or req.question,
+            question=req.question,
+            chip_type=req.chip_type,
+            context_text=req.context_text,
+        )
+
+    # 16. POST /api/tts/preview
+    @app.post("/api/tts/preview", response_model=TtsPreviewResponse)
+    async def api_tts_preview(req: TtsPreviewRequest) -> TtsPreviewResponse:
+        try:
+            opus_bytes, duration_sec = await tts_provider.synthesize_preview(
+                req.text,
+                lang=req.lang,
+                style=req.style,
+                voice=req.voice,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return TtsPreviewResponse(
+            mime_type="audio/ogg",
+            audio_base64=base64.b64encode(opus_bytes).decode("ascii"),
+            duration_sec=round(max(0.0, duration_sec), 4),
+        )
+
+    # 17. GET /api/dossiers
+    @app.get("/api/dossiers", response_model=DossierListResponse)
+    def api_list_dossiers(
+        user_id: str | None = Query(default=None),
+        domain: Domain | None = Query(default=None),
+    ) -> DossierListResponse:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        dossiers = _get_db().list_dossiers(uid, domain=domain)
+        thesis_cards = _get_db().list_thesis_cards(uid)
+        return DossierListResponse(dossiers=dossiers, thesis_cards=thesis_cards)
+
+    # 18. POST /api/dossiers/purify
+    @app.post("/api/dossiers/purify", response_model=DossierPurifyResponse)
+    def api_purify_dossier(req: DossierPurifyRequest) -> DossierPurifyResponse:
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        now_utc = datetime.now(timezone.utc)
+        _get_db().ensure_default_profile(UserCognitiveProfile(user_id=uid))
+
+        article = _get_db().get_article(req.article_id, uid)
+        if article is None:
+            raise HTTPException(
+                status_code=404, detail=f"Article {req.article_id} not found"
+            )
+        default_lang: CoreLang = (
+            article.lang if article.lang in ("en", "ja", "de") else "en"
+        )
+
+        clean_title = (req.dossier_title or "").strip()
+        safe_slug = _sanitize_dossier_slug(
+            req.dossier_slug or clean_title or req.domain,
+            fallback_seed=req.article_id,
+        )
+        existing_dossier = _get_db().get_dossier_by_slug(uid, safe_slug)
+        if existing_dossier is not None:
+            synthesis_parts = [
+                existing_dossier.evolving_synthesis or "",
+                req.core_claim,
+            ]
+            new_synthesis = " | ".join(p.strip() for p in synthesis_parts if p.strip())
+            dossier = _get_db().upsert_dossier(
+                existing_dossier.model_copy(
+                    update={
+                        "title": clean_title or existing_dossier.title,
+                        "evolving_synthesis": new_synthesis,
+                        "updated_at": now_utc,
+                    }
+                )
+            )
+        else:
+            dossier = _get_db().upsert_dossier(
+                DossierRow(
+                    id=str(uuid.uuid4()),
+                    user_id=uid,
+                    slug=safe_slug,
+                    title=clean_title or safe_slug,
+                    domain=req.domain,
+                    evolving_synthesis=req.core_claim.strip(),
+                    updated_at=now_utc,
+                )
+            )
+
+        thesis_card = _get_db().upsert_thesis_card(
+            ThesisCardRow(
+                id=str(uuid.uuid4()),
+                user_id=uid,
+                dossier_id=dossier.id,
+                source_article_id=req.article_id,
+                paragraph_anchor=req.paragraph_anchor,
+                core_claim=req.core_claim.strip(),
+                causal_dominoes=list(req.causal_dominoes),
+                counter_steelman=req.counter_steelman,
+                key_foreign_expressions=list(req.key_foreign_expressions),
+                fsrs_stability=3.0,
+                next_review_at=now_utc + timedelta(days=3),
+                fsrs_card_raw={},
+                created_at=now_utc,
+            )
+        )
+
+        # Tolerate PurifyModal.tsx minimal payloads: lemmas=[{"lemma": "..."}]
+        lexical_updates: list[LexicalLedgerRow] = []
+        for item in req.lemmas:
+            raw_lemma = str(item.get("lemma", "")).strip()
+            if not raw_lemma:
+                continue
+            item_lang = item.get("lang")
+            resolved_lang: CoreLang = (
+                item_lang if item_lang in ("en", "ja", "de") else default_lang
+            )
+            existing_lex = _get_db().get_lexical_entry(uid, resolved_lang, raw_lemma)
+            gloss = str(item.get("zh_core_gloss") or "").strip() or "(待补充)"
+            spoken = item.get("spoken_counterpart")
+            ff_note = item.get("false_friend_note")
+            if existing_lex is not None:
+                updated_lex = _get_db().upsert_lexical_entry(
+                    existing_lex.model_copy(
+                        update={
+                            "zh_core_gloss": (
+                                gloss
+                                if existing_lex.zh_core_gloss == "(待补充)" and gloss != "(待补充)"
+                                else existing_lex.zh_core_gloss
+                            ),
+                            "spoken_counterpart": spoken or existing_lex.spoken_counterpart,
+                            "false_friend_note": ff_note or existing_lex.false_friend_note,
+                        }
+                    )
+                )
+            else:
+                updated_lex = _get_db().upsert_lexical_entry(
+                    LexicalLedgerRow(
+                        id=str(uuid.uuid4()),
+                        user_id=uid,
+                        lang=resolved_lang,
+                        lemma=raw_lemma,
+                        surface_forms=[raw_lemma],
+                        pos_or_kind="vocab",
+                        zh_core_gloss=gloss,
+                        spoken_counterpart=spoken,
+                        false_friend_note=ff_note,
+                        scaffold_tier=0,
+                        fsrs_state=0,
+                        fsrs_stability=0.0,
+                        fsrs_difficulty=5.0,
+                        next_review_at=now_utc,
+                    )
+                )
+            lexical_updates.append(updated_lex)
+
+        return DossierPurifyResponse(
+            dossier=dossier,
+            thesis_card=thesis_card,
+            lexical_updates=lexical_updates,
+        )
+
+    # 19. POST /api/dossiers/{dossier_id}/export-markdown
+    @app.post(
+        "/api/dossiers/{dossier_id}/export-markdown",
+        response_model=ExportMarkdownResponse,
+    )
+    def api_export_dossier_markdown(
+        dossier_id: str,
+        req: UserScopedRequest | None = Body(default=None),
+    ) -> ExportMarkdownResponse:
+        did = _validate_uuid_param(dossier_id, label="dossier_id")
+        uid = _validate_uuid_param(
+            req.user_id if req else None, default=cfg.user_id, label="user_id"
+        )
+        dossier = _get_db().get_dossier(did, uid)
+        if dossier is None:
+            raise HTTPException(status_code=404, detail=f"Dossier {did} not found")
+
+        # Strict slug sanitization + resolved is_relative_to containment check
+        safe_slug = _sanitize_dossier_slug(dossier.slug, fallback_seed=dossier.id)
+
+        vault_dir = cfg.resolved_vault_export_dir.resolve()
+        vault_dir.mkdir(parents=True, exist_ok=True)
+        target_path = (vault_dir / f"{safe_slug}.md").resolve()
+        if not target_path.is_relative_to(vault_dir):
+            raise HTTPException(
+                status_code=400, detail="Resolved export path escapes vault_export_dir"
+            )
+
+        cards = _get_db().list_thesis_cards(uid, dossier_id=did)
+        articles = _get_db().list_articles(uid, limit=200)
+        articles_by_id = {a.id: a for a in articles}
+        exported_at = datetime.now(timezone.utc)
+
+        markdown = _build_dossier_markdown(dossier, cards, articles_by_id, exported_at)
+        target_path.write_text(markdown, encoding="utf-8")
+
+        for card in cards:
+            _get_db().update_thesis_card(
+                card.id, uid, {"exported_md_at": exported_at}
+            )
+
+        return ExportMarkdownResponse(
+            file_path=str(target_path),
+            markdown=markdown,
+            exported_md_at=exported_at,
+        )
+
+    # 20. GET /api/dashboard/metrics
+    @app.get("/api/dashboard/metrics", response_model=DashboardMetricsResponse)
+    def api_dashboard_metrics(
+        user_id: str | None = Query(default=None),
+    ) -> DashboardMetricsResponse:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        profile = _get_db().get_user_profile(uid)
+        lexical = _get_db().list_lexical_entries(uid)
+        concepts = _get_db().list_concepts(uid)
+        articles = _get_db().list_articles(uid, limit=200)
+
+        total_lemmas = len(lexical)
+        tier3_mastered = sum(1 for row in lexical if row.scaffold_tier == 3)
+        if total_lemmas > 0:
+            stabilities = [float(row.fsrs_stability) for row in lexical]
+            median_half_life = round(float(statistics.median(stabilities)), 2)
+            non_en = sum(1 for row in lexical if row.lang != "en")
+            cross_lingual_pct = round((non_en / total_lemmas) * 100.0, 1)
+        else:
+            median_half_life = 0.0
+            cross_lingual_pct = 0.0
+
+        # Concept heatmap across (lang x domain x depth_level)
+        present_langs_by_domain: dict[Domain, set[CoreLang]] = {}
+        for art in articles:
+            if art.lang in ("en", "ja", "de"):
+                present_langs_by_domain.setdefault(art.domain, set()).add(art.lang)
+
+        heatmap_counts: dict[tuple[CoreLang, Domain, int], int] = {}
+        for concept in concepts:
+            active_langs: set[CoreLang] = set()
+            for lg in ("en", "ja", "de"):
+                if (concept.trilingual_terms.get(lg) or "").strip():
+                    active_langs.add(lg)  # type: ignore[arg-type]
+            if not active_langs:
+                active_langs = present_langs_by_domain.get(concept.domain, {"en"})
+            for lg in active_langs:
+                key = (lg, concept.domain, int(concept.depth_level))
+                heatmap_counts[key] = heatmap_counts.get(key, 0) + 1
+
+        concept_heatmap = [
+            ConceptHeatmapCell(
+                lang=lg,
+                domain=dom,
+                depth_level=depth,
+                count=heatmap_counts.get((lg, dom, depth), 0),
+            )
+            for lg in ("en", "ja", "de")
+            for dom in ("finance", "politics", "ai")
+            for depth in (1, 2, 3)
+        ]
+
+        # Escape curve & scissors metrics computed from articles & lexical coverage
+        known_ratio = (tier3_mastered / total_lemmas) if total_lemmas else 0.0
+        # Approximate baseline comprehension coverage anchored on known Tier 3 + Tier 2 ratio
+        tier2_plus = (
+            sum(1 for r in lexical if r.scaffold_tier >= 2) / total_lemmas
+            if total_lemmas
+            else 0.0
+        )
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        coverage_pct = round(min(99.5, 82.0 + known_ratio * 12.0 + tier2_plus * 5.0), 1)
+        scaffolds_per_1k = round(max(2.0, 12.0 - known_ratio * 6.0), 1)
+        reading_wpm = round(140.0 + known_ratio * 85.0, 1)
+        escape_curve = [
+            EscapeCurvePoint(
+                date=today_str,
+                coverage_pct=coverage_pct,
+                articles_sampled=len(articles),
+            )
+        ]
+        scissors_metrics = [
+            ScissorsMetricPoint(
+                date=today_str,
+                scaffolds_per_1k=scaffolds_per_1k,
+                reading_wpm=reading_wpm,
+            )
+        ]
+
+        lang_prof = profile.lang_profile if profile else {}
+        unlocked_kana = list((lang_prof.get("ja") or {}).get("unlocked_kana", []))
+        unlocked_phonemes = list((lang_prof.get("de") or {}).get("unlocked_phonemes", []))
+
+        return DashboardMetricsResponse(
+            escape_curve=escape_curve,
+            scissors_metrics=scissors_metrics,
+            concept_heatmap=concept_heatmap,
+            transfer_audit=TransferAuditSummary(
+                total_lemmas=total_lemmas,
+                tier3_mastered=tier3_mastered,
+                median_half_life_days=median_half_life,
+                cross_lingual_leverage_pct=cross_lingual_pct,
+            ),
+            kana_phonics_matrix=KanaPhonicsMatrix(
+                unlocked_kana=unlocked_kana,
+                unlocked_phonemes=unlocked_phonemes,
+                total_kana=92,
+                total_phonemes=24,
+            ),
+        )
+
+    # 21. GET /api/media/{r2_key:path}
+    @app.get("/api/media/{r2_key:path}")
+    def api_get_media(
+        r2_key: str,
+        user_id: str | None = Query(default=None),
+    ) -> Response:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        try:
+            valid_key = validate_r2_key(r2_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        parts = valid_key.split("/")
+        if len(parts) < 3 or parts[1] != uid:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Cross-user media access denied for user {uid}",
+            )
+
+        try:
+            data = _get_r2().get_bytes(valid_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404, detail=f"Media not found: {valid_key}"
+            ) from exc
+
+        suffix = Path(valid_key).suffix.lower()
+        media_type = _MEDIA_CONTENT_TYPES.get(suffix, "application/octet-stream")
+        return Response(content=data, media_type=media_type)
+
+    return app
+
+
+app = create_app()
+
+
+__all__ = [
+    "app",
+    "create_app",
+]

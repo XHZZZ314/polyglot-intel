@@ -1,0 +1,743 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  createMemoryMagazineBackend,
+  resetMagazineBackend,
+  setMagazineBackend,
+} from "@/lib/offlineMagazine";
+import {
+  SEED_ARTICLE_AI_ID,
+  SEED_ARTICLE_DE_ID,
+  SEED_ARTICLE_DIGEST_ID,
+  SEED_ARTICLE_FINANCE_ID,
+  SEED_COMMUTE_FLAGS,
+} from "@/lib/seedData";
+import { useAppStore } from "@/store/useAppStore";
+import { WorkbenchView } from "@/features/workbench";
+import { sanitizeSvgFormula } from "@/features/workbench/types";
+import { DossiersView } from "@/features/dossiers";
+
+describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () => {
+  let audioInstances: Array<{
+    src: string;
+    play: ReturnType<typeof vi.fn>;
+    pause: ReturnType<typeof vi.fn>;
+  }> = [];
+
+  beforeEach(() => {
+    resetMagazineBackend();
+    setMagazineBackend(createMemoryMagazineBackend());
+    useAppStore.getState().resetStoreForTesting();
+    useAppStore.getState().setOfflineSimulated(true);
+    sessionStorage.clear();
+
+    audioInstances = [];
+    class MockAudio {
+      src: string;
+      play = vi.fn().mockResolvedValue(undefined);
+      pause = vi.fn();
+      constructor(src = "") {
+        this.src = src;
+        audioInstances.push(this);
+      }
+    }
+    vi.stubGlobal("Audio", MockAudio);
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("jumps to flagged article & paragraph, hydrates prewarmed Blue/Gold cards, and resolves flags (F18)", async () => {
+    render(<WorkbenchView />);
+
+    // First switch away to AI article
+    const articleSelect = screen.getByLabelText("切换研学文章");
+    fireEvent.change(articleSelect, { target: { value: SEED_ARTICLE_AI_ID } });
+    await waitFor(() => {
+      expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_AI_ID);
+    });
+
+    // Click the prewarmed Finance flag in Deep-Dive Inbox
+    const flagItem = screen.getByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`);
+    expect(within(flagItem).getByText(/wider tail 是供给过剩还是交易商故意压价/)).toBeInTheDocument();
+    fireEvent.click(within(flagItem).getByText("定位原文与双轨卡 →"));
+
+    await waitFor(() => {
+      expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_FINANCE_ID);
+    });
+
+    // Paragraph p1 is highlighted
+    const p1El = document.querySelector('[data-paragraph-id="p1"]');
+    expect(p1El).toHaveAttribute("data-flag-highlighted", "true");
+
+    // Prewarmed Track A Blue Card & False Friends rendered
+    const trackAPanel = screen.getByTestId("track-a-panel");
+    expect(
+      within(trackAPanel).getByText("The 10-year auction cleared with a 2.8bp tail.")
+    ).toBeInTheDocument();
+    expect(
+      within(trackAPanel).getByText(/The 10-year sale tailed badly/)
+    ).toBeInTheDocument();
+    expect(within(trackAPanel).getByTestId("false-friends-alerts")).toHaveTextContent("tail");
+
+    // Prewarmed Track B Gold Card rendered
+    const prewarmedGold = screen.getByTestId("prewarmed-gold-card");
+    expect(prewarmedGold).toHaveTextContent("一级交易商受 SLR 与季末资产负债表约束");
+    expect(prewarmedGold).toHaveTextContent("若后续非农走弱");
+
+    // Resolve the flag
+    fireEvent.click(within(flagItem).getByRole("button", { name: "标记已解决" }));
+    await waitFor(() => {
+      expect(
+        useAppStore.getState().commuteFlags.find((f) => f.id === SEED_COMMUTE_FLAGS[0].id)
+          ?.inbox_status
+      ).toBe("resolved");
+    });
+    expect(screen.getByTestId(`flag-status-${SEED_COMMUTE_FLAGS[0].id}`)).toHaveTextContent(
+      "已解决"
+    );
+
+    // Filter tabs work
+    fireEvent.click(screen.getByRole("tab", { name: "待处理" }));
+    expect(screen.queryByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "已解决" }));
+    expect(screen.getByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`)).toBeInTheDocument();
+  });
+
+  it("supports URL, Bookmarklet, and validated drag-and-drop PDF ingestion (F18)", async () => {
+    render(<WorkbenchView />);
+    const initialCount = useAppStore.getState().articles.length;
+
+    // 1. URL ingestion
+    fireEvent.change(screen.getByLabelText("情报文章 URL"), {
+      target: { value: "https://bis.org/speeches/sp2611.htm" },
+    });
+    fireEvent.change(screen.getByLabelText("可选文章标题"), {
+      target: { value: "BIS Liquidity Speech" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "投喂并置顶精读" }));
+
+    await waitFor(() => {
+      expect(useAppStore.getState().articles.length).toBe(initialCount + 1);
+    });
+    expect(useAppStore.getState().articles[0].title).toBe("BIS Liquidity Speech");
+    expect(useAppStore.getState().articles[0].is_pinned).toBe(true);
+
+    // 2. Bookmarklet ingestion
+    fireEvent.click(screen.getByRole("tab", { name: "书签剪藏" }));
+    fireEvent.change(screen.getByLabelText("剪藏原文 URL"), {
+      target: { value: "https://ft.com/content/test-clip" },
+    });
+    fireEvent.change(screen.getByLabelText("剪藏标题"), {
+      target: { value: "FT Repo Clip" },
+    });
+    fireEvent.change(screen.getByLabelText("剪藏正文文本"), {
+      target: { value: "Repo rates spiked at quarter-end." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "提交书签剪藏" }));
+
+    await waitFor(() => {
+      expect(useAppStore.getState().articles.length).toBe(initialCount + 2);
+    });
+    expect(useAppStore.getState().articles[0].title).toBe("FT Repo Clip");
+
+    // 3. PDF drag-and-drop validation (reject non-PDF, accept .pdf)
+    fireEvent.click(screen.getByRole("tab", { name: "PDF 拖拽" }));
+    const dropzone = screen.getByTestId("pdf-dropzone");
+
+    const badFile = new File(["plain text"], "notes.txt", { type: "text/plain" });
+    fireEvent.drop(dropzone, { dataTransfer: { files: [badFile] } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("仅支持 .pdf 文件");
+    expect(useAppStore.getState().articles.length).toBe(initialCount + 2);
+
+    const pdfFile = new File(["%PDF-1.4 mock"], "sparse-routing.pdf", {
+      type: "",
+    });
+    fireEvent.drop(dropzone, { dataTransfer: { files: [pdfFile] } });
+    await waitFor(() => {
+      expect(useAppStore.getState().articles.length).toBe(initialCount + 3);
+    });
+    expect(useAppStore.getState().articles[0].title).toBe("sparse-routing.pdf");
+    expect(useAppStore.getState().articles[0].original_url).toBe(
+      "local-pdf://sparse-routing.pdf"
+    );
+  });
+
+  it("renders conditional PDF view toggle, folded L1 concept, SVG formula, and sentence selection (F18)", async () => {
+    render(<WorkbenchView />);
+
+    // Finance article has hasLocalPdf=false -> toggle must NOT render
+    expect(
+      screen.queryByRole("button", { name: /原版 PDF 视图对照/ })
+    ).not.toBeInTheDocument();
+
+    // Switch to AI article (hasLocalPdf=true)
+    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+      target: { value: SEED_ARTICLE_AI_ID },
+    });
+
+    const pdfToggleBtn = await screen.findByRole("button", {
+      name: /原版 PDF 视图对照/,
+    });
+    fireEvent.click(pdfToggleBtn);
+    const pdfPanel = screen.getByTestId("pdf-comparison-panel");
+    expect(pdfPanel).toHaveTextContent("https://arxiv.org/abs/2601.04192");
+
+    // Expand folded L1 concept banner in p1
+    const foldedBtn = screen.getByRole("button", { name: /展开 L1 概念/ });
+    fireEvent.click(foldedBtn);
+    expect(screen.getByTestId("folded-l1-detail-p1")).toHaveTextContent(
+      "scaled_dot_product_attention"
+    );
+
+    // SVG formula asset rendered safely
+    const formulaBox = screen.getByTestId("svg-formula-eq_sparse_attn");
+    expect(formulaBox.querySelector("svg")).not.toBeNull();
+    expect(formulaBox.querySelector("script")).toBeNull();
+
+    // Select sentence s2 to send to Track A/B
+    const deepDiveButtons = screen.getAllByRole("button", { name: "深挖此句" });
+    fireEvent.click(deepDiveButtons[1]);
+    expect(screen.getByLabelText("轨道 A 待解剖文本")).toHaveValue(
+      "Block-sparse routing prunes low-salience key-value blocks before softmax normalization."
+    );
+  });
+
+  it("unblurs ONLY the clicked/swiped sentence and triggers FSRS recordLookup Lapse once (F18)", async () => {
+    render(<WorkbenchView />);
+
+    const s1Card = screen.getByTestId("glass-compare-p1-s1");
+    const s2Card = screen.getByTestId("glass-compare-p2-s2");
+
+    expect(s1Card).toHaveClass("glass-comparison-blur");
+    expect(s1Card).toHaveAttribute("data-revealed", "false");
+    expect(s2Card).toHaveAttribute("data-revealed", "false");
+
+    const beforeAnticipate = useAppStore
+      .getState()
+      .lexicalLedger.find((l) => l.lang === "en" && l.lemma === "anticipate")!;
+    expect(beforeAnticipate.scaffold_tier).toBe(2);
+    const initialLapses = beforeAnticipate.lapses;
+
+    // Click p1:s1 to lift Gaussian blur
+    fireEvent.click(s1Card);
+
+    await waitFor(() => {
+      expect(s1Card).toHaveAttribute("data-revealed", "true");
+    });
+    // Sibling p2:s2 remains blurred
+    expect(s2Card).toHaveAttribute("data-revealed", "false");
+
+    const afterAnticipate = useAppStore
+      .getState()
+      .lexicalLedger.find((l) => l.lang === "en" && l.lemma === "anticipate")!;
+    expect(afterAnticipate.lapses).toBe(initialLapses + 1);
+    expect(afterAnticipate.scaffold_tier).toBe(0);
+    const outboxAfterFirst = useAppStore.getState().pendingOutboxCount;
+    expect(outboxAfterFirst).toBeGreaterThanOrEqual(2); // tail + anticipate
+
+    // Re-clicking already revealed p1:s1 must NOT duplicate lapses
+    fireEvent.click(s1Card);
+    expect(useAppStore.getState().pendingOutboxCount).toBe(outboxAfterFirst);
+
+    // Horizontal swipe (>= 24px) on p2:s2 reveals only p2:s2
+    fireEvent.pointerDown(s2Card, { clientX: 10 });
+    fireEvent.pointerUp(s2Card, { clientX: 60 });
+
+    await waitFor(() => {
+      expect(s2Card).toHaveAttribute("data-revealed", "true");
+    });
+    expect(useAppStore.getState().pendingOutboxCount).toBeGreaterThan(
+      outboxAfterFirst
+    );
+
+    // Switching to tri_relay digest normalizes "tri_relay" -> "en" on reveal
+    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+      target: { value: SEED_ARTICLE_DIGEST_ID },
+    });
+    const digestCard = await screen.findByTestId("glass-compare-p1-s1");
+    expect(digestCard).toHaveAttribute("data-revealed", "false");
+    const lapsesBeforeDigest =
+      useAppStore
+        .getState()
+        .lexicalLedger.find((l) => l.lang === "en" && l.lemma === "entrench")
+        ?.lapses ?? 0;
+    fireEvent.click(digestCard);
+    await waitFor(() => {
+      expect(digestCard).toHaveAttribute("data-revealed", "true");
+    });
+    const entryAfterDigest = useAppStore
+      .getState()
+      .lexicalLedger.find((l) => l.lang === "en" && l.lemma === "entrench");
+    expect(entryAfterDigest).toBeDefined();
+    expect(entryAfterDigest!.lapses).toBe(lapsesBeforeDigest + 1);
+  });
+
+  it("separates Blue Track A dual TTS channels from Gold Track B isolated collapsible subthreads (F18)", async () => {
+    const previewSpy = vi.spyOn(useAppStore.getState(), "previewTts");
+    render(<WorkbenchView />);
+
+    // Select first sentence and trigger Track A
+    fireEvent.click(screen.getAllByRole("button", { name: "深挖此句" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: "语言解剖" }));
+
+    await waitFor(() => {
+      expect(Object.keys(useAppStore.getState().trackAResults)).toHaveLength(1);
+    });
+
+    // Click independent Written & Spoken TTS preview buttons
+    fireEvent.click(screen.getByRole("button", { name: "试听新闻书面体" }));
+    await waitFor(() => {
+      expect(previewSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ lang: "en", style: "written" })
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "试听咖啡馆母语口语体" }));
+    await waitFor(() => {
+      expect(previewSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ lang: "en", style: "spoken" })
+      );
+    });
+    expect(audioInstances).toHaveLength(2);
+    expect(audioInstances[0].play).toHaveBeenCalledTimes(1);
+    expect(audioInstances[1].play).toHaveBeenCalledTimes(1);
+
+    // Finance Track B chips
+    expect(screen.getByRole("button", { name: "画传导路径" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "拆隐含宏观假设" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "历史周期类比" })).toBeInTheDocument();
+
+    // Trigger two separate Track B chips -> two isolated subthreads
+    fireEvent.click(screen.getByRole("button", { name: "画传导路径" }));
+    fireEvent.click(screen.getByRole("button", { name: "拆隐含宏观假设" }));
+
+    await waitFor(() => {
+      const threads = useAppStore.getState().trackBThreads;
+      expect(threads[`${SEED_ARTICLE_FINANCE_ID}:transmission_path`]).toHaveLength(1);
+      expect(threads[`${SEED_ARTICLE_FINANCE_ID}:macro_assumptions`]).toHaveLength(1);
+    });
+
+    // Track A results stay strictly untouched
+    expect(Object.keys(useAppStore.getState().trackAResults)).toHaveLength(1);
+
+    // Follow-up in chip 1 only appends to chip 1
+    fireEvent.change(screen.getByLabelText("画传导路径 子线程追问"), {
+      target: { value: "对隔夜回购有何滞后影响？" },
+    });
+    const subthread1 = screen.getByTestId("track-b-subthread-transmission_path");
+    fireEvent.click(within(subthread1).getByRole("button", { name: "追问" }));
+
+    await waitFor(() => {
+      const threads = useAppStore.getState().trackBThreads;
+      expect(threads[`${SEED_ARTICLE_FINANCE_ID}:transmission_path`]).toHaveLength(2);
+      expect(threads[`${SEED_ARTICLE_FINANCE_ID}:macro_assumptions`]).toHaveLength(1);
+    });
+
+    // Collapsing chip 1 does NOT collapse chip 2
+    fireEvent.click(within(subthread1).getByRole("button", { name: /画传导路径/ }));
+    expect(
+      screen.queryByTestId("track-b-subthread-body-transmission_path")
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId("track-b-subthread-body-macro_assumptions")
+    ).toBeInTheDocument();
+
+    // Switching to AI & Politics updates domain chips
+    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+      target: { value: SEED_ARTICLE_AI_ID },
+    });
+    expect(
+      await screen.findByRole("button", { name: "与前代SOTA核心差异" })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "实验与算力假设漏洞" })
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+      target: { value: SEED_ARTICLE_DE_ID },
+    });
+    expect(
+      await screen.findByRole("button", { name: "利益赢家vs输家" })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "最强反方 Steelman" })
+    ).toBeInTheDocument();
+  });
+
+  it("purifies thesis card into Dossiers, renders Timeline & SteelmanWall, updates FSRS, exports [[wikilink]] MD, and jumps back (F18, F19)", async () => {
+    const initialCardCount = useAppStore.getState().thesisCards.length;
+    const { unmount } = render(<WorkbenchView />);
+
+    // Open PurifyModal and submit
+    fireEvent.click(screen.getByRole("button", { name: /一键提纯入库/ }));
+    const dialog = screen.getByRole("dialog", { name: "一键提纯入库 Dossier" });
+
+    fireEvent.change(within(dialog).getByLabelText("核心因果断言"), {
+      target: { value: "季末一级交易商资本充足率制约拍卖承接深度。" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("最强反方 Steelman"), {
+      target: { value: "美联储常备回购便利工具 (SRF) 可封顶隔夜利率上行风险。" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认提纯入库" }));
+
+    await waitFor(() => {
+      expect(useAppStore.getState().thesisCards.length).toBe(initialCardCount + 1);
+    });
+
+    // Navigate to Dossiers via confirmation CTA
+    fireEvent.click(within(dialog).getByRole("button", { name: /前往 Dossiers 卷宗/ }));
+    expect(useAppStore.getState().desktopTab).toBe("dossiers");
+    unmount();
+
+    // Render DossiersView standalone with zero required props
+    const dossiersView = render(<DossiersView />);
+    const timeline = screen.getByTestId("dossier-timeline");
+    expect(timeline).toHaveTextContent("季末一级交易商资本充足率制约拍卖承接深度。");
+
+    // Toggle Steelman Wall
+    fireEvent.click(screen.getByRole("tab", { name: "正反方立场碰撞墙" }));
+    const wall = screen.getByTestId("steelman-wall");
+    expect(wall).toHaveTextContent("正方核心因果断言 (Pro)");
+    expect(wall).toHaveTextContent("反方最强 Steelman / 漏洞 (Con)");
+    expect(wall).toHaveTextContent("美联储常备回购便利工具 (SRF) 可封顶隔夜利率上行风险。");
+
+    // Return to timeline and rate FSRS Good (3)
+    fireEvent.click(screen.getByRole("tab", { name: "时间轴视图" }));
+    const financeCard = useAppStore.getState().thesisCards[0];
+    const prevStab = financeCard.fsrs_stability;
+    const cardEl = screen.getByTestId(`thesis-card-${financeCard.id}`);
+    fireEvent.click(within(cardEl).getByRole("button", { name: "3: 良好" }));
+
+    await waitFor(() => {
+      const updated = useAppStore
+        .getState()
+        .thesisCards.find((c) => c.id === financeCard.id)!;
+      expect(updated.fsrs_stability).toBeGreaterThan(prevStab);
+    });
+    expect(
+      useAppStore
+        .getState()
+        .outbox.some((e) => e.type === "fsrs_event" && e.payload.kind === "thesis_review")
+    ).toBe(true);
+
+    // One-click [[wikilink]] Markdown export
+    const createObjectUrlSpy = vi.spyOn(URL, "createObjectURL");
+    fireEvent.click(
+      screen.getByRole("button", { name: /导出 \[\[wikilink\]\] Markdown/ })
+    );
+
+    const exportStatus = await screen.findByTestId("markdown-export-status");
+    expect(exportStatus).toHaveTextContent(
+      "vault_export/us-treasury-liquidity-plumbing.md"
+    );
+    expect(exportStatus).toHaveTextContent("offline_download");
+    const preview = screen.getByTestId("markdown-preview");
+    expect(preview).toHaveTextContent("[[us-treasury-liquidity-plumbing]]");
+    expect(preview).toHaveTextContent(`[[${SEED_ARTICLE_FINANCE_ID}#p1]]`);
+    expect(createObjectUrlSpy).toHaveBeenCalled();
+
+    // Exported badge stamped on card
+    expect(screen.getByTestId(`exported-badge-${financeCard.id}`)).toBeInTheDocument();
+
+    // Jump back to Workbench from AI dossier card
+    fireEvent.click(screen.getByTestId("dossier-item-long-context-sparse-attention"));
+    const aiCardEl = await screen.findByTestId("thesis-card-55555555-5555-4555-8555-555555555502");
+    fireEvent.click(within(aiCardEl).getByRole("button", { name: /回跳原文/ }));
+
+    await waitFor(() => {
+      expect(useAppStore.getState().desktopTab).toBe("workbench");
+      expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_AI_ID);
+    });
+
+    dossiersView.unmount();
+
+    // Re-mounting WorkbenchView consumes pending anchor and highlights p2
+    render(<WorkbenchView />);
+    await waitFor(() => {
+      const p2El = document.querySelector('[data-paragraph-id="p2"]');
+      expect(p2El).toHaveAttribute("data-flag-highlighted", "true");
+    });
+  });
+
+  it("enforces personal-phase guardrails (zero login, signup, billing, or public plaza UI)", () => {
+    const wb = render(<WorkbenchView />);
+    const wbText = wb.container.textContent ?? "";
+    wb.unmount();
+
+    const dv = render(<DossiersView />);
+    const dvText = dv.container.textContent ?? "";
+    dv.unmount();
+
+    const combined = `${wbText}\n${dvText}`.toLowerCase();
+    const forbidden = [
+      "/auth/login",
+      "/auth/signup",
+      "stripe",
+      "subscription_billing",
+      "public_plaza",
+      "登录",
+      "注册",
+      "计费",
+      "内容广场",
+    ];
+    for (const term of forbidden) {
+      expect(combined).not.toContain(term);
+    }
+  });
+
+  it("sanitizes SVG formulas with strict DOMParser allowlist (Probe 1D XSS regression)", () => {
+    const vectors = [
+      '<svg/onload=alert(1) viewBox="0 0 10 10"><text x="1" y="5">x</text></svg>',
+      '<svg></svg><img/onerror=alert(1) src=x>',
+      '<img/onerror=alert(1) src=x>',
+      '<svg><script>alert(1)</script ></svg>',
+      '<svg><iframe src="https://evil.example"></iframe></svg>',
+      '<svg><a href="java&#x09;script:alert(1)"><text>x</text></a></svg>',
+      '<svg><foreignObject><div>xss</div></foreignObject><object data="x"></object><embed src="x"/><style>body{}</style><use href="data:text/html,x"/></svg>',
+    ];
+
+    for (const payload of vectors) {
+      const cleaned = sanitizeSvgFormula(payload);
+      expect(cleaned.toLowerCase()).not.toContain("onload");
+      expect(cleaned.toLowerCase()).not.toContain("onerror");
+      expect(cleaned.toLowerCase()).not.toContain("<img");
+      expect(cleaned.toLowerCase()).not.toContain("<script");
+      expect(cleaned.toLowerCase()).not.toContain("<iframe");
+      expect(cleaned.toLowerCase()).not.toContain("<foreignobject");
+      expect(cleaned.toLowerCase()).not.toContain("<object");
+      expect(cleaned.toLowerCase()).not.toContain("<embed");
+      expect(cleaned.toLowerCase()).not.toContain("<style");
+      expect(cleaned.toLowerCase()).not.toContain("<a");
+      expect(cleaned.toLowerCase()).not.toContain("<use");
+      expect(cleaned.toLowerCase()).not.toContain("javascript:");
+      expect(cleaned.toLowerCase()).not.toContain("alert(1)");
+    }
+
+    // No <svg> element yields empty string
+    expect(sanitizeSvgFormula('<img/onerror=alert(1) src=x>')).toBe("");
+
+    // Safe SVG elements & geometry attributes are preserved
+    const safe =
+      '<svg viewBox="0 0 100 40" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g"><stop offset="0%" stop-color="#38bdf8"/></linearGradient></defs><path d="M0 0 L10 10" stroke="#38bdf8" stroke-width="2"/><text x="10" y="20" fill="url(#g)">Attn</text></svg>';
+    const cleanedSafe = sanitizeSvgFormula(safe);
+    expect(cleanedSafe).toContain("<svg");
+    expect(cleanedSafe).toContain("viewBox=");
+    expect(cleanedSafe).toContain("<linearGradient");
+    expect(cleanedSafe).toContain("<path");
+    expect(cleanedSafe).toContain("<text");
+    expect(cleanedSafe).toContain("Attn");
+  });
+
+  it("prevents duplicate recordLookup lapses on same-tick double-click and swipe+click (Probe 3A regression)", async () => {
+    render(<WorkbenchView />);
+
+    const s1Card = screen.getByTestId("glass-compare-p1-s1");
+    const s2Card = screen.getByTestId("glass-compare-p2-s2");
+
+    const beforeAnticipate = useAppStore
+      .getState()
+      .lexicalLedger.find((l) => l.lang === "en" && l.lemma === "anticipate")!;
+    const initialAnticipateLapses = beforeAnticipate.lapses;
+
+    // 1. Dispatch two synchronous native clicks in the same tick before React re-renders
+    act(() => {
+      s1Card.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      s1Card.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    await waitFor(() => {
+      expect(s1Card).toHaveAttribute("data-revealed", "true");
+    });
+
+    const afterAnticipate = useAppStore
+      .getState()
+      .lexicalLedger.find((l) => l.lang === "en" && l.lemma === "anticipate")!;
+    expect(afterAnticipate.lapses).toBe(initialAnticipateLapses + 1);
+    expect(useAppStore.getState().pendingOutboxCount).toBe(2); // tail + anticipate once
+
+    // 2. Swipe (>= 24px) followed immediately in same tick by synthesized click on p2:s2
+    const beforePare = useAppStore
+      .getState()
+      .lexicalLedger.find((l) => l.lang === "en" && l.lemma === "pare")!;
+    const initialPareLapses = beforePare.lapses;
+
+    act(() => {
+      fireEvent.pointerDown(s2Card, { clientX: 10 });
+      fireEvent.pointerUp(s2Card, { clientX: 60 });
+      s2Card.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    await waitFor(() => {
+      expect(s2Card).toHaveAttribute("data-revealed", "true");
+    });
+
+    const afterPare = useAppStore
+      .getState()
+      .lexicalLedger.find((l) => l.lang === "en" && l.lemma === "pare")!;
+    expect(afterPare.lapses).toBe(initialPareLapses + 1);
+    expect(useAppStore.getState().pendingOutboxCount).toBe(4); // 2 + (pare + repo once)
+  });
+
+  it("consumes initialAnchor once and allows switching articles afterwards (Probe 4B regression)", async () => {
+    const { rerender } = render(
+      <WorkbenchView
+        initialAnchor={{ articleId: SEED_ARTICLE_AI_ID, paragraphId: "p2" }}
+      />
+    );
+
+    await waitFor(() => {
+      expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_AI_ID);
+    });
+    expect(document.querySelector('[data-paragraph-id="p2"]')).toHaveAttribute(
+      "data-flag-highlighted",
+      "true"
+    );
+
+    // Switch article via dropdown
+    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+      target: { value: SEED_ARTICLE_DE_ID },
+    });
+
+    await waitFor(() => {
+      expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_DE_ID);
+    });
+
+    // Re-rendering with equivalent initialAnchor object must NOT snap back
+    rerender(
+      <WorkbenchView
+        initialAnchor={{ articleId: SEED_ARTICLE_AI_ID, paragraphId: "p2" }}
+      />
+    );
+    expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_DE_ID);
+  });
+
+  it("isolates selectedText and activeFlagId across null-text flags, sentence selection, and article switches (Probes 2A, 2B, 2C)", async () => {
+    const nullFlagId = "44444444-4444-4444-8444-444444444499";
+    useAppStore.setState((s) => ({
+      commuteFlags: [
+        ...s.commuteFlags,
+        {
+          id: nullFlagId,
+          user_id: s.commuteFlags[0].user_id,
+          article_id: SEED_ARTICLE_FINANCE_ID,
+          paragraph_id: "p2",
+          sentence_id: "s2",
+          selected_text: null,
+          audio_sec: 28,
+          voice_memo_r2_key: null,
+          voice_memo_transcript: "仅语音备忘",
+          track_hint: "track_b_domain",
+          prewarmed_blue_card: null,
+          prewarmed_gold_card: null,
+          inbox_status: "pending",
+          created_at: new Date().toISOString(),
+        },
+      ],
+    }));
+
+    render(<WorkbenchView />);
+
+    // Select flag with selected_text and prewarmed cards
+    const firstFlagEl = screen.getByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`);
+    fireEvent.click(within(firstFlagEl).getByText("定位原文与双轨卡 →"));
+    await waitFor(() => {
+      expect(screen.getByTestId("prewarmed-gold-card")).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText("轨道 A 待解剖文本")).toHaveValue(
+      SEED_COMMUTE_FLAGS[0].selected_text!
+    );
+
+    // Probe 2A: Clicking a flag with selected_text: null clears selectedText
+    const nullFlagEl = screen.getByTestId(`inbox-flag-${nullFlagId}`);
+    fireEvent.click(within(nullFlagEl).getByText("定位原文与双轨卡 →"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("轨道 A 待解剖文本")).toHaveValue("");
+    });
+
+    // Re-select first flag so prewarmed cards show again
+    fireEvent.click(within(firstFlagEl).getByText("定位原文与双轨卡 →"));
+    await waitFor(() => {
+      expect(screen.getByTestId("prewarmed-gold-card")).toBeInTheDocument();
+    });
+
+    // Probe 2B: Clicking "深挖此句" clears activeFlagId & stale prewarmed cards
+    fireEvent.click(screen.getAllByRole("button", { name: "深挖此句" })[1]);
+    expect(screen.queryByTestId("prewarmed-gold-card")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("轨道 A 待解剖文本")).not.toHaveValue("");
+
+    // Probe 2C: Switching article via dropdown clears selectedText
+    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+      target: { value: SEED_ARTICLE_AI_ID },
+    });
+    await waitFor(() => {
+      expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_AI_ID);
+    });
+    expect(screen.getByLabelText("轨道 A 待解剖文本")).toHaveValue("");
+  });
+
+  it("preserves PurifyModal user edits across store dossier updates, renders custom Track B details, and handles empty store + duplicate expressions cleanly", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 1. Custom Track B thread renders causal_points, steelman_counter, assumptions + PurifyModal does not reset on dossiers update
+    const wb = render(<WorkbenchView />);
+    fireEvent.change(screen.getByLabelText("自定义领域批判追问"), {
+      target: { value: "央行流动性工具能否覆盖非银机构？" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发问" }));
+
+    const customThread = await screen.findByTestId("track-b-subthread-custom");
+    expect(customThread).toHaveTextContent("Steelman 反方");
+    expect(customThread).toHaveTextContent("隐含假设");
+
+    // Open PurifyModal, edit coreClaim, and mutate dossiers in store while open
+    fireEvent.click(screen.getByRole("button", { name: /一键提纯入库/ }));
+    const dialog = screen.getByRole("dialog", { name: "一键提纯入库 Dossier" });
+    const claimInput = within(dialog).getByLabelText("核心因果断言");
+    fireEvent.change(claimInput, { target: { value: "用户未提交的草稿修改" } });
+
+    act(() => {
+      useAppStore.setState((s) => ({
+        dossiers: [...s.dossiers],
+      }));
+    });
+    expect(claimInput).toHaveValue("用户未提交的草稿修改");
+    wb.unmount();
+
+    // 2. Duplicate key_foreign_expressions in DossierTimeline / SteelmanWall emit zero React key warnings
+    act(() => {
+      useAppStore.setState((s) => ({
+        thesisCards: s.thesisCards.map((c, idx) =>
+          idx === 0
+            ? { ...c, key_foreign_expressions: ["dup_expr", "dup_expr"] }
+            : c
+        ),
+      }));
+    });
+    const dv = render(<DossiersView />);
+    fireEvent.click(screen.getByRole("tab", { name: "正反方立场碰撞墙" }));
+    dv.unmount();
+    expect(errorSpy).not.toHaveBeenCalled();
+
+    // 3. Empty store renders WorkbenchView & DossiersView without crashing
+    useAppStore.setState({
+      articles: [],
+      activeArticleId: null,
+      activeBundle: null,
+      bundlesById: {},
+      commuteFlags: [],
+      dossiers: [],
+      thesisCards: [],
+    });
+    const emptyWb = render(<WorkbenchView />);
+    expect(emptyWb.container.textContent).toContain("暂无活跃学习包");
+    emptyWb.unmount();
+
+    const emptyDv = render(<DossiersView />);
+    expect(emptyDv.container.textContent).toContain("该领域下暂无母题卷宗");
+    emptyDv.unmount();
+  });
+});

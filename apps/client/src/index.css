@@ -1,0 +1,29 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: "Inter", "Noto Sans SC", "Hiragino Sans", system-ui, -apple-system, sans-serif;
+    background-color: #020617;
+    color: #f1f5f9;
+  }
+}
+
+.terminal-panel {
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(51, 65, 85, 0.7);
+  backdrop-filter: blur(12px);
+}
+
+.glass-comparison-blur {
+  filter: blur(7px);
+  transition: filter 0.2s ease;
+}
+
+.glass-comparison-blur:hover,
+.glass-comparison-blur[data-revealed="true"] {
+  filter: blur(0px);
+}
