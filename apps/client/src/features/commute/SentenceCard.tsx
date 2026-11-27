@@ -12,12 +12,13 @@ import {
 } from "react";
 import {
   AlertTriangle,
+  Bookmark,
+  Check,
   CheckCircle2,
-  Eye,
-  EyeOff,
   Languages,
   Sparkles,
-  Zap,
+  Volume2,
+  X,
 } from "lucide-react";
 import type {
   CoreLang,
@@ -26,6 +27,7 @@ import type {
   StudyTarget,
 } from "@polyglot-intel/contracts";
 import { useAppStore } from "@/store/useAppStore";
+import { formatTierLabelZh } from "./commuteLabels";
 import {
   codePointLength,
   deduplicateSyntaxArcs,
@@ -46,38 +48,57 @@ interface ArcCoord {
 export interface SentenceCardProps {
   articleId: string;
   pid: string;
+  paragraphAudioStartSec?: number;
   effectiveCoreLang: CoreLang;
   sentence: StudySentence;
+  isFocused?: boolean;
+  onFocusToggle?: (sid: string) => void;
   isTranslationRevealed: boolean;
+  showGlobalTranslation?: boolean;
   onSetTranslationRevealed: (sid: string, reveal: boolean) => void;
   furiganaMode?: FuriganaDisplayMode;
   defaultXrayActive?: boolean;
+  onRequestAudio?: () => void;
 }
 
 export function SentenceCard({
   articleId,
   pid,
+  paragraphAudioStartSec = 0,
   effectiveCoreLang,
   sentence,
+  isFocused: controlledFocused,
+  onFocusToggle,
   isTranslationRevealed,
+  showGlobalTranslation = false,
   onSetTranslationRevealed,
   furiganaMode = "auto",
   defaultXrayActive = false,
+  onRequestAudio,
 }: SentenceCardProps) {
   const recordLookup = useAppStore((s) => s.recordLookup);
   const answerMcq = useAppStore((s) => s.answerMcq);
   const slashMastered = useAppStore((s) => s.slashMastered);
+  const flagMoment = useAppStore((s) => s.flagMoment);
+  const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
+  const audioPositionSec = useAppStore((s) => s.audioState.positionSec);
   const unlockedKana = useAppStore((s) => s.unlockedKana);
   const unlockedPhonemes = useAppStore((s) => s.unlockedPhonemes);
   const toggleKana = useAppStore((s) => s.toggleKana);
   const togglePhoneme = useAppStore((s) => s.togglePhoneme);
 
+  const [uncontrolledFocused, setUncontrolledFocused] = useState(false);
+  const isFocused = controlledFocused ?? uncontrolledFocused;
+
   const [isXrayActive, setIsXrayActive] = useState(defaultXrayActive);
-  const [activeTargetLemma, setActiveTargetLemma] = useState<string | null>(null);
+  const [activeTargetLemma, setActiveTargetLemma] = useState<string | null>(
+    null
+  );
   const [mcqFeedbackByLemma, setMcqFeedbackByLemma] = useState<
     Record<string, { choice: string; isCorrect: boolean }>
   >({});
   const [activeDiglotIdx, setActiveDiglotIdx] = useState<number | null>(null);
+  const [flaggedHere, setFlaggedHere] = useState(false);
 
   useEffect(() => {
     setIsXrayActive(defaultXrayActive);
@@ -116,7 +137,7 @@ export function SentenceCard({
     );
   }, [activeTargetLemma, sentence.targets]);
 
-  // Trigger silent lookup Lapse for Tier 1/2 targets when translation is opened
+  // Trigger silent lookup for Tier 1/2 targets when single-sentence translation is opened
   const triggerRevealTranslation = useCallback(() => {
     if (!isTranslationRevealed) {
       for (const target of sentence.targets) {
@@ -276,12 +297,16 @@ export function SentenceCard({
     gestureStartRef.current = null;
   };
 
-  const handleCardClick = () => {
+  const handleSentenceClick = () => {
     if (gestureConsumedClickRef.current) {
       gestureConsumedClickRef.current = false;
       return;
     }
-    setIsXrayActive((prev) => !prev);
+    if (onFocusToggle) {
+      onFocusToggle(sentence.sid);
+    } else {
+      setUncontrolledFocused((prev) => !prev);
+    }
   };
 
   // DOM measurement + jsdom proportional fallback for Satzklammer / SyntaxArc SVG
@@ -322,7 +347,6 @@ export function SentenceCard({
           }
         }
       }
-      // Proportional character-midpoint fallback (safe for jsdom / first render)
       const fromMid = (arc.fromRange[0] + arc.fromRange[1]) / 2 / len;
       const toMid = (arc.toRange[0] + arc.toRange[1]) / 2 / len;
       return {
@@ -396,6 +420,19 @@ export function SentenceCard({
     }
   };
 
+  const handleFlagSentence = async (e: MouseEvent) => {
+    e.stopPropagation();
+    await flagMoment({
+      articleId,
+      paragraphId: pid,
+      sentenceId: sentence.sid,
+      selectedText: sentence.rawText.slice(0, 140),
+      audioSec: audioPositionSec,
+      trackHint: "both",
+    });
+    setFlaggedHere(true);
+  };
+
   const mcqOptions = useMemo(
     () =>
       activeTarget
@@ -405,15 +442,26 @@ export function SentenceCard({
   );
 
   const morph = sentence.jaDeMorphology;
+  const showTranslation = isTranslationRevealed || showGlobalTranslation;
+  const hasSentenceMorph = Boolean(
+    morph &&
+      (morph.bunsetsuTokens?.length ||
+        morph.verbLego?.length ||
+        morph.compoundSplits?.length ||
+        morph.falseFriends?.length ||
+        morph.activatedKana?.length ||
+        morph.activatedPhonemes?.length)
+  );
 
   return (
     <div
-      className={`rounded-xl border p-3.5 transition-colors select-none cursor-pointer ${
-        isXrayActive
-          ? "border-sky-500/50 bg-slate-900/90"
-          : "border-slate-800/90 bg-slate-900/50 hover:border-slate-700"
+      className={`rounded-xl transition-colors cursor-pointer ${
+        isFocused
+          ? "bg-[var(--highlight-bg)]/45 px-3 -mx-3 py-2"
+          : "hover:bg-[var(--bg-subtle)]/40 px-1.5 -mx-1.5 py-0.5"
       }`}
       data-testid={`sentence-card-${sentence.sid}`}
+      data-focused={isFocused ? "true" : "false"}
       data-xray-active={isXrayActive ? "true" : "false"}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -423,65 +471,23 @@ export function SentenceCard({
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
-      onClick={handleCardClick}
+      onClick={handleSentenceClick}
     >
-      {/* Top micro toolbar */}
-      <div className="flex items-center justify-between gap-2 mb-2">
-        <div className="flex items-center gap-1.5 text-[11px] font-mono">
-          <span
-            className={`px-1.5 py-0.5 rounded ${
-              isXrayActive
-                ? "bg-sky-500/20 text-sky-300 border border-sky-400/40"
-                : "bg-slate-800 text-slate-400"
-            }`}
-          >
-            {isXrayActive ? "X-Ray 已开启" : "轻点开启 X-Ray"}
-          </span>
-          {isXrayActive && (
-            <span className="text-slate-400 hidden sm:inline">
-              主 · 谓 · 宾 · 从句45%淡化
-            </span>
-          )}
-        </div>
-
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            triggerRevealTranslation();
-          }}
-          aria-expanded={isTranslationRevealed}
-          aria-label="展开或收起单句译文"
-          data-testid={`toggle-translation-${sentence.sid}`}
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
-        >
-          {isTranslationRevealed ? (
-            <>
-              <EyeOff className="w-3 h-3 text-amber-300" />
-              收起译文
-            </>
-          ) : (
-            <>
-              <Eye className="w-3 h-3 text-sky-300" />
-              译文
-            </>
-          )}
-        </button>
-      </div>
-
-      {/* Satzklammer / SyntaxArc top connecting SVG */}
+      {/* German Satzklammer / SyntaxArc SVG above sentence when syntax view is active */}
       {isXrayActive && arcCoords.length > 0 && (
         <div className="mb-1" data-testid="satzklammer-arc-container">
           <svg
             data-testid="satzklammer-svg"
             viewBox={`0 0 ${svgWidth} 34`}
             className="w-full h-8 overflow-visible"
-            aria-label="德语句法框式连接弧线"
+            aria-label="句法成分连接弧线"
           >
             {arcCoords.map((coord, idx) => {
               const midX = (coord.x1 + coord.x2) / 2;
               const stroke =
-                coord.kind === "satzklammer" ? "#fbbf24" : "#38bdf8";
+                coord.kind === "satzklammer"
+                  ? "var(--highlight-ink)"
+                  : "var(--accent)";
               const yPeak = Math.max(4, 10 - idx * 3);
               return (
                 <g key={coord.id}>
@@ -513,23 +519,30 @@ export function SentenceCard({
         </div>
       )}
 
-      {/* Main sentence text rendered via atomic sweep-line segments */}
+      {/* Continuous book-like prose sentence with subtle LingQ-style underlines */}
       <div
         ref={textWrapperRef}
-        className="text-[15px] leading-relaxed text-slate-100 select-text"
+        className="text-[var(--text-primary)] tracking-[0.005em] select-text"
+        style={{
+          fontSize: "var(--reader-font-size, 17px)",
+          lineHeight:
+            effectiveCoreLang === "ja"
+              ? 1.85
+              : "var(--reader-line-height, 1.8)",
+        }}
         data-testid={`sentence-raw-${sentence.sid}`}
       >
         {segments.map((seg) => {
           const xrayClasses: string[] = [];
           if (isXrayActive) {
             if (seg.isSubject) {
-              xrayClasses.push("font-semibold text-sky-300");
+              xrayClasses.push("font-semibold text-[var(--accent)]");
             }
             if (seg.isVerb || seg.isSatzklammerAux || seg.isSatzklammerVerb) {
-              xrayClasses.push("font-bold text-amber-300");
+              xrayClasses.push("font-semibold text-[var(--highlight-ink)]");
             }
             if (seg.isObject) {
-              xrayClasses.push("font-medium text-emerald-300");
+              xrayClasses.push("font-medium text-[var(--success)]");
             }
             if (
               seg.isDimClause &&
@@ -547,7 +560,9 @@ export function SentenceCard({
               <span
                 key={`${seg.start}-${seg.end}`}
                 data-arc-from={
-                  seg.fromArcIds.length > 0 ? seg.fromArcIds.join(" ") : undefined
+                  seg.fromArcIds.length > 0
+                    ? seg.fromArcIds.join(" ")
+                    : undefined
                 }
                 data-arc-to={
                   seg.toArcIds.length > 0 ? seg.toArcIds.join(" ") : undefined
@@ -562,13 +577,16 @@ export function SentenceCard({
           const t = seg.target;
           let tierClasses = "";
           if (t.scaffoldTier === 0) {
-            tierClasses = "border-b border-emerald-400/70 text-emerald-100";
+            tierClasses =
+              "underline decoration-dotted decoration-[var(--highlight-ink)] decoration-2 underline-offset-4 bg-[var(--highlight-bg)]/50 hover:bg-[var(--highlight-bg)] rounded-sm px-0.5 transition-colors";
           } else if (t.scaffoldTier === 1) {
-            tierClasses = "border-b border-sky-400/50";
+            tierClasses =
+              "underline decoration-[var(--accent)]/60 decoration-[1.5px] underline-offset-4 hover:bg-[var(--accent-soft)] rounded-sm transition-colors";
           } else if (t.scaffoldTier === 2) {
-            tierClasses = "bg-amber-400/12 rounded px-0.5";
+            tierClasses =
+              "bg-amber-400/12 hover:bg-[var(--highlight-bg)]/50 rounded-sm px-0.5 transition-colors";
           } else {
-            // Tier 3: completely clean plain text (zero highlight/underline/tint)
+            // Tier 3: completely clean plain text
             tierClasses = "";
           }
 
@@ -577,88 +595,156 @@ export function SentenceCard({
             .join(" ");
 
           return (
-            <span key={`${seg.start}-${seg.end}`} className="inline">
-              <span
-                role="button"
-                tabIndex={0}
-                data-target-lemma={t.lemma}
-                data-scaffold-tier={t.scaffoldTier}
-                data-arc-from={
-                  seg.fromArcIds.length > 0 ? seg.fromArcIds.join(" ") : undefined
+            <span
+              key={`${seg.start}-${seg.end}`}
+              role="button"
+              tabIndex={0}
+              data-target-lemma={t.lemma}
+              data-scaffold-tier={t.scaffoldTier}
+              data-arc-from={
+                seg.fromArcIds.length > 0 ? seg.fromArcIds.join(" ") : undefined
+              }
+              data-arc-to={
+                seg.toArcIds.length > 0 ? seg.toArcIds.join(" ") : undefined
+              }
+              className={combinedClass}
+              onClick={(e) => handleTargetActivate(e, t)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  handleTargetActivate(e, t);
                 }
-                data-arc-to={
-                  seg.toArcIds.length > 0 ? seg.toArcIds.join(" ") : undefined
-                }
-                className={combinedClass}
-                onClick={(e) => handleTargetActivate(e, t)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    handleTargetActivate(e, t);
-                  }
-                }}
-              >
-                {seg.text}
-              </span>
-              {t.scaffoldTier === 0 && seg.isTargetEnd && (
-                <span
-                  className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[11px] text-emerald-200 align-baseline"
-                  data-testid={`tier0-gloss-${t.lemma}`}
-                >
-                  <span>({t.inlineGloss})</span>
-                  {t.falseFriendNote && (
-                    <span
-                      title={t.falseFriendNote}
-                      className="text-rose-300 font-bold"
-                    >
-                      !
-                    </span>
-                  )}
-                </span>
-              )}
+              }}
+            >
+              {seg.text}
             </span>
           );
         })}
       </div>
 
-      {/* Interactive Target Popover (Tier 0-3 scaffolds + Yanagisawa MCQ + Slash Mastered) */}
+      {/* Compact inline micro-strip shown ONLY when sentence is tapped/focused */}
+      {isFocused && (
+        <div
+          className="mt-2.5 flex flex-wrap items-center gap-1.5"
+          data-testid={`sentence-actions-${sentence.sid}`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => triggerRevealTranslation()}
+            aria-expanded={isTranslationRevealed}
+            data-testid={`toggle-translation-${sentence.sid}`}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer ${
+              isTranslationRevealed
+                ? "bg-[var(--accent)] text-white"
+                : "bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Languages className="w-3.5 h-3.5" />
+            译文
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsXrayActive((prev) => !prev)}
+            aria-pressed={isXrayActive}
+            data-testid={`toggle-xray-${sentence.sid}`}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer ${
+              isXrayActive
+                ? "bg-[var(--accent)] text-white"
+                : "bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            句法
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onRequestAudio?.();
+              void playArticleParagraph(articleId, pid, paragraphAudioStartSec);
+            }}
+            data-testid={`play-sentence-${sentence.sid}`}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)] hover:text-[var(--accent)] transition-colors cursor-pointer"
+          >
+            <Volume2 className="w-3.5 h-3.5" />
+            朗读
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => void handleFlagSentence(e)}
+            data-testid={`flag-sentence-${sentence.sid}`}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer ${
+              flaggedHere
+                ? "bg-[var(--highlight-bg)] text-[var(--highlight-ink)] border border-[var(--highlight-border)]"
+                : "bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)] hover:text-[var(--highlight-ink)]"
+            }`}
+          >
+            {flaggedHere ? (
+              <>
+                <Check className="w-3.5 h-3.5" />
+                已标记
+              </>
+            ) : (
+              <>
+                <Bookmark className="w-3.5 h-3.5" />
+                标记
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
+      {/* Lightweight Word Popover */}
       {activeTarget && (
         <div
-          className="mt-2.5 rounded-xl border border-sky-500/40 bg-slate-950/95 p-3 space-y-2.5 text-xs"
+          className="mt-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-md)] space-y-3 text-sm"
           data-testid={`target-popover-${activeTarget.lemma}`}
           onClick={(e) => e.stopPropagation()}
         >
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold text-sm text-sky-300">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-base font-semibold text-[var(--text-primary)] truncate">
                 {activeTarget.lemma}
               </span>
-              <span className="px-1.5 py-0.5 rounded bg-slate-800 font-mono text-[10px] text-slate-300">
-                Tier {activeTarget.scaffoldTier}
+              <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)] shrink-0">
+                {formatTierLabelZh(activeTarget.scaffoldTier)}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                void slashMastered(effectiveCoreLang, activeTarget.lemma);
-                setActiveTargetLemma(null);
-              }}
-              data-testid={`slash-mastered-${activeTarget.lemma}`}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 font-medium transition-colors"
-            >
-              <Zap className="w-3.5 h-3.5" />
-              ⚡ 已熟斩掉
-            </button>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  void slashMastered(effectiveCoreLang, activeTarget.lemma);
+                  setActiveTargetLemma(null);
+                }}
+                data-testid={`slash-mastered-${activeTarget.lemma}`}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--success-soft)] hover:opacity-90 border border-[var(--success-border)] text-[var(--success)] text-xs font-medium transition-opacity cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                已掌握
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTargetLemma(null)}
+                aria-label="关闭释义"
+                className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
-          {/* Tier 1: Yanagisawa 2-choice MCQ (keep feedback visible after optimistic tier upgrade) */}
+          {/* Tier 1: 2-option context check */}
           {(activeTarget.scaffoldTier === 1 ||
             Boolean(mcqFeedbackByLemma[activeTarget.lemma])) &&
           mcqOptions.length === 2 ? (
-            <div className="space-y-2">
-              <div className="text-[11px] text-sky-300 flex items-center gap-1">
-                <Sparkles className="w-3.5 h-3.5" />
-                微阻力语境二选一 (Yanagisawa MCQ)
+            <div className="space-y-2.5">
+              <div className="text-xs text-[var(--text-tertiary)]">
+                选出正确含义
               </div>
               <div className="grid grid-cols-2 gap-2">
                 {mcqOptions.map((opt) => {
@@ -685,14 +771,14 @@ export function SentenceCard({
                           opt.isCorrect
                         );
                       }}
-                      className={`px-2.5 py-2 rounded-lg border text-left transition-colors disabled:cursor-not-allowed ${
+                      className={`min-h-[40px] px-3 py-2 rounded-xl border text-[13px] font-medium text-left transition-colors cursor-pointer disabled:cursor-not-allowed ${
                         isPicked
                           ? opt.isCorrect
-                            ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
-                            : "bg-rose-500/20 border-rose-400 text-rose-200"
+                            ? "bg-[var(--success-soft)] border-[var(--success-border)] text-[var(--success)]"
+                            : "bg-[var(--danger-soft)] border-[var(--danger-border)] text-[var(--danger)]"
                           : isDisabled
-                          ? "bg-slate-900/60 border-slate-800 text-slate-500 opacity-60"
-                          : "bg-slate-900 border-slate-700 hover:border-sky-400 text-slate-200"
+                          ? "bg-[var(--bg-subtle)] border-[var(--border-subtle)] text-[var(--text-tertiary)] opacity-60"
+                          : "bg-[var(--bg-subtle)]/70 border-[var(--border-subtle)] hover:border-[var(--accent)] text-[var(--text-primary)]"
                       }`}
                     >
                       {opt.choice}
@@ -700,81 +786,86 @@ export function SentenceCard({
                   );
                 })}
               </div>
+
               {mcqFeedbackByLemma[activeTarget.lemma] && (
-                <div className="rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-2 space-y-1">
-                  <div className="flex items-center gap-1 font-medium">
+                <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2.5 space-y-1 text-xs">
+                  <div className="flex items-center gap-1.5 font-medium">
                     <CheckCircle2
-                      className={`w-3.5 h-3.5 ${
+                      className={`w-4 h-4 shrink-0 ${
                         mcqFeedbackByLemma[activeTarget.lemma].isCorrect
-                          ? "text-emerald-400"
-                          : "text-rose-400"
+                          ? "text-[var(--success)]"
+                          : "text-[var(--danger)]"
                       }`}
                     />
-                    <span>
+                    <span
+                      className={
+                        mcqFeedbackByLemma[activeTarget.lemma].isCorrect
+                          ? "text-[var(--success)]"
+                          : "text-[var(--danger)]"
+                      }
+                    >
                       {mcqFeedbackByLemma[activeTarget.lemma].isCorrect
-                        ? "判断准确，记忆稳定性已提升"
-                        : "已记为 Lapse，降低拐杖门槛保护记忆"}
+                        ? "答对了，已记录"
+                        : "答错了，稍后会再复习"}
                     </span>
                   </div>
-                  <div className="text-slate-200">
+                  <div className="text-[var(--text-primary)] text-[13px]">
                     释义：{activeTarget.inlineGloss}
                   </div>
                 </div>
               )}
             </div>
           ) : (
-            <div className="space-y-1.5">
-              <div className="text-slate-100 font-medium">
-                释义：{activeTarget.inlineGloss}
+            <div className="space-y-1">
+              <div className="text-[15px] font-medium text-[var(--text-primary)]">
+                {activeTarget.inlineGloss}
               </div>
               {activeTarget.scaffoldTier >= 2 && (
-                <div className="text-[11px] text-amber-300/90">
-                  已触发静默查词回退 (Lapse)，自动纳入短期强化巩固。
+                <div className="text-xs text-[var(--text-tertiary)]">
+                  已加入生词复习
                 </div>
               )}
             </div>
           )}
 
           {activeTarget.etymologyOrTransfer && (
-            <div className="text-slate-300 bg-slate-900/90 rounded-lg px-2.5 py-1.5 border border-slate-800">
-              词源/正迁移：{activeTarget.etymologyOrTransfer}
+            <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)] leading-relaxed">
+              助记：{activeTarget.etymologyOrTransfer}
             </div>
           )}
 
           {activeTarget.falseFriendNote && (
-            <div className="text-rose-200 bg-rose-950/40 rounded-lg px-2.5 py-1.5 border border-rose-500/40 flex items-start gap-1.5">
-              <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-              <span>假朋友警示：{activeTarget.falseFriendNote}</span>
+            <div className="rounded-xl bg-[var(--danger-soft)] border border-[var(--danger-border)] px-3 py-2 text-xs text-[var(--danger)] flex items-start gap-1.5 leading-relaxed">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>易混词：{activeTarget.falseFriendNote}</span>
             </div>
           )}
         </div>
       )}
 
-      {/* Diglot Weave Tokens (DIGLOT_WEAVE / ATOMIC_HEADLINE) */}
+      {/* Diglot Weave Chips */}
       {morph?.diglotTokens && morph.diglotTokens.length > 0 && (
         <div
-          className="mt-2.5 pt-2 border-t border-slate-800/80 space-y-1.5"
+          className="mt-3 pt-2.5 border-t border-[var(--border-subtle)] space-y-2"
           data-testid={`diglot-weave-${sentence.sid}`}
           onClick={(e) => e.stopPropagation()}
         >
-          <div className="text-[11px] font-mono text-sky-400">
-            三语嵌合编织体 (Diglot Weave)
-          </div>
+          <div className="text-xs text-[var(--text-tertiary)]">双语混读</div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             {morph.diglotTokens.map((tok, idx) => (
               <button
                 key={`${tok.surface}-${idx}`}
                 type="button"
                 onClick={(e) => handleDiglotClick(e, tok, idx)}
-                className={`px-2 py-0.5 rounded-md border transition-colors ${
+                className={`px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
                   tok.lang === "zh"
-                    ? "bg-slate-800/70 border-slate-700 text-slate-300"
-                    : "bg-sky-500/15 border-sky-400/40 text-sky-200 hover:bg-sky-500/25"
+                    ? "bg-[var(--bg-subtle)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                    : "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] hover:opacity-90"
                 }`}
               >
                 {tok.surface}
                 {activeDiglotIdx === idx && (tok.gloss || tok.reading) && (
-                  <span className="ml-1 text-[10px] text-amber-200">
+                  <span className="ml-1 text-[11px] text-[var(--text-secondary)]">
                     ({tok.reading ? `${tok.reading} · ` : ""}
                     {tok.gloss})
                   </span>
@@ -785,168 +876,162 @@ export function SentenceCard({
         </div>
       )}
 
-      {/* Sentence-level JA/DE Morphology (bunsetsuTokens, verbLego, compoundSplits, falseFriends, activated chips) */}
-      {morph &&
-        (morph.bunsetsuTokens?.length ||
-          morph.verbLego?.length ||
-          morph.compoundSplits?.length ||
-          morph.falseFriends?.length ||
-          morph.activatedKana?.length ||
-          morph.activatedPhonemes?.length) && (
-          <div
-            className="mt-2.5 pt-2 border-t border-slate-800/80 space-y-2 text-xs"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {morph.bunsetsuTokens && morph.bunsetsuTokens.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1">
-                {morph.bunsetsuTokens.map((tok, idx) => {
-                  const showReading =
-                    Boolean(tok.reading) &&
-                    (furiganaMode === "show" ||
-                      (furiganaMode === "auto" && !tok.hideFurigana));
-                  return (
-                    <span
-                      key={`${tok.surface}-${idx}`}
-                      className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200"
-                    >
-                      {showReading ? (
-                        <ruby>
-                          {tok.surface}
-                          <rt className="text-[10px] text-sky-300">
-                            {tok.reading}
-                          </rt>
-                        </ruby>
-                      ) : (
-                        tok.surface
-                      )}
-                    </span>
-                  );
-                })}
-              </div>
-            )}
-
-            {morph.compoundSplits && morph.compoundSplits.length > 0 && (
-              <div className="space-y-1">
-                {morph.compoundSplits.map((cs, idx) => (
-                  <div
-                    key={`${cs.word}-${idx}`}
-                    className="rounded-lg bg-slate-950/75 border border-slate-800 px-2.5 py-1.5 flex flex-wrap items-center gap-1.5"
-                  >
-                    <span className="font-semibold text-amber-300">
-                      {cs.word}
-                    </span>
-                    <span className="text-slate-500">=</span>
-                    <span className="font-mono text-slate-200">
-                      {cs.parts.join(" | ")}
-                    </span>
-                    <span className="text-slate-400 ml-auto">
-                      → {cs.meaningZh}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {morph.verbLego && morph.verbLego.length > 0 && (
-              <div className="space-y-1">
-                {morph.verbLego.map((vl, idx) => (
-                  <div
-                    key={`${vl.surface}-${idx}`}
-                    className="rounded-lg bg-slate-950/75 border border-slate-800 px-2.5 py-1.5 flex flex-wrap items-center gap-1.5"
-                  >
-                    <span className="font-semibold text-amber-300">
-                      {vl.surface}
-                    </span>
-                    <span className="text-slate-500">=</span>
-                    {vl.bricks.map((b, bi) => (
-                      <span
-                        key={`${b}-${bi}`}
-                        className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200"
-                      >
-                        {b}
-                      </span>
-                    ))}
-                    <span className="text-slate-400 ml-auto">
-                      → {vl.meaningZh}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {morph.falseFriends && morph.falseFriends.length > 0 && (
-              <div className="space-y-1">
-                {morph.falseFriends.map((ff, idx) => (
-                  <div
-                    key={`${ff.term}-${idx}`}
-                    className="rounded-lg bg-rose-950/40 border border-rose-500/40 px-2.5 py-1.5 text-rose-200"
-                  >
-                    ⚠ {ff.term}：非「{ff.misleadingZh}」→ 实义「{ff.actualMeaning}」
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {morph.activatedKana && morph.activatedKana.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1">
-                <span className="text-[11px] text-slate-400">假名:</span>
-                {morph.activatedKana.map((k) => {
-                  const active = unlockedKana.includes(k);
-                  return (
-                    <button
-                      key={k}
-                      type="button"
-                      onClick={() => toggleKana(k)}
-                      aria-pressed={active}
-                      className={`px-1.5 py-0.5 rounded border text-[11px] ${
-                        active
-                          ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
-                          : "bg-slate-800 border-slate-700 text-slate-300"
-                      }`}
-                    >
-                      {k}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {morph.activatedPhonemes && morph.activatedPhonemes.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1">
-                <span className="text-[11px] text-slate-400">拼读:</span>
-                {morph.activatedPhonemes.map((p) => {
-                  const active = unlockedPhonemes.includes(p);
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => togglePhoneme(p)}
-                      aria-pressed={active}
-                      className={`px-1.5 py-0.5 rounded border font-mono text-[11px] ${
-                        active
-                          ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
-                          : "bg-slate-800 border-slate-700 text-slate-300"
-                      }`}
-                    >
-                      {p}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-      {/* Single-sentence Chinese translation reveal (auto-collapsed on scroll / paragraph / sentence switch) */}
-      {isTranslationRevealed && (
+      {/* Sentence-level JA/DE Morphology (revealed cleanly on sentence tap or syntax view) */}
+      {hasSentenceMorph && (isFocused || isXrayActive) && morph && (
         <div
-          className="mt-2.5 pt-2.5 border-t border-sky-500/25 flex items-start gap-2 text-xs text-slate-200 bg-sky-950/25 rounded-lg px-2.5 py-2"
+          className="mt-3 pt-2.5 border-t border-[var(--border-subtle)] space-y-2 text-xs"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {morph.bunsetsuTokens && morph.bunsetsuTokens.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {morph.bunsetsuTokens.map((tok, idx) => {
+                const showReading =
+                  Boolean(tok.reading) &&
+                  (furiganaMode === "show" ||
+                    (furiganaMode === "auto" && !tok.hideFurigana));
+                return (
+                  <span
+                    key={`${tok.surface}-${idx}`}
+                    className="px-2 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                  >
+                    {showReading ? (
+                      <ruby>
+                        {tok.surface}
+                        <rt className="text-[10px] text-[var(--accent)]">
+                          {tok.reading}
+                        </rt>
+                      </ruby>
+                    ) : (
+                      tok.surface
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+
+          {morph.compoundSplits && morph.compoundSplits.length > 0 && (
+            <div className="space-y-1.5">
+              {morph.compoundSplits.map((cs, idx) => (
+                <div
+                  key={`${cs.word}-${idx}`}
+                  className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-1.5 flex flex-wrap items-center gap-1.5"
+                >
+                  <span className="font-semibold text-[var(--highlight-ink)]">
+                    {cs.word}
+                  </span>
+                  <span className="text-[var(--text-tertiary)]">=</span>
+                  <span className="text-[var(--text-primary)]">
+                    {cs.parts.join(" · ")}
+                  </span>
+                  <span className="text-[var(--text-secondary)] ml-auto">
+                    → {cs.meaningZh}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {morph.verbLego && morph.verbLego.length > 0 && (
+            <div className="space-y-1.5">
+              {morph.verbLego.map((vl, idx) => (
+                <div
+                  key={`${vl.surface}-${idx}`}
+                  className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-1.5 flex flex-wrap items-center gap-1.5"
+                >
+                  <span className="font-semibold text-[var(--highlight-ink)]">
+                    {vl.surface}
+                  </span>
+                  <span className="text-[var(--text-tertiary)]">=</span>
+                  {vl.bricks.map((b, bi) => (
+                    <span
+                      key={`${b}-${bi}`}
+                      className="px-1.5 py-0.5 rounded bg-[var(--highlight-bg)] text-[var(--highlight-ink)]"
+                    >
+                      {b}
+                    </span>
+                  ))}
+                  <span className="text-[var(--text-secondary)] ml-auto">
+                    → {vl.meaningZh}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {morph.falseFriends && morph.falseFriends.length > 0 && (
+            <div className="space-y-1">
+              {morph.falseFriends.map((ff, idx) => (
+                <div
+                  key={`${ff.term}-${idx}`}
+                  className="rounded-lg bg-[var(--danger-soft)] border border-[var(--danger-border)] px-3 py-1.5 text-[var(--danger)]"
+                >
+                  易混词：{ff.term} 并非「{ff.misleadingZh}」→ 实义「
+                  {ff.actualMeaning}」
+                </div>
+              ))}
+            </div>
+          )}
+
+          {morph.activatedKana && morph.activatedKana.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[var(--text-tertiary)]">涉及假名：</span>
+              {morph.activatedKana.map((k) => {
+                const active = unlockedKana.includes(k);
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => toggleKana(k)}
+                    aria-pressed={active}
+                    className={`px-2 py-0.5 rounded-md border text-xs cursor-pointer ${
+                      active
+                        ? "bg-[var(--success-soft)] border-[var(--success-border)] text-[var(--success)]"
+                        : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {k}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {morph.activatedPhonemes && morph.activatedPhonemes.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[var(--text-tertiary)]">涉及发音：</span>
+              {morph.activatedPhonemes.map((p) => {
+                const active = unlockedPhonemes.includes(p);
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => togglePhoneme(p)}
+                    aria-pressed={active}
+                    className={`px-2 py-0.5 rounded-md border text-xs cursor-pointer ${
+                      active
+                        ? "bg-[var(--success-soft)] border-[var(--success-border)] text-[var(--success)]"
+                        : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {p}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Calm Chinese Translation (single-sentence tap/gesture or full bilingual toggle) */}
+      {showTranslation && (
+        <p
+          className="mt-2 pl-3 border-l-2 border-[var(--border-strong)] text-[15px] leading-[1.75] text-[var(--text-secondary)]"
           data-testid={`sentence-translation-${sentence.sid}`}
           onClick={(e) => e.stopPropagation()}
         >
-          <Languages className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
-          <p className="leading-relaxed">{sentence.zhTranslation}</p>
-        </div>
+          {sentence.zhTranslation}
+        </p>
       )}
     </div>
   );

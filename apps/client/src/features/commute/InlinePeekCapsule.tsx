@@ -1,5 +1,11 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, FileText, Image as ImageIcon, Sigma } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  Image as ImageIcon,
+  Sigma,
+} from "lucide-react";
 import type { InlineAsset } from "@polyglot-intel/contracts";
 import * as api from "@/lib/api";
 import { assertSafeArticleId, getMagazineBackend } from "@/lib/offlineMagazine";
@@ -11,7 +17,10 @@ export interface InlinePeekCapsuleProps {
   asset: InlineAsset;
 }
 
-export function InlinePeekCapsule({ articleId, asset }: InlinePeekCapsuleProps) {
+export function InlinePeekCapsule({
+  articleId,
+  asset,
+}: InlinePeekCapsuleProps) {
   const isOfflineSimulated = useAppStore((s) => s.isOfflineSimulated);
   const currentAssetKey = `${articleId}:${asset.assetId}:${asset.r2ImageKey ?? ""}`;
   const [expanded, setExpanded] = useState(false);
@@ -44,7 +53,9 @@ export function InlinePeekCapsule({ articleId, asset }: InlinePeekCapsuleProps) 
           `magazine/${safeAid}/figures/${safeAssetId}.webp`
         );
         if (!cancelled && bytes && bytes.byteLength > 0) {
-          const blob = new Blob([new Uint8Array(bytes)], { type: "image/webp" });
+          const blob = new Blob([new Uint8Array(bytes)], {
+            type: "image/webp",
+          });
           createdUrl = URL.createObjectURL(blob);
           setCachedObjectState({ assetKey: currentAssetKey, url: createdUrl });
           setImageError(false);
@@ -67,13 +78,26 @@ export function InlinePeekCapsule({ articleId, asset }: InlinePeekCapsuleProps) 
   }, [expanded, articleId, asset.assetId, asset.r2ImageKey, currentAssetKey]);
 
   const kindLabel =
-    asset.kind === "formula" ? "公式直觉" : asset.kind === "table" ? "宽表解析" : "图表透视";
+    asset.kind === "formula"
+      ? "公式"
+      : asset.kind === "table"
+      ? "表格"
+      : "图表";
 
   const KindIcon =
-    asset.kind === "formula" ? Sigma : asset.kind === "table" ? FileText : ImageIcon;
+    asset.kind === "formula"
+      ? Sigma
+      : asset.kind === "table"
+      ? FileText
+      : ImageIcon;
 
   let resolvedImageSrc: string | null = cachedObjectUrl;
-  if (!resolvedImageSrc && asset.r2ImageKey && !isOfflineSimulated && cacheChecked) {
+  if (
+    !resolvedImageSrc &&
+    asset.r2ImageKey &&
+    !isOfflineSimulated &&
+    cacheChecked
+  ) {
     try {
       resolvedImageSrc = api.getMediaUrl(asset.r2ImageKey);
     } catch {
@@ -81,30 +105,32 @@ export function InlinePeekCapsule({ articleId, asset }: InlinePeekCapsuleProps) 
     }
   }
 
-  const sanitizedSvg = asset.svgFormula ? sanitizeSvgFormula(asset.svgFormula) : "";
+  const sanitizedSvg = asset.svgFormula
+    ? sanitizeSvgFormula(asset.svgFormula)
+    : "";
 
   return (
     <div
-      className="rounded-xl border border-slate-700/80 bg-slate-900/75 overflow-hidden"
+      className="my-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden shadow-[var(--shadow-xs)]"
       data-testid={`inline-peek-${asset.assetId}`}
     >
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
         aria-expanded={expanded}
-        className="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-slate-800/60 transition-colors"
+        className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left hover:bg-[var(--bg-subtle)]/70 transition-colors cursor-pointer"
       >
         <div className="flex items-center gap-2 min-w-0">
-          <KindIcon className="w-4 h-4 shrink-0 text-sky-400" />
-          <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 shrink-0">
+          <KindIcon className="w-4 h-4 shrink-0 text-[var(--accent)]" />
+          <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] font-medium shrink-0">
             {kindLabel}
           </span>
-          <span className="text-xs font-medium text-slate-200 truncate">
+          <span className="text-[13px] font-medium text-[var(--text-primary)] truncate">
             {asset.label}
           </span>
         </div>
-        <span className="flex items-center gap-1 text-[11px] text-slate-400 shrink-0">
-          {expanded ? "收起" : "Inline Peek"}
+        <span className="flex items-center gap-1 text-xs text-[var(--text-tertiary)] shrink-0">
+          {expanded ? "收起" : "展开查看"}
           {expanded ? (
             <ChevronDown className="w-3.5 h-3.5" />
           ) : (
@@ -114,10 +140,10 @@ export function InlinePeekCapsule({ articleId, asset }: InlinePeekCapsuleProps) 
       </button>
 
       {expanded && (
-        <div className="px-3 pb-3 pt-2 border-t border-slate-800 space-y-2.5">
+        <div className="px-4 pb-4 pt-3 border-t border-[var(--border-subtle)] space-y-3">
           {sanitizedSvg && (
             <div
-              className="rounded-lg bg-slate-950/90 border border-slate-800 p-2.5 overflow-x-auto"
+              className="rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] p-3 overflow-x-auto text-[var(--text-primary)]"
               data-testid={`inline-svg-${asset.assetId}`}
               // Sanitized via sanitizeSvgFormula (strips script/foreignObject/on*/javascript:)
               dangerouslySetInnerHTML={{ __html: sanitizedSvg }}
@@ -125,7 +151,7 @@ export function InlinePeekCapsule({ articleId, asset }: InlinePeekCapsuleProps) 
           )}
 
           {asset.r2ImageKey && (
-            <div className="rounded-lg bg-slate-950/90 border border-slate-800 p-2">
+            <div className="rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] p-2.5">
               {resolvedImageSrc && !imageError ? (
                 <img
                   src={resolvedImageSrc}
@@ -135,22 +161,20 @@ export function InlinePeekCapsule({ articleId, asset }: InlinePeekCapsuleProps) 
                 />
               ) : (
                 <div
-                  className="py-4 px-3 text-center text-xs text-slate-400"
+                  className="py-4 px-3 text-center text-xs text-[var(--text-tertiary)]"
                   data-testid={`inline-img-fallback-${asset.assetId}`}
                 >
-                  {isOfflineSimulated
-                    ? `离线图片缓存暂未命中：${asset.label}`
-                    : `图表预览加载失败，请参考下方白话直觉：${asset.label}`}
+                  离线状态下暂无法显示图片，可查看下方解读
                 </div>
               )}
             </div>
           )}
 
-          <div className="rounded-lg bg-sky-950/30 border border-sky-500/20 px-3 py-2">
-            <div className="text-[11px] font-mono text-sky-300 mb-1">
-              白话直觉微注
+          <div className="rounded-lg bg-[var(--bg-subtle)]/80 px-3.5 py-2.5 space-y-1">
+            <div className="text-xs font-medium text-[var(--text-tertiary)]">
+              通俗解读
             </div>
-            <p className="text-xs leading-relaxed text-slate-200">
+            <p className="text-[14px] leading-relaxed text-[var(--text-secondary)]">
               {asset.audioIntuitionZh}
             </p>
           </div>

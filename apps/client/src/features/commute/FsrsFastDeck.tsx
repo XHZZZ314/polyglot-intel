@@ -1,43 +1,53 @@
 import { useState } from "react";
-import { AlertTriangle, BookOpen, CheckCircle2, Eye, GitBranch, Zap } from "lucide-react";
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Eye,
+} from "lucide-react";
 import type { FsrsRating } from "@polyglot-intel/contracts";
 import { useAppStore } from "@/store/useAppStore";
+import { formatLangZh } from "./commuteLabels";
 
 type DeckTab = "lexical" | "thesis";
+
+export interface FsrsFastDeckProps {
+  controlledTab?: DeckTab;
+  onOpenArticle?: (articleId: string) => void;
+}
 
 const RATING_BUTTONS: Array<{
   rating: FsrsRating;
   label: string;
-  sub: string;
   cls: string;
 }> = [
   {
     rating: 1,
-    label: "Again",
-    sub: "重来",
-    cls: "bg-rose-500/20 border-rose-500/40 text-rose-200 hover:bg-rose-500/30",
+    label: "忘记",
+    cls: "bg-[var(--danger-soft)] border-[var(--danger-border)] text-[var(--danger)] hover:opacity-90",
   },
   {
     rating: 2,
-    label: "Hard",
-    sub: "模糊",
-    cls: "bg-amber-500/20 border-amber-500/40 text-amber-200 hover:bg-amber-500/30",
+    label: "模糊",
+    cls: "bg-[var(--highlight-bg)] border-[var(--highlight-border)] text-[var(--highlight-ink)] hover:opacity-90",
   },
   {
     rating: 3,
-    label: "Good",
-    sub: "记住",
-    cls: "bg-sky-500/20 border-sky-500/40 text-sky-200 hover:bg-sky-500/30",
+    label: "记得",
+    cls: "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent)] hover:opacity-90",
   },
   {
     rating: 4,
-    label: "Easy",
-    sub: "秒答",
-    cls: "bg-emerald-500/20 border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/30",
+    label: "很熟",
+    cls: "bg-[var(--success-soft)] border-[var(--success-border)] text-[var(--success)] hover:opacity-90",
   },
 ];
 
-export function FsrsFastDeck() {
+export function FsrsFastDeck({
+  controlledTab,
+  onOpenArticle,
+}: FsrsFastDeckProps = {}) {
   const lexicalLedger = useAppStore((s) => s.lexicalLedger);
   const thesisCards = useAppStore((s) => s.thesisCards);
   const reviewLexicalCard = useAppStore((s) => s.reviewLexicalCard);
@@ -46,7 +56,9 @@ export function FsrsFastDeck() {
   const selectArticle = useAppStore((s) => s.selectArticle);
   const setCommuteSubView = useAppStore((s) => s.setCommuteSubView);
 
-  const [tab, setTab] = useState<DeckTab>("lexical");
+  const [internalTab, setInternalTab] = useState<DeckTab>("lexical");
+  const tab = controlledTab ?? internalTab;
+
   const [showAllLexical, setShowAllLexical] = useState(false);
   const [lexIndex, setLexIndex] = useState(0);
   const [lexRevealed, setLexRevealed] = useState(false);
@@ -135,7 +147,11 @@ export function FsrsFastDeck() {
 
   const handleJumpToSource = async (articleId: string) => {
     await selectArticle(articleId);
-    setCommuteSubView("reader");
+    if (onOpenArticle) {
+      onOpenArticle(articleId);
+    } else {
+      setCommuteSubView("reader");
+    }
   };
 
   const clozeIdx = currentThesisCard
@@ -145,42 +161,44 @@ export function FsrsFastDeck() {
     : 0;
 
   return (
-    <div className="space-y-4 pb-28" data-testid="fsrs-fast-deck">
-      {/* Mode Switcher */}
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setTab("lexical")}
-          data-testid="fast-deck-tab-lexical"
-          className={`flex-1 py-2 px-3 rounded-xl text-xs font-semibold border transition-colors ${
-            tab === "lexical"
-              ? "bg-sky-500/20 border-sky-400/60 text-sky-200"
-              : "bg-slate-900 border-slate-800 text-slate-400"
-          }`}
-        >
-          语料快刷 ({dueLexicalCards.length}/{lexicalLedger.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab("thesis")}
-          data-testid="fast-deck-tab-thesis"
-          className={`flex-1 py-2 px-3 rounded-xl text-xs font-semibold border transition-colors ${
-            tab === "thesis"
-              ? "bg-amber-500/20 border-amber-400/60 text-amber-200"
-              : "bg-slate-900 border-slate-800 text-slate-400"
-          }`}
-        >
-          因果骨牌论点卡 ({thesisCards.length})
-        </button>
-      </div>
+    <div className="space-y-5 pb-12" data-testid="fsrs-fast-deck">
+      {/* Standalone 2-segment switcher (hidden when hosted inside ReviewHub) */}
+      {!controlledTab && (
+        <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-[var(--bg-subtle)]">
+          <button
+            type="button"
+            onClick={() => setInternalTab("lexical")}
+            data-testid="fast-deck-tab-lexical"
+            className={`py-2 px-3 rounded-full text-[13px] font-medium transition-colors cursor-pointer ${
+              tab === "lexical"
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            单词复习 ({dueLexicalCards.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setInternalTab("thesis")}
+            data-testid="fast-deck-tab-thesis"
+            className={`py-2 px-3 rounded-full text-[13px] font-medium transition-colors cursor-pointer ${
+              tab === "thesis"
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            笔记卡片 ({thesisCards.length})
+          </button>
+        </div>
+      )}
 
       {tab === "lexical" && (
-        <div className="space-y-3">
+        <div className="space-y-4">
           <div className="flex items-center justify-between px-1">
-            <span className="text-[11px] font-mono text-slate-400">
+            <span className="text-xs text-[var(--text-tertiary)] tabular-nums">
               {showAllLexical
-                ? `全部语料 (${lexicalLedger.length})`
-                : `待巩固 Tier 0–2 (${dueLexicalCards.length})`}
+                ? `全部生词 (${lexicalLedger.length})`
+                : `待复习 (${dueLexicalCards.length})`}
             </span>
             <button
               type="button"
@@ -189,93 +207,87 @@ export function FsrsFastDeck() {
                 setLexIndex(0);
               }}
               data-testid="toggle-show-all-lexical"
-              className="text-[11px] text-sky-300 hover:underline"
+              className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
             >
-              {showAllLexical ? "仅看未毕业 (< Tier 3)" : "查看全部 (含 Tier 3)"}
+              {showAllLexical ? "只看待复习" : "查看全部"}
             </button>
           </div>
 
           {!currentLexCard ? (
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 text-center space-y-2">
-              <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
-              <p className="text-sm font-medium text-slate-200">
-                当前所有待复习语料已清零
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center space-y-2 shadow-[var(--shadow-xs)]">
+              <CheckCircle2 className="w-8 h-8 text-[var(--success)] mx-auto" />
+              <p className="text-base font-semibold text-[var(--text-primary)]">
+                今天复习完了
               </p>
-              <p className="text-xs text-slate-400">
-                可点击右上角查看全部已达到 Tier 3 的记忆资产。
+              <p className="text-xs text-[var(--text-secondary)]">
+                可以切换“查看全部”回顾已掌握单词。
               </p>
             </div>
           ) : (
-            <div
-              className="rounded-2xl border border-slate-700/80 bg-slate-900/80 p-4 space-y-4"
-              data-testid={`lexical-card-${currentLexCard.lemma}`}
-            >
-              <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                <div className="flex items-center gap-1.5">
-                  <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                    {currentLexCard.lang.toUpperCase()}
+            <div className="space-y-4">
+              <div
+                className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 sm:p-8 shadow-[var(--shadow-sm)] space-y-6"
+                data-testid={`lexical-card-${currentLexCard.lemma}`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[var(--bg-subtle)] text-xs font-medium text-[var(--text-secondary)]">
+                    {formatLangZh(currentLexCard.lang)}
                   </span>
-                  <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300">
-                    Tier {currentLexCard.scaffold_tier}
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-400">
-                    S={currentLexCard.fsrs_stability.toFixed(1)}d
-                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleLexSlash()}
+                    data-testid="fast-deck-slash-btn"
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[var(--success-soft)] border border-[var(--success-border)] text-[var(--success)] text-xs font-medium hover:opacity-90 transition-opacity cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    已掌握
+                  </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => void handleLexSlash()}
-                  data-testid="fast-deck-slash-btn"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 font-semibold"
-                >
-                  <Zap className="w-3.5 h-3.5" />
-                  ⚡ 已熟斩掉
-                </button>
-              </div>
-
-              <div className="py-4 text-center space-y-2">
-                <div className="text-2xl font-bold tracking-tight text-slate-100">
-                  {currentLexCard.lemma}
+                <div className="py-5 text-center space-y-2">
+                  <div className="text-[32px] font-bold tracking-tight text-[var(--text-primary)] leading-tight">
+                    {currentLexCard.lemma}
+                  </div>
+                  {currentLexCard.surface_forms.length > 0 && (
+                    <div className="text-[13px] text-[var(--text-tertiary)]">
+                      {currentLexCard.surface_forms.join(" · ")}
+                    </div>
+                  )}
                 </div>
-                {currentLexCard.surface_forms.length > 0 && (
-                  <div className="text-xs text-slate-400 font-mono">
-                    {currentLexCard.surface_forms.join(" · ")}
+
+                {!lexRevealed ? (
+                  <button
+                    type="button"
+                    onClick={() => setLexRevealed(true)}
+                    data-testid="reveal-lexical-answer"
+                    className="w-full py-3 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] text-[14px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Eye className="w-4 h-4 text-[var(--text-secondary)]" />
+                    查看释义
+                  </button>
+                ) : (
+                  <div className="border-t border-[var(--border-subtle)] pt-5 space-y-3">
+                    <div className="text-[18px] font-medium text-[var(--text-primary)] leading-snug">
+                      {currentLexCard.zh_core_gloss}
+                    </div>
+                    {currentLexCard.spoken_counterpart && (
+                      <div className="text-sm text-[var(--text-secondary)] leading-relaxed">
+                        口语表达：
+                        <span className="text-[var(--accent)] font-medium">
+                          {currentLexCard.spoken_counterpart}
+                        </span>
+                      </div>
+                    )}
+                    {currentLexCard.false_friend_note && (
+                      <div className="flex items-start gap-2 text-xs text-[var(--danger)] bg-[var(--danger-soft)] border border-[var(--danger-border)] rounded-xl p-3">
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{currentLexCard.false_friend_note}</span>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
-
-              {!lexRevealed ? (
-                <button
-                  type="button"
-                  onClick={() => setLexRevealed(true)}
-                  data-testid="reveal-lexical-answer"
-                  className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-sky-300 inline-flex items-center justify-center gap-1.5"
-                >
-                  <Eye className="w-4 h-4" />
-                  点击揭示核心释义与口语对照
-                </button>
-              ) : (
-                <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-3 space-y-2 text-xs">
-                  <div className="text-sm font-semibold text-emerald-300">
-                    {currentLexCard.zh_core_gloss}
-                  </div>
-                  {currentLexCard.spoken_counterpart && (
-                    <div className="text-slate-300">
-                      🗣️ 口语地道说法：
-                      <span className="text-sky-300 font-medium">
-                        {currentLexCard.spoken_counterpart}
-                      </span>
-                    </div>
-                  )}
-                  {currentLexCard.false_friend_note && (
-                    <div className="flex items-start gap-1.5 text-rose-200 bg-rose-950/40 border border-rose-500/35 rounded-lg p-2">
-                      <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                      <span>{currentLexCard.false_friend_note}</span>
-                    </div>
-                  )}
-                </div>
-              )}
 
               <div className="grid grid-cols-4 gap-2">
                 {RATING_BUTTONS.map((btn) => (
@@ -284,10 +296,9 @@ export function FsrsFastDeck() {
                     type="button"
                     onClick={() => void handleLexReview(btn.rating)}
                     data-testid={`lex-rate-${btn.rating}`}
-                    className={`py-2 px-1 rounded-xl border text-center transition-colors ${btn.cls}`}
+                    className={`min-h-[48px] rounded-xl border text-[14px] font-medium transition-opacity cursor-pointer ${btn.cls}`}
                   >
-                    <div className="text-xs font-semibold">{btn.label}</div>
-                    <div className="text-[10px] opacity-80">{btn.sub}</div>
+                    {btn.label}
                   </button>
                 ))}
               </div>
@@ -297,106 +308,109 @@ export function FsrsFastDeck() {
       )}
 
       {tab === "thesis" && (
-        <div className="space-y-3">
+        <div className="space-y-4">
           {!currentThesisCard ? (
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 text-center text-xs text-slate-400">
-              暂无因果骨牌论点卡，请在桌面研学台提纯入库。
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center text-sm text-[var(--text-secondary)] shadow-[var(--shadow-xs)]">
+              还没有笔记卡片，阅读时可将重点保存为卡片。
             </div>
           ) : (
-            <div
-              className="rounded-2xl border border-slate-700/80 bg-slate-900/80 p-4 space-y-4"
-              data-testid={`thesis-card-${currentThesisCard.id}`}
-            >
-              <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                  <GitBranch className="w-3 h-3" />
-                  因果骨牌完形回想 · S={currentThesisCard.fsrs_stability.toFixed(1)}d
-                </span>
+            <div className="space-y-4">
+              <div
+                className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-[var(--shadow-sm)] space-y-5"
+                data-testid={`thesis-card-${currentThesisCard.id}`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[var(--highlight-bg)] text-[var(--highlight-ink)] text-xs font-medium">
+                    要点回忆
+                  </span>
 
-                {currentThesisCard.source_article_id && (
+                  {currentThesisCard.source_article_id && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleJumpToSource(
+                          currentThesisCard.source_article_id!
+                        )
+                      }
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      查看原文
+                    </button>
+                  )}
+                </div>
+
+                <h3 className="text-[17px] font-semibold text-[var(--text-primary)] leading-relaxed">
+                  {currentThesisCard.core_claim}
+                </h3>
+
+                {/* Reasoning steps with cloze recall */}
+                <div className="space-y-2">
+                  <div className="text-xs text-[var(--text-tertiary)]">
+                    推理过程
+                  </div>
+                  <ol className="space-y-2">
+                    {currentThesisCard.causal_dominoes.map((step, idx) => {
+                      const isCloze = idx === clozeIdx && !thesisRevealed;
+                      return (
+                        <li
+                          key={`${idx}-${step}`}
+                          className={`rounded-xl px-3.5 py-2.5 text-sm leading-relaxed ${
+                            isCloze
+                              ? "border border-[var(--highlight-border)] bg-[var(--highlight-bg)]/70 text-[var(--highlight-ink)] font-medium"
+                              : "bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <span className="text-[var(--text-tertiary)] mr-2 tabular-nums">
+                            {idx + 1}.
+                          </span>
+                          {isCloze ? "想一想：这里的关键环节是什么？" : step}
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </div>
+
+                {!thesisRevealed ? (
                   <button
                     type="button"
-                    onClick={() =>
-                      void handleJumpToSource(
-                        currentThesisCard.source_article_id!
-                      )
-                    }
-                    className="inline-flex items-center gap-1 text-sky-300 hover:underline"
+                    onClick={() => setThesisRevealed(true)}
+                    data-testid="reveal-thesis-answer"
+                    className="w-full py-3 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] text-[14px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                   >
-                    <BookOpen className="w-3.5 h-3.5" />
-                    回看原段
+                    <Eye className="w-4 h-4 text-[var(--text-secondary)]" />
+                    查看答案
                   </button>
+                ) : (
+                  <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
+                    {currentThesisCard.counter_steelman && (
+                      <div className="rounded-xl bg-[var(--bg-subtle)] p-3.5 space-y-1">
+                        <div className="text-xs font-medium text-[var(--text-tertiary)]">
+                          反方观点
+                        </div>
+                        <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
+                          {currentThesisCard.counter_steelman}
+                        </p>
+                      </div>
+                    )}
+
+                    {currentThesisCard.key_foreign_expressions.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {currentThesisCard.key_foreign_expressions.map(
+                          (expr) => (
+                            <span
+                              key={expr}
+                              className="px-2.5 py-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium"
+                            >
+                              {expr}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
-
-              <h3 className="text-sm font-semibold text-slate-100 leading-relaxed">
-                {currentThesisCard.core_claim}
-              </h3>
-
-              {/* Causal Dominoes with Cloze Mask */}
-              <div className="space-y-2">
-                <div className="text-[11px] font-mono text-slate-400">
-                  因果传导骨牌链
-                </div>
-                <ol className="space-y-1.5">
-                  {currentThesisCard.causal_dominoes.map((step, idx) => {
-                    const isCloze = idx === clozeIdx && !thesisRevealed;
-                    return (
-                      <li
-                        key={`${idx}-${step}`}
-                        className={`rounded-lg border px-3 py-2 text-xs ${
-                          isCloze
-                            ? "border-amber-400/60 bg-amber-500/10 text-amber-200 font-mono"
-                            : "border-slate-800 bg-slate-950/75 text-slate-200"
-                        }`}
-                      >
-                        <span className="text-slate-500 mr-2">#{idx + 1}</span>
-                        {isCloze
-                          ? "[______ 请回想此关键因果传导环 ______]"
-                          : step}
-                      </li>
-                    );
-                  })}
-                </ol>
-              </div>
-
-              {!thesisRevealed ? (
-                <button
-                  type="button"
-                  onClick={() => setThesisRevealed(true)}
-                  data-testid="reveal-thesis-answer"
-                  className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-amber-200 inline-flex items-center justify-center gap-1.5"
-                >
-                  <Eye className="w-4 h-4" />
-                  揭示隐藏骨牌环 & 最强反方 (Steelman)
-                </button>
-              ) : (
-                <div className="space-y-2 text-xs">
-                  {currentThesisCard.counter_steelman && (
-                    <div className="rounded-xl bg-rose-950/30 border border-rose-500/35 p-3 space-y-1">
-                      <div className="font-mono text-[11px] text-rose-300">
-                        最强反方钢人论证 (Counter-Steelman)
-                      </div>
-                      <p className="text-slate-200 leading-relaxed">
-                        {currentThesisCard.counter_steelman}
-                      </p>
-                    </div>
-                  )}
-
-                  {currentThesisCard.key_foreign_expressions.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {currentThesisCard.key_foreign_expressions.map((expr) => (
-                        <span
-                          key={expr}
-                          className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-sky-300 font-mono text-[11px]"
-                        >
-                          {expr}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
 
               <div className="grid grid-cols-4 gap-2">
                 {RATING_BUTTONS.map((btn) => (
@@ -405,10 +419,9 @@ export function FsrsFastDeck() {
                     type="button"
                     onClick={() => void handleThesisReview(btn.rating)}
                     data-testid={`thesis-rate-${btn.rating}`}
-                    className={`py-2 px-1 rounded-xl border text-center transition-colors ${btn.cls}`}
+                    className={`min-h-[48px] rounded-xl border text-[14px] font-medium transition-opacity cursor-pointer ${btn.cls}`}
                   >
-                    <div className="text-xs font-semibold">{btn.label}</div>
-                    <div className="text-[10px] opacity-80">{btn.sub}</div>
+                    {btn.label}
                   </button>
                 ))}
               </div>

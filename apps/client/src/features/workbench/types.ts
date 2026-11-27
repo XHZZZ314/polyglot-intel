@@ -2,6 +2,7 @@ import type {
   BundleLang,
   CoreLang,
   Domain,
+  StudyArticleRow,
   TrackAResponse,
   TrackBResponse,
 } from "@polyglot-intel/contracts";
@@ -23,42 +24,42 @@ export const DOMAIN_CHIPS: Record<Domain, DomainChipConfig[]> = {
   finance: [
     {
       id: "transmission_path",
-      label: "画传导路径",
-      prompt: "请梳理该金融事件的一阶到三阶流动性与资产价格传导路径。",
+      label: "影响路径",
+      prompt: "请梳理这一金融事件从流动性到资产价格的传导路径。",
     },
     {
       id: "macro_assumptions",
-      label: "拆隐含宏观假设",
-      prompt: "该判断隐含了哪些关于通胀、央行反应函数或资产负债表容量的宏观假设？",
+      label: "前提假设",
+      prompt: "这一判断背后隐含了哪些关于通胀、央行政策或市场流动性的前提假设？",
     },
     {
       id: "historical_cycle",
-      label: "历史周期类比",
-      prompt: "在过去宏观周期（如2018缩表或2019回购危机）中，有何可比先例与结构差异？",
+      label: "历史对照",
+      prompt: "在过去类似周期（如 2018 缩表或 2019 回购波动）中，有哪些可对照的案例与差异？",
     },
   ],
   politics: [
     {
       id: "winners_losers",
-      label: "利益赢家vs输家",
-      prompt: "拆解该政策/博弈背后的核心利益分配：谁是短期赢家，谁承担隐性成本？",
+      label: "各方利弊",
+      prompt: "分析这一政策背后的利益分配：哪些群体短期受益，哪些群体承担隐性成本？",
     },
     {
       id: "steelman_counter",
-      label: "最强反方 Steelman",
-      prompt: "站在反对派或另一地缘阵营视角，给出逻辑最自洽的最强反方 Steelman 论证。",
+      label: "反方观点",
+      prompt: "站在反对者或另一立场角度，给出逻辑最完整的反方观点。",
     },
   ],
   ai: [
     {
       id: "sota_diff",
-      label: "与前代SOTA核心差异",
-      prompt: "该方法与前代 SOTA 架构相比，在复杂度、显存带宽或归纳偏置上有何本质差异？",
+      label: "核心创新",
+      prompt: "与此前主流方案相比，这一方法在计算复杂度、显存占用或架构设计上有哪些核心创新？",
     },
     {
       id: "compute_assumptions",
-      label: "实验与算力假设漏洞",
-      prompt: "审视其实验基准、长程多跳召回边界及真实硬件吞吐假设可能存在的漏洞。",
+      label: "局限与问题",
+      prompt: "这一方法在实验设置、长文本召回或真实硬件部署中可能存在哪些局限与问题？",
     },
   ],
 };
@@ -69,9 +70,54 @@ export const DOMAIN_LABELS: Record<Domain, string> = {
   ai: "AI 发展",
 };
 
+export const DOMAIN_SHORT_LABELS: Record<Domain, string> = {
+  finance: "金融",
+  politics: "政治",
+  ai: "AI",
+};
+
+export const LANG_LABELS: Record<BundleLang, string> = {
+  en: "英语",
+  ja: "日语",
+  de: "德语",
+  tri_relay: "多语精选",
+};
+
 export function normalizeCoreLang(lang: BundleLang): CoreLang {
   if (lang === "ja" || lang === "de") return lang;
   return "en";
+}
+
+export function formatParagraphNumber(pid: string): string {
+  const match = /^p(\d+)$/i.exec(pid.trim());
+  if (match) {
+    return `第 ${match[1]} 段`;
+  }
+  return pid;
+}
+
+export function formatDurationLabel(sec: number | null | undefined): string {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return "约 1 分钟";
+  const mins = Math.max(1, Math.round(sec / 60));
+  return `约 ${mins} 分钟`;
+}
+
+export function formatTimeSec(sec: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const mins = Math.floor(safe / 60);
+  const rem = safe % 60;
+  return `${mins}:${rem.toString().padStart(2, "0")}`;
+}
+
+export function extractPulseThesis(article: StudyArticleRow): string {
+  const pulse = article.pulse_summary_zh;
+  if (pulse && typeof pulse === "object" && "thesis" in pulse) {
+    const val = (pulse as { thesis?: unknown }).thesis;
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return "";
 }
 
 export function parsePrewarmedBlueCard(
@@ -222,7 +268,6 @@ function isSafeSvgAttrValue(attrLower: string, value: string): boolean {
       attrLower === "marker-start") &&
     normalized.includes("url(")
   ) {
-    // Only allow local fragment references like url(#arrow)
     return /^url\(#[-a-z0-9_]+\)$/i.test(normalized);
   }
   if (attrLower === "xmlns") {
@@ -231,14 +276,11 @@ function isSafeSvgAttrValue(attrLower: string, value: string): boolean {
   return true;
 }
 
-function cloneSafeSvgNode(
-  node: Node,
-  outDoc: Document
-): Node | null {
-  if (node.nodeType === 3 /* Node.TEXT_NODE */) {
+function cloneSafeSvgNode(node: Node, outDoc: Document): Node | null {
+  if (node.nodeType === 3) {
     return outDoc.createTextNode(node.textContent ?? "");
   }
-  if (node.nodeType !== 1 /* Node.ELEMENT_NODE */) {
+  if (node.nodeType !== 1) {
     return null;
   }
 

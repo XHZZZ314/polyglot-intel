@@ -1,18 +1,23 @@
-import { useState } from "react";
-import {
-  CloudOff,
-  HardDrive,
-  Pin,
-  Play,
-  Radio,
-  RefreshCw,
-  UploadCloud,
-  Wifi,
-} from "lucide-react";
+import { useMemo, useState } from "react";
+import { Bookmark, Check, Pin, Play, Plus } from "lucide-react";
 import type { PulseSummaryZh, StudyArticleRow } from "@polyglot-intel/contracts";
 import { useAppStore } from "@/store/useAppStore";
+import {
+  formatDomainZh,
+  formatEstimateMinutesZh,
+  formatLangZh,
+  formatReadStatusZh,
+} from "./commuteLabels";
 
-function parsePulseSummary(raw: StudyArticleRow["pulse_summary_zh"]): PulseSummaryZh | null {
+type FeedFilter = "all" | "en" | "ja" | "de" | "flags";
+
+export interface MorningPulseFeedProps {
+  onOpenImport?: () => void;
+}
+
+function parsePulseSummary(
+  raw: StudyArticleRow["pulse_summary_zh"]
+): PulseSummaryZh | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Partial<PulseSummaryZh>;
   if (typeof obj.thesis !== "string") return null;
@@ -28,53 +33,60 @@ function parsePulseSummary(raw: StudyArticleRow["pulse_summary_zh"]): PulseSumma
   };
 }
 
-function formatReadStatusLabel(status: StudyArticleRow["read_status"]): string {
-  switch (status) {
-    case "unread":
-      return "未读";
-    case "in_progress":
-      return "在读";
-    case "completed":
-      return "已完读";
-    case "fluency_loop":
-      return "磨耳朵";
-  }
-}
+const LANG_FILTERS: Array<{ id: Exclude<FeedFilter, "flags">; label: string }> =
+  [
+    { id: "all", label: "全部" },
+    { id: "en", label: "英语" },
+    { id: "ja", label: "日语" },
+    { id: "de", label: "德语" },
+  ];
 
-export function MorningPulseFeed() {
+export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
   const articles = useAppStore((s) => s.articles);
-  const storageTelemetry = useAppStore((s) => s.storageTelemetry);
-  const pendingOutboxCount = useAppStore((s) => s.pendingOutboxCount);
-  const isOfflineSimulated = useAppStore((s) => s.isOfflineSimulated);
-  const setOfflineSimulated = useAppStore((s) => s.setOfflineSimulated);
+  const commuteFlags = useAppStore((s) => s.commuteFlags);
   const selectArticle = useAppStore((s) => s.selectArticle);
   const setCommuteSubView = useAppStore((s) => s.setCommuteSubView);
   const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
-  const syncOfflineMagazine = useAppStore((s) => s.syncOfflineMagazine);
-  const flushOutbox = useAppStore((s) => s.flushOutbox);
+  const resolveFlag = useAppStore((s) => s.resolveFlag);
 
-  const [syncNotice, setSyncNotice] = useState<string | null>(null);
-  const [isSyncing, setIsSyncing] = useState(false);
+  const [filter, setFilter] = useState<FeedFilter>("all");
 
-  const activeArticles = articles.filter(
-    (a) => a.funnel_stage !== "COLD_ARCHIVE"
-  );
-  const digests = activeArticles.filter(
-    (a) => a.funnel_stage === "MORNING_DIGEST"
-  );
-  const feedCards = activeArticles.filter(
-    (a) => a.funnel_stage === "L1_PULSE" || a.funnel_stage === "L2_BUNDLE"
+  const activeArticles = useMemo(
+    () => articles.filter((a) => a.funnel_stage !== "COLD_ARCHIVE"),
+    [articles]
   );
 
-  const budgetPercent = Math.min(
-    100,
-    Math.max(
-      0,
-      Math.round(
-        (storageTelemetry.totalMB / Math.max(1, storageTelemetry.budgetMaxMB)) *
-          100
-      )
-    )
+  const unresolvedFlags = useMemo(
+    () => commuteFlags.filter((f) => f.inbox_status !== "resolved"),
+    [commuteFlags]
+  );
+
+  const articlesById = useMemo(
+    () => new Map(articles.map((a) => [a.id, a])),
+    [articles]
+  );
+
+  const matchesLangFilter = (art: StudyArticleRow): boolean => {
+    if (filter === "all" || filter === "flags") return true;
+    return art.lang === filter;
+  };
+
+  const digests = useMemo(
+    () =>
+      activeArticles.filter(
+        (a) => a.funnel_stage === "MORNING_DIGEST" && matchesLangFilter(a)
+      ),
+    [activeArticles, filter]
+  );
+
+  const feedRows = useMemo(
+    () =>
+      activeArticles.filter(
+        (a) =>
+          (a.funnel_stage === "L1_PULSE" || a.funnel_stage === "L2_BUNDLE") &&
+          matchesLangFilter(a)
+      ),
+    [activeArticles, filter]
   );
 
   const handleOpenArticle = async (articleId: string) => {
@@ -82,251 +94,253 @@ export function MorningPulseFeed() {
     setCommuteSubView("reader");
   };
 
-  const handleSync = async () => {
-    setIsSyncing(true);
-    setSyncNotice(null);
-    try {
-      await syncOfflineMagazine();
-      setSyncNotice("3 天离线弹匣已对账同步");
-    } finally {
-      setIsSyncing(false);
-    }
-  };
-
-  const handleFlush = async () => {
-    const res = await flushOutbox();
-    setSyncNotice(
-      res.remainingCount === 0
-        ? `已回传 ${res.flushedCount} 条离线交互`
-        : `待联网回传 (${res.remainingCount} 条)`
-    );
-  };
-
   return (
-    <div className="space-y-4 pb-28" data-testid="morning-pulse-feed">
-      {/* Offline Magazine Telemetry & Outbox Control Card */}
-      <section
-        className="rounded-2xl border border-slate-800 bg-slate-900/75 p-3.5 space-y-3"
-        aria-label="离线弹匣与队列状态"
+    <div
+      className="max-w-[740px] mx-auto px-5 py-5 pb-24 space-y-6"
+      data-testid="morning-pulse-feed"
+    >
+      {/* Language Filter Pills & Saved Highlights Pill */}
+      <div
+        className="flex flex-wrap items-center gap-2"
+        role="tablist"
+        aria-label="语言筛选"
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs text-slate-200 font-medium">
-            <HardDrive className="w-4 h-4 text-sky-400" />
-            <span>
-              3天弹匣缓存：{storageTelemetry.totalMB.toFixed(2)} MB /{" "}
-              {storageTelemetry.budgetMinMB}–{storageTelemetry.budgetMaxMB} MB
-            </span>
-          </div>
+        {LANG_FILTERS.map((item) => {
+          const active = filter === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              data-testid={`feed-filter-${item.id}`}
+              onClick={() => setFilter(item.id)}
+              className={`px-3.5 py-1.5 rounded-full text-[13px] font-medium transition-colors cursor-pointer ${
+                active
+                  ? "bg-[var(--text-primary)] text-[var(--text-inverse)]"
+                  : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+
+        {unresolvedFlags.length > 0 && (
           <button
             type="button"
-            onClick={() => setOfflineSimulated(!isOfflineSimulated)}
-            aria-pressed={isOfflineSimulated}
-            data-testid="offline-sim-toggle"
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
-              isOfflineSimulated
-                ? "bg-amber-500/20 border-amber-400/50 text-amber-200"
-                : "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+            role="tab"
+            aria-selected={filter === "flags"}
+            data-testid="feed-filter-flags"
+            onClick={() =>
+              setFilter((prev) => (prev === "flags" ? "all" : "flags"))
+            }
+            className={`ml-auto inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[13px] font-medium transition-colors cursor-pointer ${
+              filter === "flags"
+                ? "bg-[var(--highlight-ink)] text-white"
+                : "bg-[var(--highlight-bg)] text-[var(--highlight-ink)] hover:opacity-90"
             }`}
           >
-            {isOfflineSimulated ? (
-              <>
-                <CloudOff className="w-3.5 h-3.5" />
-                飞行离线模拟
-              </>
-            ) : (
-              <>
-                <Wifi className="w-3.5 h-3.5" />
-                在线可同步
-              </>
-            )}
+            <Bookmark className="w-3.5 h-3.5" />
+            <span>待回顾</span>
+            <span className="tabular-nums">{unresolvedFlags.length}</span>
           </button>
-        </div>
-
-        <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
-          <div
-            className="h-full bg-sky-400 transition-all"
-            style={{ width: `${Math.max(4, budgetPercent)}%` }}
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleSync()}
-              disabled={isSyncing}
-              data-testid="sync-magazine-btn"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-xs font-medium text-sky-200 disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${isSyncing ? "animate-spin" : ""}`}
-              />
-              同步 3 天弹匣
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleFlush()}
-              data-testid="flush-outbox-btn"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200"
-            >
-              <UploadCloud className="w-3.5 h-3.5 text-amber-300" />
-              队列回传 ({pendingOutboxCount})
-            </button>
-          </div>
-
-          <span className="text-[11px] text-slate-400">
-            72h 静默退壳 · 零红点负债
-          </span>
-        </div>
-
-        {syncNotice && (
-          <div className="text-[11px] text-sky-300 font-mono">{syncNotice}</div>
         )}
-      </section>
+      </div>
 
-      {/* Pinned Morning Digest Briefing */}
-      {digests.map((digest) => {
-        const pulse = parsePulseSummary(digest.pulse_summary_zh);
-        return (
-          <section
-            key={digest.id}
-            data-testid={`morning-digest-card-${digest.id}`}
-            onClick={() => void handleOpenArticle(digest.id)}
-            className="rounded-2xl border border-sky-500/50 bg-gradient-to-br from-sky-950/60 via-slate-900/90 to-slate-950 p-4 space-y-3 cursor-pointer hover:border-sky-400 transition-colors"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Radio className="w-4 h-4 text-sky-400" />
-                <span className="text-xs font-mono uppercase tracking-wider text-sky-300">
-                  MORNING DIGEST · 今日晨间微简报
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void playArticleParagraph(digest.id, "p1", 0);
-                }}
-                data-testid={`play-digest-${digest.id}`}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold"
-              >
-                <Play className="w-3.5 h-3.5" />
-                晨间电台
-              </button>
+      {/* Saved Highlights / Commute Flags View */}
+      {filter === "flags" ? (
+        <section
+          aria-label="待回顾标记"
+          className="divide-y divide-[var(--border-subtle)]"
+          data-testid="feed-flags-list"
+        >
+          {unresolvedFlags.length === 0 ? (
+            <div className="py-12 text-center text-sm text-[var(--text-tertiary)]">
+              暂无待回顾标记
             </div>
-
-            <h2 className="text-base font-semibold text-slate-100 leading-snug">
-              {digest.title}
-            </h2>
-
-            {pulse && (
-              <div className="space-y-2 text-xs">
-                <p className="text-slate-200 leading-relaxed">{pulse.thesis}</p>
-                {pulse.causal_chain.length > 0 && (
-                  <ul className="space-y-1 text-slate-300 list-disc list-inside">
-                    {pulse.causal_chain.map((c, idx) => (
-                      <li key={`${c}-${idx}`}>{c}</li>
-                    ))}
-                  </ul>
-                )}
-                {pulse.worth_reading_reason && (
-                  <div className="text-sky-300/90">
-                    {pulse.worth_reading_reason}
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
-        );
-      })}
-
-      {/* L1 Pulse & L2 Bundle Feed */}
-      <section className="space-y-3" aria-label="脉冲与精读弹匣列表">
-        <div className="flex items-center justify-between px-1">
-          <h3 className="text-xs font-mono uppercase tracking-wider text-slate-400">
-            L1 脉冲雷达 & L2 离线精读 ({feedCards.length})
-          </h3>
-        </div>
-
-        {feedCards.length === 0 && digests.length === 0 ? (
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 text-center text-xs text-slate-400">
-            当前无活跃弹匣文章（已归档的 COLD_ARCHIVE 不会堆积红点提示）。
-          </div>
-        ) : (
-          feedCards.map((art) => {
-            const pulse = parsePulseSummary(art.pulse_summary_zh);
-            return (
-              <article
-                key={art.id}
-                data-testid={`feed-card-${art.id}`}
-                onClick={() => void handleOpenArticle(art.id)}
-                className="rounded-2xl border border-slate-800 bg-slate-900/75 p-4 space-y-2.5 cursor-pointer hover:border-slate-600 transition-colors"
-              >
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-                  <span
-                    className={`px-2 py-0.5 rounded border ${
-                      art.funnel_stage === "L2_BUNDLE"
-                        ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
-                        : "bg-indigo-500/15 border-indigo-500/35 text-indigo-300"
-                    }`}
+          ) : (
+            unresolvedFlags.map((flag) => {
+              const art = articlesById.get(flag.article_id);
+              return (
+                <div
+                  key={flag.id}
+                  className="py-4 flex items-start justify-between gap-4"
+                >
+                  <div
+                    className="min-w-0 flex-1 cursor-pointer space-y-1"
+                    onClick={() => void handleOpenArticle(flag.article_id)}
                   >
-                    {art.funnel_stage === "L2_BUNDLE" ? "L2 精读包" : "L1 脉冲卡"}
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300">
-                    {art.lang.toUpperCase()} · {art.domain.toUpperCase()}
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-400">
-                    {formatReadStatusLabel(art.read_status)}
-                  </span>
-                  {art.is_pinned && (
-                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300">
-                      <Pin className="w-3 h-3" />
-                      已钉选
+                    <div className="text-xs text-[var(--text-tertiary)]">
+                      {art ? art.title : "已收藏文章"}
+                    </div>
+                    <p className="text-sm text-[var(--text-primary)] leading-relaxed line-clamp-2">
+                      {flag.selected_text ??
+                        flag.voice_memo_transcript ??
+                        "已标记该处段落，点击回到原文继续阅读"}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void resolveFlag(flag.id)}
+                    className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    标为完成
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </section>
+      ) : (
+        <>
+          {/* Compact Morning Digest Card */}
+          {digests.map((digest) => {
+            const pulse = parsePulseSummary(digest.pulse_summary_zh);
+            return (
+              <section
+                key={digest.id}
+                data-testid={`morning-digest-card-${digest.id}`}
+                onClick={() => void handleOpenArticle(digest.id)}
+                className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 sm:p-5 shadow-[var(--shadow-xs)] hover:border-[var(--border-strong)] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
+                    <span className="font-medium text-[var(--accent)]">
+                      今日精选
                     </span>
-                  )}
+                    <span className="text-[var(--text-tertiary)] tabular-nums">
+                      · {formatEstimateMinutesZh(digest.audio_duration_sec)}
+                    </span>
+                  </div>
+
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      void playArticleParagraph(art.id, "p1", 0);
+                      void playArticleParagraph(digest.id, "p1", 0);
                     }}
-                    aria-label={`播放 ${art.title}`}
-                    className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300"
+                    data-testid={`play-digest-${digest.id}`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90 text-xs font-medium transition-opacity cursor-pointer"
                   >
-                    <Play className="w-3 h-3" />
-                    听音
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    播放
                   </button>
                 </div>
 
-                <h4 className="text-sm font-semibold text-slate-100 leading-snug">
-                  {art.title}
-                </h4>
+                <h2 className="text-[17px] font-semibold text-[var(--text-primary)] leading-[1.4] mt-2.5">
+                  {digest.title}
+                </h2>
 
-                {pulse && (
-                  <div className="space-y-1.5 text-xs">
-                    <p className="text-slate-200 leading-relaxed">
-                      {pulse.thesis}
-                    </p>
-                    {pulse.causal_chain.length > 0 && (
-                      <ul className="space-y-0.5 text-slate-400 list-disc list-inside">
-                        {pulse.causal_chain.map((step, i) => (
-                          <li key={`${step}-${i}`}>{step}</li>
-                        ))}
-                      </ul>
-                    )}
-                    {pulse.worth_reading_reason && (
-                      <p className="text-[11px] text-sky-300/90">
-                        值得精读：{pulse.worth_reading_reason}
-                      </p>
-                    )}
-                  </div>
+                {pulse?.thesis && (
+                  <p className="text-[14px] text-[var(--text-secondary)] leading-relaxed line-clamp-2 mt-1.5">
+                    {pulse.thesis}
+                  </p>
                 )}
-              </article>
+              </section>
             );
-          })
-        )}
-      </section>
+          })}
+
+          {/* Editorial Hairline-Divided Article Feed */}
+          <section aria-label="推荐文章">
+            {feedRows.length === 0 && digests.length === 0 ? (
+              <div className="py-14 text-center space-y-3">
+                <p className="text-sm text-[var(--text-tertiary)]">
+                  暂无待读文章，去导入一篇吧。
+                </p>
+                {onOpenImport && (
+                  <button
+                    type="button"
+                    onClick={onOpenImport}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[var(--accent)] text-white text-xs font-medium hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    导入文章
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {feedRows.map((art) => {
+                  const pulse = parsePulseSummary(art.pulse_summary_zh);
+                  const showStatus = art.read_status !== "unread";
+                  return (
+                    <article
+                      key={art.id}
+                      data-testid={`feed-card-${art.id}`}
+                      onClick={() => void handleOpenArticle(art.id)}
+                      className="py-5 px-3 -mx-3 rounded-xl hover:bg-[var(--bg-subtle)]/65 transition-colors cursor-pointer flex items-start justify-between gap-4"
+                    >
+                      <div className="min-w-0 flex-1">
+                        {/* 1. Quiet 1-line meta */}
+                        <div className="flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] tabular-nums">
+                          <span>{formatLangZh(art.lang)}</span>
+                          <span>·</span>
+                          <span>{formatDomainZh(art.domain)}</span>
+                          <span>·</span>
+                          <span>
+                            {formatEstimateMinutesZh(art.audio_duration_sec)}
+                          </span>
+                          {showStatus && (
+                            <>
+                              <span>·</span>
+                              <span
+                                className={
+                                  art.read_status === "completed"
+                                    ? "text-[var(--success)]"
+                                    : "text-[var(--accent)]"
+                                }
+                              >
+                                {formatReadStatusZh(art.read_status)}
+                              </span>
+                            </>
+                          )}
+                          {art.is_pinned && (
+                            <span
+                              className="inline-flex items-center text-[var(--highlight-ink)] ml-0.5"
+                              title="已置顶"
+                              aria-label="已置顶"
+                            >
+                              <Pin className="w-3 h-3" />
+                            </span>
+                          )}
+                        </div>
+
+                        {/* 2. Clear headline */}
+                        <h3 className="text-[17px] font-semibold text-[var(--text-primary)] leading-[1.4] tracking-[-0.01em] mt-1.5">
+                          {art.title}
+                        </h3>
+
+                        {/* 3. Concise 2-line Chinese summary */}
+                        {pulse?.thesis && (
+                          <p className="text-[14px] text-[var(--text-secondary)] leading-relaxed line-clamp-2 mt-1.5">
+                            {pulse.thesis}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* 4. Quiet ghost play icon */}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void playArticleParagraph(art.id, "p1", 0);
+                        }}
+                        aria-label={`朗读 ${art.title}`}
+                        className="shrink-0 mt-1 w-9 h-9 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
+                      >
+                        <Play className="w-4 h-4 fill-current translate-x-[0.5px]" />
+                      </button>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </>
+      )}
     </div>
   );
 }

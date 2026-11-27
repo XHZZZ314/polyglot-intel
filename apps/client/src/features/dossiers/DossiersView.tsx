@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowLeft,
   BookMarked,
   Clock,
   Download,
   Eye,
-  FileCode2,
+  FileText,
   Scale,
+  X,
 } from "lucide-react";
 import type {
   Domain,
@@ -20,25 +22,29 @@ import { SteelmanWall } from "./SteelmanWall";
 
 export interface DossiersViewProps {
   onJumpToParagraph?: (articleId: string, paragraphId: string) => void;
+  onJumpToWorkbench?: () => void;
 }
 
 type DomainFilter = "all" | Domain;
 type ViewMode = "timeline" | "steelman";
 
 const DOMAIN_FILTERS: Array<{ value: DomainFilter; label: string }> = [
-  { value: "all", label: "全部领域" },
-  { value: "finance", label: "金融经济" },
-  { value: "politics", label: "社会政治" },
-  { value: "ai", label: "AI 发展" },
+  { value: "all", label: "全部" },
+  { value: "finance", label: "金融" },
+  { value: "politics", label: "政治" },
+  { value: "ai", label: "AI" },
 ];
 
-const DOMAIN_BADGE: Record<Domain, string> = {
-  finance: "金融经济",
-  politics: "社会政治",
-  ai: "AI 发展",
+const DOMAIN_LABEL: Record<Domain, string> = {
+  finance: "金融",
+  politics: "政治",
+  ai: "AI",
 };
 
-export function DossiersView({ onJumpToParagraph }: DossiersViewProps) {
+export function DossiersView({
+  onJumpToParagraph,
+  onJumpToWorkbench,
+}: DossiersViewProps) {
   const dossiers = useAppStore((s) => s.dossiers);
   const thesisCards = useAppStore((s) => s.thesisCards);
   const articles = useAppStore((s) => s.articles);
@@ -46,11 +52,13 @@ export function DossiersView({ onJumpToParagraph }: DossiersViewProps) {
   const reviewThesisCard = useAppStore((s) => s.reviewThesisCard);
   const selectArticle = useAppStore((s) => s.selectArticle);
   const setDesktopTab = useAppStore((s) => s.setDesktopTab);
+  const setCommuteSubView = useAppStore((s) => s.setCommuteSubView);
 
   const [domainFilter, setDomainFilter] = useState<DomainFilter>("all");
   const [selectedDossierId, setSelectedDossierId] = useState<string | null>(
     dossiers[0]?.id ?? null
   );
+  const [mobileShowDetail, setMobileShowDetail] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>("timeline");
   const [isExporting, setIsExporting] = useState(false);
   const [exportResult, setExportResult] = useState<ExportMarkdownResult | null>(
@@ -66,6 +74,7 @@ export function DossiersView({ onJumpToParagraph }: DossiersViewProps) {
   useEffect(() => {
     if (filteredDossiers.length === 0) {
       setSelectedDossierId(null);
+      setMobileShowDetail(false);
       return;
     }
     const stillVisible = filteredDossiers.some(
@@ -132,241 +141,324 @@ export function DossiersView({ onJumpToParagraph }: DossiersViewProps) {
   ) => {
     writePendingWorkbenchAnchor({ articleId, paragraphId: paragraphAnchor });
     await selectArticle(articleId);
+    setCommuteSubView("reader");
     onJumpToParagraph?.(articleId, paragraphAnchor);
+    onJumpToWorkbench?.();
     setDesktopTab("workbench");
+  };
+
+  const handleSelectDossier = (dossierId: string) => {
+    setSelectedDossierId(dossierId);
+    setExportResult(null);
+    setShowMarkdownPreview(false);
+    setMobileShowDetail(true);
   };
 
   return (
     <div
       data-testid="dossiers-view"
-      className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start"
+      className="max-w-[1080px] mx-auto px-4 sm:px-6 py-5 lg:py-7"
     >
-      {/* Left Sidebar: Domain Filter & Dossier List */}
-      <aside className="lg:col-span-4 terminal-panel rounded-lg p-3 flex flex-col gap-3">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-          <div className="flex items-center gap-2">
-            <BookMarked className="w-4 h-4 text-amber-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
-              Dossier 母题活卷宗
-            </h2>
+      <div className="flex flex-col lg:flex-row lg:items-start gap-6 lg:gap-8">
+        {/* Left Topic List: slim 280px pane on desktop; single-column list on mobile */}
+        <aside
+          data-testid="dossiers-list-pane"
+          className={`w-full lg:w-[280px] lg:shrink-0 flex flex-col gap-4 ${
+            mobileShowDetail ? "hidden lg:flex" : "flex"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <BookMarked className="w-4 h-4 text-[var(--accent)]" />
+              <h1 className="text-xl lg:text-lg font-semibold text-[var(--text-primary)] tracking-tight">
+                专题笔记
+              </h1>
+            </div>
+            <span className="text-xs text-[var(--text-tertiary)] tabular-nums">
+              {filteredDossiers.length} 个专题
+            </span>
           </div>
-          <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
-            {filteredDossiers.length} 个卷宗
-          </span>
-        </div>
 
-        <div className="flex flex-wrap gap-1" role="tablist" aria-label="卷宗领域筛选">
-          {DOMAIN_FILTERS.map((opt) => {
-            const isActive = domainFilter === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => setDomainFilter(opt.value)}
-                className={`px-2 py-1 rounded text-[11px] border transition-colors ${
-                  isActive
-                    ? "bg-amber-500/20 text-amber-300 border-amber-500/50"
-                    : "bg-slate-900/60 text-slate-400 border-slate-700/60 hover:text-slate-200"
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {filteredDossiers.length === 0 ? (
-          <div className="rounded border border-dashed border-slate-700 p-4 text-center text-xs text-slate-400">
-            该领域下暂无母题卷宗。
-          </div>
-        ) : (
-          <ul className="flex flex-col gap-2">
-            {filteredDossiers.map((dossier) => {
-              const cardCount = thesisCards.filter(
-                (c) => c.dossier_id === dossier.id
-              ).length;
-              const isSelected = activeDossier?.id === dossier.id;
+          {/* Domain Filter Pills */}
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            role="tablist"
+            aria-label="笔记分类筛选"
+          >
+            {DOMAIN_FILTERS.map((opt) => {
+              const isActive = domainFilter === opt.value;
               return (
-                <li key={dossier.id}>
-                  <button
-                    type="button"
-                    data-testid={`dossier-item-${dossier.slug}`}
-                    onClick={() => {
-                      setSelectedDossierId(dossier.id);
-                      setExportResult(null);
-                      setShowMarkdownPreview(false);
-                    }}
-                    className={`w-full text-left rounded-md border p-2.5 transition-all ${
-                      isSelected
-                        ? "border-amber-400/80 bg-amber-500/10"
-                        : "border-slate-700/70 bg-slate-900/60 hover:border-slate-500"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 mb-1">
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
-                        {DOMAIN_BADGE[dossier.domain]}
-                      </span>
-                      <span className="text-[10px] font-mono text-slate-400">
-                        {cardCount} 张论点卡
-                      </span>
-                    </div>
-                    <div className="text-xs font-semibold text-slate-100">
-                      {dossier.title}
-                    </div>
-                    <div className="mt-1 text-[10px] font-mono text-sky-400/90">
-                      [[{dossier.slug}]]
-                    </div>
-                  </button>
-                </li>
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => setDomainFilter(opt.value)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer ${
+                    isActive
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
               );
             })}
-          </ul>
-        )}
-      </aside>
+          </div>
 
-      {/* Main Content: Evolving Synthesis, View Mode Toggle, Export & Timeline/Wall */}
-      <main className="lg:col-span-8 terminal-panel rounded-lg p-4 flex flex-col gap-3.5">
-        {activeDossier ? (
-          <>
-            <div className="flex flex-col gap-2 border-b border-slate-800 pb-3">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-base font-bold text-slate-100">
-                      {activeDossier.title}
-                    </h2>
-                    <span className="text-xs font-mono text-sky-400">
-                      [[{activeDossier.slug}]]
-                    </span>
-                  </div>
-                  {activeDossier.evolving_synthesis && (
-                    <p className="mt-1.5 text-xs text-slate-300 leading-relaxed">
-                      <span className="text-amber-300 font-medium">
-                        演化脉络综述：
-                      </span>
-                      {activeDossier.evolving_synthesis}
-                    </p>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isExporting}
-                  onClick={() => void handleExport()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white transition-colors"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>
-                    {isExporting
-                      ? "正在导出..."
-                      : "导出 [[wikilink]] Markdown"}
-                  </span>
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <div className="flex items-center gap-1.5" role="tablist" aria-label="卷宗视图切换">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={viewMode === "timeline"}
-                    onClick={() => setViewMode("timeline")}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs border transition-colors ${
-                      viewMode === "timeline"
-                        ? "bg-amber-500/20 text-amber-300 border-amber-500/50"
-                        : "bg-slate-900/60 text-slate-400 border-slate-700 hover:text-slate-200"
-                    }`}
-                  >
-                    <Clock className="w-3.5 h-3.5" />
-                    时间轴视图
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={viewMode === "steelman"}
-                    onClick={() => setViewMode("steelman")}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs border transition-colors ${
-                      viewMode === "steelman"
-                        ? "bg-amber-500/20 text-amber-300 border-amber-500/50"
-                        : "bg-slate-900/60 text-slate-400 border-slate-700 hover:text-slate-200"
-                    }`}
-                  >
-                    <Scale className="w-3.5 h-3.5" />
-                    正反方立场碰撞墙
-                  </button>
-                </div>
-
-                {activeDossier.updated_at && (
-                  <span className="text-[11px] font-mono text-slate-500">
-                    更新于 {activeDossier.updated_at.slice(0, 10)}
-                  </span>
-                )}
-              </div>
+          {filteredDossiers.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-8 text-center text-sm text-[var(--text-tertiary)]">
+              该分类暂无笔记
             </div>
+          ) : (
+            <ul className="flex flex-col divide-y divide-[var(--border-subtle)] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden shadow-[var(--shadow-xs)]">
+              {filteredDossiers.map((dossier) => {
+                const cardCount = thesisCards.filter(
+                  (c) => c.dossier_id === dossier.id
+                ).length;
+                const isSelected = activeDossier?.id === dossier.id;
+                return (
+                  <li key={dossier.id}>
+                    <button
+                      type="button"
+                      data-testid={`dossier-item-${dossier.slug}`}
+                      aria-current={isSelected ? "true" : undefined}
+                      onClick={() => handleSelectDossier(dossier.id)}
+                      className={`w-full text-left px-4 py-3.5 transition-colors cursor-pointer ${
+                        isSelected
+                          ? "bg-[var(--accent-soft)]/70"
+                          : "hover:bg-[var(--bg-subtle)]/70"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <span
+                          className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${
+                            isSelected
+                              ? "bg-[var(--bg-surface)] text-[var(--accent)]"
+                              : "bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                          }`}
+                        >
+                          {DOMAIN_LABEL[dossier.domain]}
+                        </span>
+                        <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums">
+                          {cardCount} 条笔记
+                        </span>
+                      </div>
+                      <div
+                        className={`text-sm font-semibold leading-snug ${
+                          isSelected
+                            ? "text-[var(--accent)]"
+                            : "text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {dossier.title}
+                      </div>
+                      {dossier.evolving_synthesis && (
+                        <p className="mt-1 text-xs text-[var(--text-tertiary)] line-clamp-2 leading-relaxed">
+                          {dossier.evolving_synthesis}
+                        </p>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </aside>
 
-            {exportResult && (
-              <div
-                data-testid="markdown-export-status"
-                className="rounded-md border border-emerald-500/40 bg-emerald-950/20 p-3 flex flex-col gap-2"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2 text-emerald-300">
-                    <FileCode2 className="w-4 h-4" />
-                    <span>
-                      已导出至{" "}
-                      <code className="font-mono text-emerald-200">
+        {/* Right Detail Canvas: max-w-[740px] on desktop; drill-down with back bar on mobile */}
+        <section
+          data-testid="dossiers-detail-pane"
+          className={`flex-1 min-w-0 max-w-[740px] w-full flex flex-col gap-5 ${
+            mobileShowDetail ? "flex" : "hidden lg:flex"
+          }`}
+        >
+          {/* Mobile Drill-Down Back Bar */}
+          <div className="lg:hidden flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+            <button
+              type="button"
+              data-testid="dossiers-mobile-back"
+              onClick={() => setMobileShowDetail(false)}
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] min-h-[36px] cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>返回专题列表</span>
+            </button>
+            {activeDossier && (
+              <span className="text-xs text-[var(--text-tertiary)]">
+                {DOMAIN_LABEL[activeDossier.domain]}
+              </span>
+            )}
+          </div>
+
+          {activeDossier ? (
+            <>
+              {/* Clean Editorial Detail Header */}
+              <header className="flex flex-col gap-4 border-b border-[var(--border-subtle)] pb-5">
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-tertiary)]">
+                    <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] font-medium">
+                      {DOMAIN_LABEL[activeDossier.domain]}
+                    </span>
+                    <span className="tabular-nums">
+                      {activeCards.length} 条笔记
+                    </span>
+                    {activeDossier.updated_at && (
+                      <span className="tabular-nums">
+                        · 更新于 {activeDossier.updated_at.slice(0, 10)}
+                      </span>
+                    )}
+                  </div>
+
+                  <h2
+                    className="text-2xl font-bold text-[var(--text-primary)] tracking-tight leading-snug"
+                    style={{ fontFamily: "var(--font-serif)" }}
+                  >
+                    {activeDossier.title}
+                  </h2>
+                </div>
+
+                {activeDossier.evolving_synthesis && (
+                  <div className="rounded-xl bg-[var(--bg-subtle)] px-4 py-3 text-sm leading-relaxed text-[var(--text-secondary)]">
+                    <span className="font-semibold text-[var(--text-primary)] mr-1.5">
+                      专题小结：
+                    </span>
+                    {activeDossier.evolving_synthesis}
+                  </div>
+                )}
+
+                {/* Segmented Toggle + Quiet Export Action */}
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <div
+                    className="inline-flex items-center rounded-full bg-[var(--bg-subtle)] p-1 gap-1"
+                    role="tablist"
+                    aria-label="笔记视图切换"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={viewMode === "timeline"}
+                      onClick={() => setViewMode("timeline")}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium transition-all cursor-pointer ${
+                        viewMode === "timeline"
+                          ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>时间线</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={viewMode === "steelman"}
+                      onClick={() => setViewMode("steelman")}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium transition-all cursor-pointer ${
+                        viewMode === "steelman"
+                          ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <Scale className="w-3.5 h-3.5" />
+                      <span>正反对比</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="export-markdown-btn"
+                    disabled={isExporting}
+                    onClick={() => void handleExport()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] disabled:opacity-50 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isExporting ? "导出中..." : "导出 Markdown"}</span>
+                  </button>
+                </div>
+              </header>
+
+              {/* Collapsible Markdown Export Panel (shown on demand after export) */}
+              {exportResult && (
+                <div
+                  data-testid="markdown-export-status"
+                  className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-sm)] flex flex-col gap-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 text-[var(--success)]">
+                      <FileText className="w-4 h-4 shrink-0" />
+                      <span className="font-medium">已导出至</span>
+                      <code
+                        className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                        style={{ fontFamily: "var(--font-mono)" }}
+                      >
                         {exportResult.file_path}
                       </code>
-                    </span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 font-mono">
-                      {exportResult.mode}
-                    </span>
+                      <span
+                        className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)]"
+                        style={{ fontFamily: "var(--font-mono)" }}
+                      >
+                        {exportResult.mode}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowMarkdownPreview((v) => !v)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>{showMarkdownPreview ? "收起预览" : "展开预览"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="关闭导出提示"
+                        onClick={() => {
+                          setExportResult(null);
+                          setShowMarkdownPreview(false);
+                        }}
+                        className="p-1 rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowMarkdownPreview((v) => !v)}
-                    className="inline-flex items-center gap-1 text-[11px] text-sky-300 hover:text-sky-200"
-                  >
-                    <Eye className="w-3.5 h-3.5" />
-                    <span>{showMarkdownPreview ? "收起预览" : "预览 Markdown"}</span>
-                  </button>
+
+                  {showMarkdownPreview && (
+                    <pre
+                      data-testid="markdown-preview"
+                      style={{ fontFamily: "var(--font-mono)" }}
+                      className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] p-3.5 text-xs text-[var(--text-secondary)] overflow-x-auto max-h-64 whitespace-pre-wrap leading-relaxed"
+                    >
+                      {exportResult.markdown}
+                    </pre>
+                  )}
                 </div>
+              )}
 
-                {showMarkdownPreview && (
-                  <pre
-                    data-testid="markdown-preview"
-                    className="rounded bg-slate-950/90 border border-slate-800 p-2.5 text-[11px] font-mono text-slate-200 overflow-x-auto max-h-60 whitespace-pre-wrap"
-                  >
-                    {exportResult.markdown}
-                  </pre>
-                )}
-              </div>
-            )}
-
-            {viewMode === "timeline" ? (
-              <DossierTimeline
-                cards={activeCards}
-                articlesById={articlesById}
-                onReviewCard={reviewThesisCard}
-                onJumpToSource={handleJumpToSource}
-              />
-            ) : (
-              <SteelmanWall
-                cards={wallCards}
-                dossiersById={dossiersById}
-                articlesById={articlesById}
-                onJumpToSource={handleJumpToSource}
-              />
-            )}
-          </>
-        ) : (
-          <div className="p-6 text-center text-xs text-slate-400">
-            请在左侧选择或从工作台提纯创建母题卷宗。
-          </div>
-        )}
-      </main>
+              {viewMode === "timeline" ? (
+                <DossierTimeline
+                  cards={activeCards}
+                  articlesById={articlesById}
+                  onReviewCard={reviewThesisCard}
+                  onJumpToSource={handleJumpToSource}
+                />
+              ) : (
+                <SteelmanWall
+                  cards={wallCards}
+                  dossiersById={dossiersById}
+                  articlesById={articlesById}
+                  onJumpToSource={handleJumpToSource}
+                />
+              )}
+            </>
+          ) : (
+            <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-12 text-center text-sm text-[var(--text-tertiary)]">
+              从左侧选择一个专题，或在阅读时保存笔记。
+            </div>
+          )}
+        </section>
+      </div>
     </div>
   );
 }

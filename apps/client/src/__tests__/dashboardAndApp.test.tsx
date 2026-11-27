@@ -10,6 +10,7 @@ import {
   TransferAuditPanel,
   normalizeConceptHeatmap27,
 } from "@/features/dashboard";
+import { DossiersView } from "@/features/dossiers";
 import {
   createMemoryMagazineBackend,
   resetMagazineBackend,
@@ -18,6 +19,7 @@ import {
 import {
   DE_PHONEMES_24_CATALOG,
   KANA_92_CATALOG,
+  KANA_92_METADATA,
   SEED_DASHBOARD_METRICS,
 } from "@/lib/seedData";
 import { useAppStore } from "@/store/useAppStore";
@@ -33,7 +35,7 @@ function setViewportWidth(width: number) {
   });
 }
 
-describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F20)", () => {
+describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive App (F20)", () => {
   beforeEach(() => {
     resetMagazineBackend();
     setMagazineBackend(createMemoryMagazineBackend());
@@ -46,14 +48,19 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     vi.restoreAllMocks();
   });
 
-  it("renders EscapeCurveChart with 95%/98% redlines, interactive point detail, 1-point safety, and cold-start empty state", () => {
+  it("renders EscapeCurveChart with left-anchored 95%/98% thresholds, interactive point detail, 1-point safety, and cold-start empty state", () => {
     const { rerender } = render(
       <EscapeCurveChart points={SEED_DASHBOARD_METRICS.escape_curve} />
     );
 
     expect(screen.getByTestId("escape-curve-panel")).toBeInTheDocument();
-    expect(screen.getByText(/95% 大意线/)).toBeInTheDocument();
-    expect(screen.getByText(/98% 自由阅读红线/)).toBeInTheDocument();
+    const label95 = screen.getByText(/95% 读懂线/);
+    const label98 = screen.getByText(/98% 无障碍线/);
+    expect(label95).toBeInTheDocument();
+    expect(label98).toBeInTheDocument();
+    // Threshold labels are anchored on the left side so they never collide with the curve endpoint
+    expect(label95).toHaveAttribute("text-anchor", "start");
+    expect(label98).toHaveAttribute("text-anchor", "start");
     expect(screen.getByTestId("escape-latest-pct")).toHaveTextContent("96.1%");
 
     // Click first point ("W-3", 91.4%)
@@ -100,10 +107,10 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
 
     expect(screen.getByTestId("scissors-chart-panel")).toBeInTheDocument();
     expect(screen.getByTestId("scissors-scaffolds-badge")).toHaveTextContent(
-      "7.4/1k"
+      "提示词 7.4/千词"
     );
     expect(screen.getByTestId("scissors-wpm-badge")).toHaveTextContent(
-      "212 WPM"
+      "速度 212 词/分"
     );
 
     // Flat max === min & 1-point safety
@@ -121,7 +128,7 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     expect(screen.getByTestId("scissors-chart-empty")).toBeInTheDocument();
   });
 
-  it("normalizes sparse ConceptHeatmap into 27 cells, supports domain filtering, and handles zero counts safely", () => {
+  it("normalizes sparse ConceptHeatmap into 27 cells, supports domain filtering and cell click detail, and handles zero counts safely", () => {
     const normalizedEmpty = normalizeConceptHeatmap27([]);
     expect(normalizedEmpty).toHaveLength(27);
     expect(normalizedEmpty.every((c) => c.count === 0)).toBe(true);
@@ -130,24 +137,36 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
       <ConceptHeatmap cells={SEED_DASHBOARD_METRICS.concept_heatmap} />
     );
 
-    // en-L3 has finance=14 in seedData
-    expect(screen.getByTestId("heatmap-cell-en-L3")).toHaveTextContent("14");
+    // en-L3 has finance=14 in seedData, displaying ONLY the clean number (no cramped F: P: A: text)
+    const enL3 = screen.getByTestId("heatmap-cell-en-L3");
+    expect(enL3).toHaveTextContent(/^14$/);
+    expect(enL3.getAttribute("title")).toContain("金融 14");
+
+    // Clicking a cell reveals the clean domain breakdown below the matrix
+    fireEvent.click(enL3);
+    expect(screen.getByTestId("heatmap-selected-detail")).toHaveTextContent(
+      "英语 · 精通"
+    );
+    expect(screen.getByTestId("heatmap-selected-detail")).toHaveTextContent(
+      "金融 14"
+    );
+
     // de-L3 has 0 across all domains
-    expect(screen.getByTestId("heatmap-cell-de-L3")).toHaveTextContent("0");
+    expect(screen.getByTestId("heatmap-cell-de-L3")).toHaveTextContent(/^0$/);
 
     // Filter to AI only: en-L2 = 11, en-L3 = 0
     fireEvent.click(screen.getByTestId("heatmap-domain-ai"));
-    expect(screen.getByTestId("heatmap-cell-en-L2")).toHaveTextContent("11");
-    expect(screen.getByTestId("heatmap-cell-en-L3")).toHaveTextContent("0");
+    expect(screen.getByTestId("heatmap-cell-en-L2")).toHaveTextContent(/^11$/);
+    expect(screen.getByTestId("heatmap-cell-en-L3")).toHaveTextContent(/^0$/);
 
     // Empty cells cold start
     rerender(<ConceptHeatmap cells={[]} />);
     expect(screen.getByTestId("heatmap-summary-badge")).toHaveTextContent(
-      "累计 0 · 活跃 0/27"
+      "共 0 项 · 已覆盖 0/27"
     );
   });
 
-  it("renders TransferAuditPanel KPIs and per-language FSRS table with zero-division safety", () => {
+  it("renders TransferAuditPanel KPIs and per-language mastery table with zero-division safety", () => {
     const { rerender } = render(
       <TransferAuditPanel
         audit={SEED_DASHBOARD_METRICS.transfer_audit}
@@ -186,7 +205,7 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     );
   });
 
-  it("renders 92 Kana + 24 DE Phonics matrix with Set deduplication, extra backend phonemes, and interactive toggles", () => {
+  it("renders KanaPhonicsMatrixPanel collapsed by default and exposes 92 Kana + 24 DE Phonics across segmented tabs when expanded", () => {
     const onToggleKana = vi.fn();
     const onTogglePhoneme = vi.fn();
 
@@ -199,12 +218,41 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
       />
     );
 
-    // 92 Kana buttons + 24 DE Phoneme buttons + 1 extra ("au")
+    // Collapsed by default so Progress page stays calm
+    const toggleBtn = screen.getByTestId("kana-phonics-toggle");
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("kana-phonics-body")).not.toBeInTheDocument();
+
+    // Deduplicated progress counts are visible in the collapsed accordion header
+    expect(screen.getByTestId("kana-progress-badge")).toHaveTextContent(
+      "日语 2 / 92"
+    );
+    expect(screen.getByTestId("phoneme-progress-badge")).toHaveTextContent(
+      "德语 2 / 24 (+1)"
+    );
+
+    // Expand accordion -> Hiragana tab (46 tiles) active by default
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
     expect(KANA_92_CATALOG).toHaveLength(92);
     expect(DE_PHONEMES_24_CATALOG).toHaveLength(24);
-    for (const ch of KANA_92_CATALOG) {
-      expect(screen.getByTestId(`kana-cell-${ch}`)).toBeInTheDocument();
+
+    for (const entry of KANA_92_METADATA) {
+      expect(screen.getByTestId(`kana-cell-${entry.kana}`)).toBeInTheDocument();
     }
+    fireEvent.click(screen.getByTestId("kana-cell-か"));
+    expect(onToggleKana).toHaveBeenCalledWith("か");
+
+    // Switch to Katakana tab (46 tiles)
+    fireEvent.click(screen.getByTestId("phonics-tab-katakana"));
+    for (const entry of KANA_92_METADATA) {
+      expect(
+        screen.getByTestId(`kana-cell-${entry.katakana}`)
+      ).toBeInTheDocument();
+    }
+
+    // Switch to German Phonics tab (24 base + 1 extra "au")
+    fireEvent.click(screen.getByTestId("phonics-tab-german"));
     for (const ph of DE_PHONEMES_24_CATALOG) {
       expect(screen.getByTestId(`phoneme-cell-${ph}`)).toBeInTheDocument();
     }
@@ -213,27 +261,21 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
       "true"
     );
 
-    // Deduplicated progress counts
-    expect(screen.getByTestId("kana-progress-badge")).toHaveTextContent(
-      "日语假名 2 / 92"
-    );
-    expect(screen.getByTestId("phoneme-progress-badge")).toHaveTextContent(
-      "德语拼读 2 / 24 (+1)"
-    );
-
-    fireEvent.click(screen.getByTestId("kana-cell-か"));
-    expect(onToggleKana).toHaveBeenCalledWith("か");
-
     fireEvent.click(screen.getByTestId("phoneme-cell-st"));
     expect(onTogglePhoneme).toHaveBeenCalledWith("st");
   });
 
-  it("syncs DashboardView Kana/Phonics toggles directly with Zustand store", async () => {
+  it("syncs DashboardView Kana/Phonics accordion toggles directly with Zustand store", async () => {
     await act(async () => {
       render(<DashboardView />);
     });
 
     expect(screen.getByTestId("dashboard-view")).toBeInTheDocument();
+    // Collapsed initially
+    expect(screen.queryByTestId("kana-cell-か")).not.toBeInTheDocument();
+
+    // Expand accordion
+    fireEvent.click(screen.getByTestId("kana-phonics-toggle"));
 
     const kaBtn = screen.getByTestId("kana-cell-か");
     expect(kaBtn).toHaveAttribute("aria-pressed", "true");
@@ -247,6 +289,8 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     });
     expect(useAppStore.getState().unlockedKana).toContain("か");
 
+    // Switch to German tab and toggle "st"
+    fireEvent.click(screen.getByTestId("phonics-tab-german"));
     const stBtn = screen.getByTestId("phoneme-cell-st");
     expect(stBtn).toHaveAttribute("aria-pressed", "true");
     await act(async () => {
@@ -255,7 +299,7 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     expect(useAppStore.getState().unlockedPhonemes).not.toContain("st");
   });
 
-  it("routes responsively across <1024px mobile CommuteView and >=1024px desktop 3-tab shell with viewModeOverride", async () => {
+  it("routes responsively across <1024px mobile and >=1024px desktop unified 4-tab shell with viewModeOverride", async () => {
     setViewportWidth(390);
     await act(async () => {
       render(<App />);
@@ -267,6 +311,7 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     );
     expect(screen.getByTestId("commute-view")).toBeInTheDocument();
     expect(screen.getByTestId("app-shell-bar")).toBeInTheDocument();
+    expect(screen.getByTestId("mobile-bottom-nav")).toBeInTheDocument();
 
     // Resize to desktop >= 1024px
     setViewportWidth(1280);
@@ -278,18 +323,28 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     });
     expect(screen.getByTestId("workbench-view")).toBeInTheDocument();
 
-    // Switch desktop tabs: workbench -> dossiers -> dashboard
+    // Switch desktop tabs: read -> notes -> progress -> review
     await act(async () => {
-      fireEvent.click(screen.getByTestId("desktop-tab-dossiers"));
+      fireEvent.click(screen.getByTestId("nav-tab-notes"));
     });
     expect(screen.getByTestId("dossiers-view")).toBeInTheDocument();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("desktop-tab-dashboard"));
+      fireEvent.click(screen.getByTestId("nav-tab-progress"));
     });
     expect(screen.getByTestId("dashboard-view")).toBeInTheDocument();
 
-    // Manual preview override to mobile on desktop width still keeps shell bar accessible to switch back
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("nav-tab-read"));
+    });
+    expect(screen.getByTestId("workbench-view")).toBeInTheDocument();
+
+    // Manual preview override to mobile via Sync & Settings Popover
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("sync-settings-btn"));
+    });
+    expect(screen.getByTestId("sync-settings-popover")).toBeInTheDocument();
+
     await act(async () => {
       fireEvent.click(screen.getByTestId("view-mode-mobile"));
     });
@@ -298,8 +353,9 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
       "mobile"
     );
     expect(screen.getByTestId("commute-view")).toBeInTheDocument();
-    expect(screen.getByTestId("view-mode-desktop")).toBeInTheDocument();
 
+    // Switch back to desktop via Sync & Settings Popover
+    expect(screen.getByTestId("view-mode-desktop")).toBeInTheDocument();
     await act(async () => {
       fireEvent.click(screen.getByTestId("view-mode-desktop"));
     });
@@ -309,7 +365,7 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     );
   });
 
-  it("supports Dossier -> Workbench source paragraph jump and Outbox flush controls in App", async () => {
+  it("supports Notes -> Reading source paragraph jump and Sync Popover Outbox flush controls in App", async () => {
     setViewportWidth(1280);
     await act(async () => {
       render(<App />);
@@ -319,13 +375,22 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     await act(async () => {
       await useAppStore.getState().recordLookup("en", "tail-risk", "tail risk");
     });
-    expect(screen.getByTestId("outbox-badge")).toHaveTextContent("Outbox: 1");
+
+    // Open Sync & Settings Popover to inspect pending count
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("sync-settings-btn"));
+    });
+    expect(screen.getByTestId("outbox-badge")).toHaveTextContent("待同步 1 条");
+    // Close popover before switching tabs
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("sync-settings-btn"));
+    });
 
     // Jump from DossiersView back to WorkbenchView source paragraph
     await act(async () => {
-      fireEvent.click(screen.getByTestId("desktop-tab-dossiers"));
+      fireEvent.click(screen.getByTestId("nav-tab-notes"));
     });
-    const jumpBtn = screen.getByRole("button", { name: /回跳原文/ });
+    const jumpBtn = screen.getByRole("button", { name: /查看原文/ });
     await act(async () => {
       fireEvent.click(jumpBtn);
     });
@@ -333,10 +398,14 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     await waitFor(() => {
       expect(screen.getByTestId("workbench-view")).toBeInTheDocument();
     });
-    const highlighted = document.querySelector('[data-flag-highlighted="true"]');
-    expect(highlighted).not.toBeNull();
+    await waitFor(() => {
+      const highlighted = document.querySelector(
+        '[data-flag-highlighted="true"]'
+      );
+      expect(highlighted).not.toBeNull();
+    });
 
-    // Go online and verify flush button is enabled and clickable
+    // Go online via Sync Popover and verify flush button is enabled and clickable
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(
@@ -351,6 +420,9 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
       );
 
     await act(async () => {
+      fireEvent.click(screen.getByTestId("sync-settings-btn"));
+    });
+    await act(async () => {
       fireEvent.click(screen.getByTestId("offline-toggle"));
     });
     const flushBtn = screen.getByTestId("flush-outbox-btn");
@@ -360,12 +432,14 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("outbox-badge")).toHaveTextContent("Outbox: 0");
+      expect(screen.getByTestId("outbox-badge")).toHaveTextContent(
+        "待同步 0 条"
+      );
     });
     expect(fetchSpy).toHaveBeenCalled();
   });
 
-  it("renders zero forbidden personal-phase UI strings across mobile and all desktop views", async () => {
+  it("renders zero forbidden personal-phase UI strings across mobile and all desktop views, and zero banned jargon in Notes & Progress", async () => {
     const forbiddenTokens = [
       ["/auth/", "login"].join(""),
       ["/auth/", "signup"].join(""),
@@ -373,6 +447,20 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
       ["subscription", "_billing"].join(""),
       ["public", "_plaza"].join(""),
       ["SUPABASE_SERVICE_", "ROLE_KEY"].join(""),
+      "登录",
+      "注册",
+      "计费",
+      "内容广场",
+    ];
+    const bannedJargon = [
+      "彭博复利",
+      "逃逸曲线",
+      "剪刀差",
+      "活卷宗",
+      "steelman",
+      "钢人",
+      "因果骨牌",
+      "拓扑单元",
     ];
 
     setViewportWidth(390);
@@ -388,6 +476,13 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
       }
     };
 
+    const assertNoJargon = (text: string) => {
+      const lower = text.toLowerCase();
+      for (const word of bannedJargon) {
+        expect(lower).not.toContain(word.toLowerCase());
+      }
+    };
+
     assertNoForbidden(container.textContent ?? "");
 
     setViewportWidth(1280);
@@ -397,17 +492,46 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     assertNoForbidden(container.textContent ?? "");
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("desktop-tab-dossiers"));
+      fireEvent.click(screen.getByTestId("nav-tab-review"));
     });
     assertNoForbidden(container.textContent ?? "");
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("desktop-tab-dashboard"));
+      fireEvent.click(screen.getByTestId("nav-tab-notes"));
     });
     assertNoForbidden(container.textContent ?? "");
+    assertNoJargon(screen.getByTestId("dossiers-view").textContent ?? "");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("nav-tab-progress"));
+    });
+    assertNoForbidden(container.textContent ?? "");
+    assertNoJargon(screen.getByTestId("dashboard-view").textContent ?? "");
   });
 
-  it("clamps TransferAuditPanel tier3Mastered <= totalLemmas when total_lemmas <= 0 and clamps DashboardView ticker NaN/negative metrics", async () => {
+  it("supports DossiersView mobile back navigation toggle and clean plain-Chinese copy", () => {
+    render(<DossiersView />);
+
+    const listPane = screen.getByTestId("dossiers-list-pane");
+    const detailPane = screen.getByTestId("dossiers-detail-pane");
+    // Initially on mobile, list pane is shown and detail pane is hidden until a topic is tapped
+    expect(listPane.className).not.toContain("hidden lg:flex");
+    expect(detailPane.className).toContain("hidden lg:flex");
+
+    // Tap a topic -> drills into detail view
+    fireEvent.click(
+      screen.getByTestId("dossier-item-us-treasury-liquidity-plumbing")
+    );
+    expect(listPane.className).toContain("hidden lg:flex");
+    expect(detailPane.className).not.toContain("hidden lg:flex");
+
+    // Tap "返回专题列表" -> returns to topic list
+    fireEvent.click(screen.getByTestId("dossiers-mobile-back"));
+    expect(listPane.className).not.toContain("hidden lg:flex");
+    expect(detailPane.className).toContain("hidden lg:flex");
+  });
+
+  it("clamps TransferAuditPanel tier3Mastered <= totalLemmas when total_lemmas <= 0 and clamps DashboardView KPI NaN/negative metrics", async () => {
     const { rerender, unmount } = render(
       <TransferAuditPanel
         audit={{
@@ -447,7 +571,7 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     );
     unmount();
 
-    // Pending online fetch with negative & NaN metrics in DashboardView ticker
+    // Pending online fetch with negative & NaN metrics in DashboardView KPI cards
     vi.spyOn(globalThis, "fetch").mockImplementation(
       () => new Promise<Response>(() => {})
     );
@@ -474,6 +598,9 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
         transfer_audit: {
           ...SEED_DASHBOARD_METRICS.transfer_audit,
           total_lemmas: Number.NaN,
+          tier3_mastered: 5,
+          median_half_life_days: Number.NaN,
+          cross_lingual_leverage_pct: -10,
         },
       },
     });
@@ -485,8 +612,9 @@ describe("Bloomberg Dashboards, 92 Kana / DE Phonics Matrix & Responsive App (F2
     const dashEl = screen.getByTestId("dashboard-view");
     expect(dashEl.innerHTML).not.toContain("NaN");
     expect(dashEl.innerHTML).not.toContain("Infinity");
-    expect(dashEl).toHaveTextContent("裸读: 0.0%");
-    expect(dashEl).toHaveTextContent("流速: 0 WPM");
-    expect(dashEl).toHaveTextContent("词库: 0");
+    expect(screen.getByTestId("kpi-comprehension")).toHaveTextContent("0.0%");
+    expect(screen.getByTestId("kpi-reading-speed")).toHaveTextContent("0 词/分");
+    expect(screen.getByTestId("kpi-mastered-vocab")).toHaveTextContent("0 / 0");
+    expect(screen.getByTestId("kpi-memory-days")).toHaveTextContent("0.0 天");
   });
 });

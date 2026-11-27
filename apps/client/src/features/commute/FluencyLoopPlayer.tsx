@@ -3,21 +3,25 @@ import {
   Pause,
   Play,
   Plus,
-  ShieldCheck,
   SkipBack,
   SkipForward,
   Trash2,
 } from "lucide-react";
 import { useAppStore } from "@/store/useAppStore";
+import {
+  formatDomainZh,
+  formatLangZh,
+  formatReadStatusZh,
+  formatTimeSec,
+} from "./commuteLabels";
 
-function formatDuration(sec: number): string {
-  const safe = Math.max(0, Math.floor(sec));
-  const m = Math.floor(safe / 60);
-  const s = safe % 60;
-  return `${m}:${s.toString().padStart(2, "0")}`;
+export interface FluencyLoopPlayerProps {
+  onOpenArticle?: (articleId: string) => void;
 }
 
-export function FluencyLoopPlayer() {
+export function FluencyLoopPlayer({
+  onOpenArticle,
+}: FluencyLoopPlayerProps = {}) {
   const articles = useAppStore((s) => s.articles);
   const audioState = useAppStore((s) => s.audioState);
   const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
@@ -79,33 +83,42 @@ export function FluencyLoopPlayer() {
     }
   };
 
+  const handleOpenArticle = async (articleId: string) => {
+    await selectArticle(articleId);
+    if (onOpenArticle) {
+      onOpenArticle(articleId);
+    } else {
+      setCommuteSubView("reader");
+    }
+  };
+
   return (
-    <div className="space-y-4 pb-28" data-testid="fluency-loop-player">
-      {/* Player Deck */}
-      <section className="rounded-2xl border border-violet-500/40 bg-gradient-to-br from-violet-950/40 via-slate-900 to-slate-950 p-4 space-y-3">
+    <div className="space-y-6 pb-12" data-testid="fluency-loop-player">
+      {/* Podcast-Style Now Playing Card */}
+      <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6 shadow-[var(--shadow-sm)] space-y-4">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs font-mono text-violet-300">
-            <Headphones className="w-4 h-4" />
-            <span>🎧 熟料磨耳朵池 · 0 支架听力流</span>
+          <div className="flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)]">
+            <Headphones className="w-4 h-4 text-[var(--accent)]" />
+            <span>听读播放列表</span>
           </div>
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[11px] text-emerald-300">
-            <ShieldCheck className="w-3 h-3" />
-            7天清理豁免
+          <span className="px-2.5 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] text-[11px] font-medium">
+            已保留音频
           </span>
         </div>
 
         {activeTrack ? (
-          <div className="space-y-3">
-            <div>
-              <div className="text-[11px] font-mono text-slate-400">
-                {activeTrack.lang.toUpperCase()} · {activeTrack.domain.toUpperCase()}
+          <div className="space-y-4">
+            <div className="space-y-1">
+              <div className="text-xs text-[var(--text-tertiary)]">
+                {formatLangZh(activeTrack.lang)} ·{" "}
+                {formatDomainZh(activeTrack.domain)}
               </div>
-              <div className="text-sm font-semibold text-slate-100 mt-0.5">
+              <div className="text-[17px] font-semibold text-[var(--text-primary)] leading-snug">
                 {activeTrack.title}
               </div>
             </div>
 
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <input
                 type="range"
                 min={0}
@@ -113,153 +126,157 @@ export function FluencyLoopPlayer() {
                 step={1}
                 value={Math.min(durationSec, Math.floor(currentPos))}
                 onChange={(e) => void seekAudio(Number(e.target.value))}
-                aria-label="磨耳朵播放进度"
-                className="w-full h-1.5 accent-violet-400 cursor-pointer"
+                aria-label="听读播放进度"
+                className="w-full h-1.5 accent-[var(--accent)] cursor-pointer"
               />
-              <div className="flex justify-between text-[11px] font-mono text-slate-400">
-                <span>{formatDuration(currentPos)}</span>
-                <span>{formatDuration(durationSec)}</span>
+              <div className="flex justify-between text-xs text-[var(--text-tertiary)] tabular-nums">
+                <span>{formatTimeSec(currentPos)}</span>
+                <span>{formatTimeSec(durationSec)}</span>
               </div>
             </div>
 
-            <div className="flex items-center justify-center gap-4">
+            <div className="flex items-center justify-center gap-4 pt-1">
               <button
                 type="button"
                 onClick={() => handleStepTrack(-1)}
-                aria-label="上一篇熟料"
-                className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200"
+                aria-label="上一篇"
+                className="w-10 h-10 rounded-full flex items-center justify-center bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] text-[var(--text-primary)] transition-colors cursor-pointer"
               >
                 <SkipBack className="w-4 h-4" />
               </button>
+
               <button
                 type="button"
                 onClick={handleTogglePlay}
                 data-testid="fluency-play-pause-btn"
-                className="px-5 py-2.5 rounded-xl bg-violet-500 hover:bg-violet-400 text-slate-950 font-semibold inline-flex items-center gap-1.5 text-xs"
+                className="h-11 px-6 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white font-medium inline-flex items-center gap-2 text-sm transition-colors cursor-pointer"
               >
                 {isPlayingActiveTrack ? (
                   <>
                     <Pause className="w-4 h-4" />
-                    暂停磨耳朵
+                    暂停
                   </>
                 ) : (
                   <>
-                    <Play className="w-4 h-4" />
-                    连续盲听
+                    <Play className="w-4 h-4 fill-current" />
+                    播放
                   </>
                 )}
               </button>
+
               <button
                 type="button"
                 onClick={() => handleStepTrack(1)}
-                aria-label="下一篇熟料"
-                className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200"
+                aria-label="下一篇"
+                className="w-10 h-10 rounded-full flex items-center justify-center bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] text-[var(--text-primary)] transition-colors cursor-pointer"
               >
                 <SkipForward className="w-4 h-4" />
               </button>
             </div>
           </div>
         ) : (
-          <div className="text-xs text-slate-400 py-3 text-center">
-            当前磨耳朵池为空，可从下方挑选已读文章加入循环池。
+          <div className="text-sm text-[var(--text-secondary)] py-6 text-center">
+            听单里还没有文章，从下方添加一篇吧。
           </div>
         )}
       </section>
 
-      {/* Fluency Pool List */}
-      <section className="space-y-2.5">
-        <h3 className="text-xs font-mono uppercase tracking-wider text-slate-400 px-1">
-          循环队列 ({loopArticles.length})
+      {/* Playlist Rows */}
+      <section className="space-y-2">
+        <h3 className="text-xs font-medium text-[var(--text-tertiary)] px-1">
+          播放列表 ({loopArticles.length})
         </h3>
 
-        {loopArticles.map((art) => {
-          const isCurrent = audioState.articleId === art.id;
-          return (
-            <div
-              key={art.id}
-              data-testid={`fluency-item-${art.id}`}
-              className={`rounded-xl border p-3 flex items-center justify-between gap-2 ${
-                isCurrent
-                  ? "border-violet-400/60 bg-violet-950/25"
-                  : "border-slate-800 bg-slate-900/70"
-              }`}
-            >
+        <div className="divide-y divide-[var(--border-subtle)] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+          {loopArticles.map((art) => {
+            const isCurrent = audioState.articleId === art.id;
+            return (
               <div
-                className="min-w-0 flex-1 cursor-pointer"
-                onClick={() => {
-                  void selectArticle(art.id);
-                  setCommuteSubView("reader");
-                }}
+                key={art.id}
+                data-testid={`fluency-item-${art.id}`}
+                className={`px-4 py-3.5 flex items-center justify-between gap-3 transition-colors ${
+                  isCurrent ? "bg-[var(--accent-soft)]/60" : ""
+                }`}
               >
-                <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400">
-                  <span>{art.lang.toUpperCase()}</span>
-                  <span>·</span>
-                  <span>7天清理豁免</span>
-                  {art.audio_duration_sec && (
-                    <span>· {formatDuration(art.audio_duration_sec)}</span>
-                  )}
+                <div
+                  className="min-w-0 flex-1 cursor-pointer"
+                  onClick={() => void handleOpenArticle(art.id)}
+                >
+                  <div className="flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] tabular-nums">
+                    <span>{formatLangZh(art.lang)}</span>
+                    <span>·</span>
+                    <span>已保留音频</span>
+                    {art.audio_duration_sec && (
+                      <span>· {formatTimeSec(art.audio_duration_sec)}</span>
+                    )}
+                  </div>
+                  <div className="text-sm font-medium text-[var(--text-primary)] truncate mt-0.5">
+                    {art.title}
+                  </div>
                 </div>
-                <div className="text-xs font-medium text-slate-100 truncate mt-0.5">
-                  {art.title}
-                </div>
-              </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void playArticleParagraph(art.id, "p1", 0)}
-                  aria-label={`播放 ${art.title}`}
-                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-violet-300"
-                >
-                  <Play className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void setArticleReadStatus(art.id, "completed")}
-                  aria-label={`移出磨耳朵 ${art.title}`}
-                  data-testid={`remove-fluency-${art.id}`}
-                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950/60 text-slate-400 hover:text-rose-300"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void playArticleParagraph(art.id, "p1", 0)}
+                    aria-label={`播放 ${art.title}`}
+                    className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void setArticleReadStatus(art.id, "completed")
+                    }
+                    aria-label={`移出听单 ${art.title}`}
+                    data-testid={`remove-fluency-${art.id}`}
+                    className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
       </section>
 
-      {/* Promote Completed / Active Articles */}
+      {/* Add Articles to Playlist */}
       {promotableArticles.length > 0 && (
         <section className="space-y-2">
-          <h3 className="text-xs font-mono uppercase tracking-wider text-slate-400 px-1">
-            将已读或熟料文章加入磨耳朵池
+          <h3 className="text-xs font-medium text-[var(--text-tertiary)] px-1">
+            添加文章到听单
           </h3>
-          {promotableArticles.map((art) => (
-            <div
-              key={art.id}
-              className="rounded-xl border border-slate-800/80 bg-slate-900/50 px-3 py-2.5 flex items-center justify-between gap-2"
-            >
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-slate-200 truncate">
-                  {art.title}
-                </div>
-                <div className="text-[10px] font-mono text-slate-400">
-                  {art.lang.toUpperCase()} · {art.read_status}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  void setArticleReadStatus(art.id, "fluency_loop")
-                }
-                data-testid={`promote-fluency-${art.id}`}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-[11px] font-medium text-violet-200 shrink-0"
+          <div className="divide-y divide-[var(--border-subtle)]">
+            {promotableArticles.map((art) => (
+              <div
+                key={art.id}
+                className="py-3 flex items-center justify-between gap-3"
               >
-                <Plus className="w-3 h-3" />
-                加入磨耳朵池
-              </button>
-            </div>
-          ))}
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-[var(--text-primary)] truncate">
+                    {art.title}
+                  </div>
+                  <div className="text-xs text-[var(--text-tertiary)] mt-0.5">
+                    {formatLangZh(art.lang)} ·{" "}
+                    {formatReadStatusZh(art.read_status)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void setArticleReadStatus(art.id, "fluency_loop")
+                  }
+                  data-testid={`promote-fluency-${art.id}`}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] text-xs font-medium text-[var(--text-primary)] shrink-0 transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  加入听单
+                </button>
+              </div>
+            ))}
+          </div>
         </section>
       )}
     </div>

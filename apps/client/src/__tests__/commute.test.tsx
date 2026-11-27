@@ -4,6 +4,7 @@ import {
   CommuteHotzone,
   CommuteView,
   InlinePeekCapsule,
+  ReviewHub,
   deduplicateSyntaxArcs,
   getDeterministicMcqOptions,
   sanitizeSvgFormula,
@@ -23,7 +24,13 @@ import {
 } from "@/lib/seedData";
 import { useAppStore } from "@/store/useAppStore";
 
-describe("M4.2 Mobile Commute Mode (F17)", () => {
+const BANNED_JARGON_RE =
+  /作战室|X-Ray|弹匣|静默退壳|零红点负债|脉冲雷达|熟料磨耳朵池|极速\s*FSRS\s*快刷舱|因果骨牌|Steelman|假朋友红牌|已熟斩掉|Yanagisawa MCQ/;
+
+const FORBIDDEN_PHASE_RE =
+  /登录|注册|计费|内容广场|login|signup|stripe|subscription_billing|public_plaza/i;
+
+describe("M4.2 Reading, Review & Listening Experience (F17)", () => {
   beforeEach(() => {
     resetMagazineBackend();
     setMagazineBackend(createMemoryMagazineBackend());
@@ -51,9 +58,9 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
       finArcs
     );
     expect(finSegments.map((s) => s.text).join("")).toBe(finS1.rawText);
-    expect(finSegments.some((s) => s.target?.lemma === "tail" && s.isDimClause)).toBe(
-      true
-    );
+    expect(
+      finSegments.some((s) => s.target?.lemma === "tail" && s.isDimClause)
+    ).toBe(true);
     expect(
       finSegments.some((s) => s.target?.lemma === "anticipate" && s.isDimClause)
     ).toBe(true);
@@ -92,7 +99,7 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     expect(cleanSvg).toContain("<text>OK</text>");
   });
 
-  it("renders MorningPulseFeed with MORNING_DIGEST pinned, excludes COLD_ARCHIVE, zero 999+ red dots, and handles sync/offline/navigation", async () => {
+  it("renders calm editorial MorningPulseFeed without telemetry clutter, filters by language, excludes COLD_ARCHIVE, and opens audio/reader cleanly", async () => {
     const coldArticle = {
       ...useAppStore.getState().articles[0],
       id: "99999999-9999-4999-8999-999999999999",
@@ -116,26 +123,44 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByText(/999\+/)).not.toBeInTheDocument();
 
-    // Toggle offline simulation & sync magazine
-    fireEvent.click(screen.getByTestId("offline-sim-toggle"));
-    expect(useAppStore.getState().isOfflineSimulated).toBe(true);
+    // No duplicate telemetry card or banned jargon on feed
+    expect(screen.queryByTestId("offline-sim-toggle")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("sync-magazine-btn")).not.toBeInTheDocument();
+    expect(document.body.textContent ?? "").not.toMatch(BANNED_JARGON_RE);
 
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("sync-magazine-btn"));
-    });
-    expect(screen.getByText(/3 天离线弹匣已对账同步/)).toBeInTheDocument();
+    // Floating audio mini-player is hidden at rest on feed
+    expect(screen.getByTestId("commute-hotzone")).toHaveAttribute("hidden");
 
-    // Play morning digest radio
+    // Language filter works cleanly
+    fireEvent.click(screen.getByTestId("feed-filter-de"));
+    expect(
+      screen.getByTestId(`feed-card-${SEED_ARTICLE_DE_ID}`)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId(`feed-card-${SEED_ARTICLE_FINANCE_ID}`)
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("feed-filter-all"));
+    expect(
+      screen.getByTestId(`feed-card-${SEED_ARTICLE_FINANCE_ID}`)
+    ).toBeInTheDocument();
+
+    // Play morning digest -> audio starts and floating mini-player appears
     await act(async () => {
-      fireEvent.click(screen.getByTestId(`play-digest-${SEED_ARTICLE_DIGEST_ID}`));
+      fireEvent.click(
+        screen.getByTestId(`play-digest-${SEED_ARTICLE_DIGEST_ID}`)
+      );
     });
     expect(useAppStore.getState().audioState.articleId).toBe(
       SEED_ARTICLE_DIGEST_ID
     );
+    expect(screen.getByTestId("commute-hotzone")).not.toHaveAttribute("hidden");
 
     // Click Finance card -> opens reader
     await act(async () => {
-      fireEvent.click(screen.getByTestId(`feed-card-${SEED_ARTICLE_FINANCE_ID}`));
+      fireEvent.click(
+        screen.getByTestId(`feed-card-${SEED_ARTICLE_FINANCE_ID}`)
+      );
     });
     expect(useAppStore.getState().commuteSubView).toBe("reader");
     expect(useAppStore.getState().activeArticleId).toBe(
@@ -143,14 +168,14 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     );
   });
 
-  it("syncs sticky mini audio bar with paragraph spotlight, auto-scroll, and handles folded L1 concepts & Inline Peek", async () => {
+  it("syncs paragraph spotlight and auto-scroll on audio seek, and handles folded L1 concepts & Inline Peek", async () => {
     await useAppStore.getState().selectArticle(SEED_ARTICLE_AI_ID);
     useAppStore.getState().setCommuteSubView("reader");
     useAppStore.getState().setOfflineSimulated(true);
 
     render(<CommuteView />);
 
-    // Folded L1 concept p1 is collapsed initially
+    // Folded background concept p1 is collapsed initially
     const foldedBtn = screen.getByTestId("folded-concept-p1");
     expect(foldedBtn).toHaveAttribute("aria-expanded", "false");
     expect(
@@ -196,15 +221,22 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     ).toBeInTheDocument();
   });
 
-  it("toggles Syntax X-Ray with 45% dimmed clause, German Satzklammer SVG arc, and 4-Tier scaffolds + MCQ + Slash Mastered + Paragraph Pass", async () => {
+  it("uses progressive-disclosure sentence strip for syntax highlighting (45% dimmed clause + SVG arc), LingQ word underlines, MCQ, Slash Mastered, and Paragraph Pass", async () => {
     await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
     useAppStore.getState().setCommuteSubView("reader");
 
     render(<CommuteView />);
 
-    // Toggle X-Ray on FIN_S1
+    // Zero resting micro-toolbar clutter before tapping a sentence
+    expect(
+      screen.queryByTestId("sentence-actions-s1")
+    ).not.toBeInTheDocument();
+
+    // Tap s1 -> shows compact inline micro-strip -> tap 句法 -> enables syntax view & SVG arc
     const s1Card = screen.getByTestId("sentence-card-s1");
     fireEvent.click(s1Card);
+    expect(screen.getByTestId("sentence-actions-s1")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("toggle-xray-s1"));
     expect(s1Card).toHaveAttribute("data-xray-active", "true");
     expect(screen.getByTestId("satzklammer-svg")).toBeInTheDocument();
 
@@ -212,10 +244,13 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     const s1Html = screen.getByTestId("sentence-raw-s1").innerHTML;
     expect(s1Html).toContain("opacity-45");
 
-    // Tier 0 inline gloss visible immediately
-    expect(screen.getByTestId("tier0-gloss-tail")).toBeInTheDocument();
+    // Tier 0 (tail): subtle dotted underline, NEVER injects bulky inline gloss box mid-sentence
+    expect(screen.queryByTestId("tier0-gloss-tail")).not.toBeInTheDocument();
+    const tailEl = document.querySelector('[data-target-lemma="tail"]')!;
+    expect(tailEl).toHaveAttribute("data-scaffold-tier", "0");
+    expect(tailEl.className).toContain("decoration-dotted");
 
-    // Tier 1 (pare) -> Yanagisawa 2-choice MCQ
+    // Tier 1 (pare) -> 2-option context check
     const pareEl = document.querySelector('[data-target-lemma="pare"]')!;
     expect(pareEl).toHaveAttribute("data-scaffold-tier", "1");
     fireEvent.click(pareEl);
@@ -225,10 +260,10 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
       fireEvent.click(within(popoverPare).getByText("削减仓位"));
     });
     expect(
-      within(popoverPare).getByText(/判断准确，记忆稳定性已提升/)
+      within(popoverPare).getByText(/答对了，已记录/)
     ).toBeInTheDocument();
 
-    // Tier 2 (anticipate) -> bg-amber-400/12, click triggers recordLookup (Lapse)
+    // Tier 2 (anticipate) -> subtle tint bg-amber-400/12
     const anticipateEl = document.querySelector(
       '[data-target-lemma="anticipate"]'
     )!;
@@ -237,7 +272,7 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     // Tier 3 (repo) -> completely clean plain text, clickable for silent lookup
     const repoEl = document.querySelector('[data-target-lemma="repo"]')!;
     expect(repoEl.className).not.toContain("bg-amber-400/12");
-    expect(repoEl.className).not.toContain("border-b");
+    expect(repoEl.className).not.toContain("underline");
     await act(async () => {
       fireEvent.click(repoEl);
     });
@@ -248,7 +283,6 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     ).toBeGreaterThanOrEqual(1);
 
     // Slash Mastered on tail -> tier=3, S=365
-    const tailEl = document.querySelector('[data-target-lemma="tail"]')!;
     fireEvent.click(tailEl);
     await act(async () => {
       fireEvent.click(screen.getByTestId("slash-mastered-tail"));
@@ -260,15 +294,17 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     expect(tailRow?.fsrs_stability).toBe(365);
 
     // Paragraph pass on p1 without clicking anticipate -> anticipate upgrades
-    const antBefore = useAppStore
-      .getState()
-      .lexicalLedger.find((r) => r.lemma === "anticipate")?.reps ?? 0;
+    const antBefore =
+      useAppStore
+        .getState()
+        .lexicalLedger.find((r) => r.lemma === "anticipate")?.reps ?? 0;
     await act(async () => {
       fireEvent.click(screen.getByTestId("pass-paragraph-p1"));
     });
-    const antAfter = useAppStore
-      .getState()
-      .lexicalLedger.find((r) => r.lemma === "anticipate")?.reps ?? 0;
+    const antAfter =
+      useAppStore
+        .getState()
+        .lexicalLedger.find((r) => r.lemma === "anticipate")?.reps ?? 0;
     expect(antAfter).toBe(antBefore + 1);
   });
 
@@ -293,7 +329,8 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
         .lexicalLedger.find((r) => r.lemma === "anticipate")?.lapses
     ).toBeGreaterThanOrEqual(1);
 
-    // 2. Opening s2 translation auto-collapses s1
+    // 2. Focus s2 and open s2 translation -> auto-collapses s1
+    fireEvent.click(screen.getByTestId("sentence-card-s2"));
     await act(async () => {
       fireEvent.click(screen.getByTestId("toggle-translation-s2"));
     });
@@ -322,11 +359,17 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     ).toBeInTheDocument();
   });
 
-  it("renders TriLingualRelayPanel (JA hideFurigana, verbLego, falseFriends, DE compoundSplits, DiglotWeave) and toggles kana/phonemes", async () => {
+  it("renders collapsible TriLingualRelayPanel (JA hideFurigana, verbLego, falseFriends, DE compoundSplits, DiglotWeave) and toggles kana/phonemes & Aa furigana", async () => {
     await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
     useAppStore.getState().setCommuteSubView("reader");
 
     render(<CommuteView />);
+
+    // Collapsible by default -> expand
+    const relayToggle = screen.getByTestId("trilingual-relay-toggle");
+    expect(relayToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(relayToggle);
+    expect(relayToggle).toHaveAttribute("aria-expanded", "true");
 
     const jaCard = screen.getByTestId("ja-atomic-card");
     expect(jaCard).toBeInTheDocument();
@@ -335,13 +378,13 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     // hideFurigana: false -> reading shown
     expect(within(jaCard).getByText("べいちょうききんり")).toBeInTheDocument();
 
-    // Click kana chip 'あ' or 'き' (き is already unlocked, let's click 'ゆ' which is not in initial unlockedKana)
+    // Click kana chip 'ゆ'
     const yuBtn = within(jaCard).getByRole("button", { name: "ゆ" });
     expect(useAppStore.getState().unlockedKana).not.toContain("ゆ");
     fireEvent.click(yuBtn);
     expect(useAppStore.getState().unlockedKana).toContain("ゆ");
 
-    // Click DE phoneme 'st' -> toggles off since 'st' starts unlocked, or click again to restore
+    // Click DE phoneme 'st' -> toggles off
     const deCard = screen.getByTestId("de-atomic-card");
     expect(within(deCard).getByText("Anleiherenditen")).toBeInTheDocument();
     const stBtn = within(deCard).getByRole("button", { name: "st" });
@@ -358,23 +401,33 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     expect(
       within(digestJaCard).queryByText("にちぎん")
     ).not.toBeInTheDocument();
-    // Toggle furigana mode to 'show' -> 'にちぎん' appears
-    fireEvent.click(screen.getByTestId("furigana-toggle-btn"));
+
+    // Open Aa Appearance popover and switch furigana to 'show' -> 'にちぎん' appears
+    fireEvent.click(screen.getByTestId("reader-appearance-btn"));
+    fireEvent.click(screen.getByTestId("furigana-mode-show"));
     expect(within(digestJaCard).getByText("にちぎん")).toBeInTheDocument();
 
-    // Switch to German L1_PULSE -> verify Satzklammer SVG on DE_S1
+    // Switch to German L1_PULSE -> focus sentence and toggle 句法 -> verify Satzklammer SVG on DE_S1
     await act(async () => {
       await useAppStore.getState().selectArticle(SEED_ARTICLE_DE_ID);
     });
     fireEvent.click(screen.getByTestId("sentence-card-s1"));
+    fireEvent.click(screen.getByTestId("toggle-xray-s1"));
     expect(screen.getByTestId("satzklammer-svg")).toBeInTheDocument();
   });
 
-  it("handles CommuteHotzone 1s Flag & 10s Voice Memo (hold + release and offline outbox)", async () => {
+  it("handles integrated floating audio mini-player Flag & 10s Voice Memo (hold + release and offline outbox)", async () => {
     useAppStore.getState().setOfflineSimulated(true);
     await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
 
     render(<CommuteView />);
+
+    // Open floating audio mini-player via reader top bar audio button
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("reader-audio-toggle-btn"));
+    });
+    expect(screen.getByTestId("commute-hotzone")).not.toHaveAttribute("hidden");
 
     const initialFlagCount = useAppStore.getState().commuteFlags.length;
     await act(async () => {
@@ -405,7 +458,7 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     );
   });
 
-  it("supports FsrsFastDeck (lexical review, ⚡ 已熟斩掉, and causal-domino thesis_cards) & FluencyLoopPlayer + Personal-Phase Compliance", async () => {
+  it("supports FsrsFastDeck (lexical review, 已掌握, and thesis cards) & FluencyLoopPlayer + Plain-Chinese & Personal-Phase Compliance", async () => {
     render(<CommuteView />);
 
     // 1. Fast Deck
@@ -414,7 +467,9 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     expect(screen.getByTestId("lexical-card-tail")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("reveal-lexical-answer"));
-    expect(screen.getByText(/missed by a couple basis points/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/missed by a couple basis points/)
+    ).toBeInTheDocument();
 
     // Slash Mastered on 'tail' -> S=365, tier=3
     await act(async () => {
@@ -426,7 +481,7 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     expect(tailRow?.scaffold_tier).toBe(3);
     expect(tailRow?.fsrs_stability).toBe(365);
 
-    // Review next lexical card ('pare') with Good (3)
+    // Review next lexical card ('pare') with 记得 (3)
     const pareBefore =
       useAppStore.getState().lexicalLedger.find((r) => r.lemma === "pare")
         ?.fsrs_stability ?? 0;
@@ -438,11 +493,13 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
         ?.fsrs_stability ?? 0;
     expect(pareAfter).toBeGreaterThan(pareBefore);
 
-    // Switch to causal-domino thesis cards
+    // Switch to thesis cards (笔记卡片)
     fireEvent.click(screen.getByTestId("fast-deck-tab-thesis"));
-    expect(screen.getByText(/请回想此关键因果传导环/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/想一想：这里的关键环节是什么？/)
+    ).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("reveal-thesis-answer"));
-    expect(screen.getByText(/Counter-Steelman/)).toBeInTheDocument();
+    expect(screen.getByText(/反方观点/)).toBeInTheDocument();
     await act(async () => {
       fireEvent.click(screen.getByTestId("thesis-rate-4"));
     });
@@ -451,7 +508,9 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     // 2. Fluency Loop
     fireEvent.click(screen.getByTestId("commute-tab-fluency_loop"));
     expect(screen.getByTestId("fluency-loop-player")).toBeInTheDocument();
-    expect(screen.getAllByText(/7天清理豁免/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/已保留音频/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/三语/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/tri_relay/)).not.toBeInTheDocument();
     expect(
       screen.getByTestId(`fluency-item-${SEED_ARTICLE_DIGEST_ID}`)
     ).toBeInTheDocument();
@@ -472,9 +531,10 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     });
     expect(useAppStore.getState().audioState.isPlaying).toBe(true);
 
-    // Personal-phase compliance: no login/signup/billing/plaza
+    // Plain-Chinese & Personal-phase compliance
     const bodyText = document.body.textContent ?? "";
-    expect(bodyText).not.toMatch(/login|signup|stripe|subscription_billing|public_plaza/i);
+    expect(bodyText).not.toMatch(BANNED_JARGON_RE);
+    expect(bodyText).not.toMatch(FORBIDDEN_PHASE_RE);
   });
 
   it("handles Tier 1 wrong MCQ lapse, cached InlinePeek image bytes, 10s memo auto-stop, and fluency track removal", async () => {
@@ -498,7 +558,9 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     await act(async () => {
       fireEvent.click(within(popoverPrune).getByText("预先填充"));
     });
-    expect(within(popoverPrune).getByText(/已记为 Lapse/)).toBeInTheDocument();
+    expect(
+      within(popoverPrune).getByText(/答错了，稍后会再复习/)
+    ).toBeInTheDocument();
 
     // Expand cached InlinePeek figure -> renders <img> instead of fallback
     const figCapsule = screen.getByTestId("inline-peek-fig_sparse_router");
@@ -509,7 +571,10 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
       screen.getByAltText("Figure 1: Block-Sparse KV Router Architecture")
     ).toBeInTheDocument();
 
-    // 2. 10s Voice Memo auto-stop at 10s
+    // 2. Open floating audio mini-player -> 10s Voice Memo auto-stop at 10s
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("reader-audio-toggle-btn"));
+    });
     vi.useFakeTimers();
     const memoBtn = screen.getByTestId("hotzone-memo-btn");
     await act(async () => {
@@ -606,15 +671,16 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     expect(upgraded[0].label).toBe("hat ... angekündigt");
   });
 
-  it("auto-collapses sentence translation on window scroll and prevents sticky audio bar top-0 collision", async () => {
+  it("auto-collapses sentence translation on window scroll and uses single clean sticky reader top bar without overlap", async () => {
     await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
     useAppStore.getState().setCommuteSubView("reader");
 
     render(<CommuteView />);
 
-    const audioBar = screen.getByTestId("sticky-audio-bar");
-    expect(audioBar.style.top).toContain("--commute-header-offset");
+    const topBar = screen.getByTestId("reader-top-bar");
+    expect(topBar.style.top).toContain("--commute-header-offset");
 
+    fireEvent.click(screen.getByTestId("sentence-card-s1"));
     await act(async () => {
       fireEvent.click(screen.getByTestId("toggle-translation-s1"));
     });
@@ -732,7 +798,8 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
       assetId: "fig1",
       kind: "figure" as const,
       label: "Figure 1 Shared Id",
-      r2ImageKey: "users/00000000-0000-0000-0000-000000000001/bundles/fig1.webp",
+      r2ImageKey:
+        "users/00000000-0000-0000-0000-000000000001/bundles/fig1.webp",
       svgFormula: null,
       audioIntuitionZh: "测试缓存切换",
     };
@@ -752,7 +819,9 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     });
 
     expect(screen.getByTestId("inline-img-fallback-fig1")).toBeInTheDocument();
-    expect(screen.queryByAltText("Figure 1 Shared Id")).not.toBeInTheDocument();
+    expect(
+      screen.queryByAltText("Figure 1 Shared Id")
+    ).not.toBeInTheDocument();
   });
 
   it("disables Tier 1 MCQ option buttons after first selection to prevent duplicate answerMcq", async () => {
@@ -777,7 +846,9 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
 
     const mcqCountBefore = useAppStore
       .getState()
-      .outbox.filter((e) => e.type === "fsrs_event" && e.payload.kind === "mcq_answer").length;
+      .outbox.filter(
+        (e) => e.type === "fsrs_event" && e.payload.kind === "mcq_answer"
+      ).length;
 
     await act(async () => {
       fireEvent.click(opt2);
@@ -785,7 +856,9 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
 
     const mcqCountAfter = useAppStore
       .getState()
-      .outbox.filter((e) => e.type === "fsrs_event" && e.payload.kind === "mcq_answer").length;
+      .outbox.filter(
+        (e) => e.type === "fsrs_event" && e.payload.kind === "mcq_answer"
+      ).length;
 
     expect(mcqCountBefore).toBe(1);
     expect(mcqCountAfter).toBe(1);
@@ -799,6 +872,10 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     // 1. Start in reader -> switch to fast_deck -> switch back to reader -> click stop
     render(<CommuteView />);
     const flagsBefore = useAppStore.getState().commuteFlags.length;
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("reader-audio-toggle-btn"));
+    });
 
     await act(async () => {
       fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
@@ -864,7 +941,9 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     });
     const view2 = render(<CommuteHotzone />);
     await act(async () => {
-      fireEvent.pointerDown(screen.getByTestId("hotzone-memo-btn"), { button: 0 });
+      fireEvent.pointerDown(screen.getByTestId("hotzone-memo-btn"), {
+        button: 0,
+      });
       fireEvent.pointerUp(screen.getByTestId("hotzone-memo-btn"));
     });
     expect(useAppStore.getState().isRecordingMemo).toBe(false);
@@ -932,6 +1011,7 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
   it("handles unmount while startVoiceMemo is pending with immediate remount, external stop on standalone CommuteHotzone, and slow >300ms stop tap", async () => {
     useAppStore.getState().setOfflineSimulated(true);
     await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
 
     // 1. Unmount while startVoiceMemo is pending -> immediate remount BEFORE resolve -> resolve -> click on remount starts cleanly
     const origStartVoiceMemo = useAppStore.getState().startVoiceMemo;
@@ -953,6 +1033,9 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
 
     try {
       const viewA = render(<CommuteView />);
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("reader-audio-toggle-btn"));
+      });
       fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
       expect(startSpy).toHaveBeenCalledTimes(1);
 
@@ -1011,7 +1094,6 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
       fireEvent.click(screen.getByTestId("hotzone-memo-btn"));
     });
     expect(useAppStore.getState().isRecordingMemo).toBe(true);
-    // No phantom stop flag created by click
     expect(useAppStore.getState().commuteFlags).toHaveLength(
       flagsBeforeExternalStop + 1
     );
@@ -1069,7 +1151,7 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
     // 1. DOMParser path
     assertVectorsStripped();
 
-    // 2. <template> fallback path
+    // 2. <template> fallback path (DOMParser unavailable)
     const origDOMParser = globalThis.DOMParser;
     vi.stubGlobal("DOMParser", undefined);
     try {
@@ -1078,7 +1160,7 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
       vi.stubGlobal("DOMParser", origDOMParser);
     }
 
-    // 3. Non-DOM fallback path
+    // 3. Non-DOM regex/allowlist fallback path (DOMParser and document unavailable)
     const origDocument = globalThis.document;
     vi.stubGlobal("DOMParser", undefined);
     vi.stubGlobal("document", undefined);
@@ -1088,5 +1170,55 @@ describe("M4.2 Mobile Commute Mode (F17)", () => {
       vi.stubGlobal("DOMParser", origDOMParser);
       vi.stubGlobal("document", origDocument);
     }
+  });
+
+  it("supports ReviewHub 3-segment switching, CommuteView embeddedMode='read' with onReaderModeChange, and Aa reading prefs", async () => {
+    // 1. ReviewHub 3-segment tabs
+    const reviewView = render(<ReviewHub />);
+    expect(screen.getByTestId("review-hub")).toBeInTheDocument();
+    expect(screen.getByTestId("lexical-card-tail")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("review-tab-thesis"));
+    expect(screen.getByText(/要点回忆/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("review-tab-fluency"));
+    expect(screen.getByTestId("fluency-loop-player")).toBeInTheDocument();
+    expect(document.body.textContent ?? "").not.toMatch(BANNED_JARGON_RE);
+    reviewView.unmount();
+
+    // 2. CommuteView embeddedMode="read" notifies shell when entering/exiting reader & hides standalone tab bar
+    const onReaderModeChange = vi.fn();
+    render(
+      <CommuteView
+        embeddedMode="read"
+        onReaderModeChange={onReaderModeChange}
+      />
+    );
+    expect(screen.queryByTestId("commute-tab-feed")).not.toBeInTheDocument();
+    expect(onReaderModeChange).toHaveBeenLastCalledWith(false);
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByTestId(`feed-card-${SEED_ARTICLE_FINANCE_ID}`)
+      );
+    });
+    expect(onReaderModeChange).toHaveBeenLastCalledWith(true);
+    // Opening an article at rest (audio idle) must NOT auto-scroll the header offscreen
+    expect(HTMLElement.prototype.scrollIntoView).not.toHaveBeenCalled();
+
+    // 3. Aa Appearance popover updates reading preferences (theme, font size, font family)
+    fireEvent.click(screen.getByTestId("reader-appearance-btn"));
+    fireEvent.click(screen.getByTestId("theme-opt-dark"));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    fireEvent.click(screen.getByTestId("fontsize-opt-lg"));
+    expect(
+      document.documentElement.style.getPropertyValue("--reader-font-size")
+    ).toBe("19px");
+    fireEvent.click(screen.getByTestId("theme-opt-light"));
+    expect(document.documentElement.dataset.theme).toBe("light");
+
+    // Exit reader -> notifies false
+    fireEvent.click(screen.getByTestId("reader-back-btn"));
+    expect(onReaderModeChange).toHaveBeenLastCalledWith(false);
   });
 });

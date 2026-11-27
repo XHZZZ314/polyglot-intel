@@ -696,7 +696,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch {
         const id = makeUuid();
         const nowIso = new Date().toISOString();
-        const title = req.title?.trim() || `Offline URL: ${req.url}`;
+        const title = req.title?.trim() || `离线链接：${req.url}`;
         const lang = req.lang ?? "en";
         const domain = req.domain ?? "finance";
         const article: StudyArticleRow = {
@@ -711,9 +711,9 @@ export const useAppStore = create<AppState>((set, get) => {
           title,
           original_url: req.url,
           pulse_summary_zh: {
-            thesis: `离线队列已收录 URL：${title}`,
-            causal_chain: ["等待本地 Worker 上线后补全精读注解"],
-            worth_reading_reason: "手动注入置顶文章 (is_pinned=true)",
+            thesis: `已保存文章链接：${title}`,
+            causal_chain: ["联网后将自动补全全文精读与音频"],
+            worth_reading_reason: "手动导入的置顶文章",
           },
           r2_bundle_key: `users/${USER_ID}/bundles/${id}/bundle.v1.json`,
           r2_audio_key: null,
@@ -724,7 +724,7 @@ export const useAppStore = create<AppState>((set, get) => {
           expires_at: null,
           created_at: nowIso,
         };
-        const rawText = `Offline capture queued for ${req.url}.`;
+        const rawText = `Article link saved offline: ${req.url}. Connect to fetch full text and audio.`;
         const bundle: StudyBundle = {
           bundleVersion: "1.0",
           articleId: id,
@@ -733,13 +733,13 @@ export const useAppStore = create<AppState>((set, get) => {
           domain,
           title,
           sourceMeta: {
-            publisher: "Manual URL",
+            publisher: "手动导入",
             publishedAt: nowIso,
             originalUrl: req.url,
             hasLocalPdf: false,
           },
           executivePulse: {
-            coreThesis: `手动导入：${title}`,
+            coreThesis: `已导入：${title}`,
             causalChain: [req.url],
             knownConceptsFolded: [],
           },
@@ -757,7 +757,7 @@ export const useAppStore = create<AppState>((set, get) => {
                   audioStartSec: 0,
                   audioEndSec: 15,
                   rawText,
-                  zhTranslation: `已缓存链接 ${req.url}，联网后可由 Python Worker 重新生成全量精读包。`,
+                  zhTranslation: `已保存链接 ${req.url}，联网后可自动获取完整正文与精读解析。`,
                   xray: {
                     subjectRanges: [[0, 15]],
                     verbRanges: [[16, 22]],
@@ -805,7 +805,7 @@ export const useAppStore = create<AppState>((set, get) => {
         return get().ingestUrl({
           user_id: req.user_id,
           url: req.url,
-          title: req.title ?? "Bookmarklet Clip",
+          title: req.title ?? "网页剪藏",
           domain: req.domain,
           lang: req.lang,
           is_pinned: true,
@@ -1442,8 +1442,8 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch {
         const fallback: TrackAResponse = {
           syntax_notes: [
-            `离线语料解构：${req.selected_text}`,
-            "请结合核心谓语动词与修饰从句边界切分语义主干。",
+            `离线句型提示：${req.selected_text}`,
+            "可先找出主语和核心动词，再拆解后面的修饰从句。",
           ],
           written_text: req.selected_text,
           spoken_text: `In plain terms, ${req.selected_text}`,
@@ -1465,14 +1465,14 @@ export const useAppStore = create<AppState>((set, get) => {
         response = await api.postTrackB(req);
       } catch {
         response = {
-          answer_markdown: `**离线领域推演 (${req.domain})**：围绕「${req.question}」，当前处于离线模式，已基于本地上下文生成结构化检验框架。`,
+          answer_markdown: `离线思考参考：围绕「${req.question}」，可先梳理文章的核心依据，再对照不同立场的逻辑前提。`,
           causal_points: [
-            "识别核心驱动变量与传导时滞",
-            "区分一阶流动性冲击与二阶基本面重定价",
+            "找出核心驱动因素与直接影响",
+            "区分短期市场波动与长期结构变化",
           ],
           steelman_counter:
-            "反向钢人论证：若边际约束条件在下一季度逆转，当前因果链条将失去持续性。",
-          assumptions: ["假设市场参与者风险偏好未出现结构性断层"],
+            "反方视角：如果文章依赖的关键前提在未来发生变化，现有结论可能不再成立。",
+          assumptions: ["当前外部政策与市场环境短期内保持稳定"],
         };
       }
 

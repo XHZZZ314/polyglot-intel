@@ -16,22 +16,22 @@ const DOMAINS: Domain[] = ["finance", "politics", "ai"];
 const DEPTHS: Array<1 | 2 | 3> = [1, 2, 3];
 
 const LANG_LABEL: Record<CoreLang, string> = {
-  en: "EN 英语",
-  ja: "JA 日语",
-  de: "DE 德语",
+  en: "英语",
+  ja: "日语",
+  de: "德语",
 };
 
 const DOMAIN_TABS: Array<{ value: DomainFilter; label: string }> = [
-  { value: "all", label: "全部领域" },
-  { value: "finance", label: "金融经济" },
-  { value: "politics", label: "社会政治" },
-  { value: "ai", label: "AI 发展" },
+  { value: "all", label: "全部" },
+  { value: "finance", label: "金融" },
+  { value: "politics", label: "政治" },
+  { value: "ai", label: "AI" },
 ];
 
 const DEPTH_LABEL: Record<1 | 2 | 3, string> = {
-  1: "L1 扫盲",
-  2: "L2 传导机制",
-  3: "L3 跨学派批判",
+  1: "入门",
+  2: "进阶",
+  3: "精通",
 };
 
 export interface NormalizedHeatmapCell {
@@ -71,6 +71,7 @@ export function normalizeConceptHeatmap27(
 
 export function ConceptHeatmap({ cells }: ConceptHeatmapProps) {
   const [domainFilter, setDomainFilter] = useState<DomainFilter>("all");
+  const [selectedCellKey, setSelectedCellKey] = useState<string | null>(null);
 
   const normalized27 = useMemo(() => normalizeConceptHeatmap27(cells), [cells]);
 
@@ -106,32 +107,44 @@ export function ConceptHeatmap({ cells }: ConceptHeatmapProps) {
     return { byLangDepth, maxCount, grandTotal, activeCells27 };
   }, [normalized27, domainFilter]);
 
+  const selectedDetail = useMemo(() => {
+    if (!selectedCellKey) return null;
+    const [lang, depthToken] = selectedCellKey.split("-L") as [
+      CoreLang,
+      string,
+    ];
+    const depth = Number(depthToken) as 1 | 2 | 3;
+    const cell = matrix.byLangDepth.get(selectedCellKey);
+    if (!cell || !LANG_LABEL[lang] || !DEPTH_LABEL[depth]) return null;
+    return { lang, depth, cell };
+  }, [selectedCellKey, matrix]);
+
   return (
     <section
       data-testid="concept-heatmap-panel"
-      className="terminal-panel rounded-xl p-4 flex flex-col gap-3"
+      className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-xs)] flex flex-col gap-4"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <p className="text-[11px] font-mono uppercase tracking-wider text-amber-400">
-            CONCEPT TOPOLOGY · 三语概念深度热力矩阵
-          </p>
-          <h3 className="text-sm font-semibold text-slate-100">
-            EN / JA / DE × 领域 × L1–L3 概念深度 (27 拓扑单元)
+          <h3 className="text-base font-semibold text-[var(--text-primary)]">
+            知识分布
           </h3>
+          <p className="text-xs text-[var(--text-tertiary)] mt-0.5">
+            按语种与理解深度统计，点击格子查看分类明细
+          </p>
         </div>
         <span
           data-testid="heatmap-summary-badge"
-          className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300"
+          className="text-xs text-[var(--text-tertiary)] tabular-nums"
         >
-          累计 {matrix.grandTotal} · 活跃 {matrix.activeCells27}/27
+          共 {matrix.grandTotal} 项 · 已覆盖 {matrix.activeCells27}/27
         </span>
       </div>
 
       <div
         className="flex flex-wrap gap-1.5"
         role="tablist"
-        aria-label="概念热力图领域筛选"
+        aria-label="知识分布领域筛选"
       >
         {DOMAIN_TABS.map((tab) => {
           const active = domainFilter === tab.value;
@@ -143,10 +156,10 @@ export function ConceptHeatmap({ cells }: ConceptHeatmapProps) {
               aria-selected={active}
               data-testid={`heatmap-domain-${tab.value}`}
               onClick={() => setDomainFilter(tab.value)}
-              className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
+              className={`px-3 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer ${
                 active
-                  ? "bg-amber-500/20 border-amber-400/60 text-amber-200"
-                  : "bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200"
+                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                  : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
               {tab.label}
@@ -156,16 +169,16 @@ export function ConceptHeatmap({ cells }: ConceptHeatmapProps) {
       </div>
 
       <div className="overflow-x-auto">
-        <table className="w-full border-separate border-spacing-1.5 text-xs">
+        <table className="w-full border-separate border-spacing-2 text-xs">
           <thead>
             <tr>
-              <th className="text-left text-[11px] font-mono text-slate-400 px-2 py-1">
-                语言 / 深度
+              <th className="text-left text-xs font-medium text-[var(--text-tertiary)] px-2 py-1">
+                语种
               </th>
               {DEPTHS.map((depth) => (
                 <th
                   key={depth}
-                  className="text-center text-[11px] font-mono text-slate-300 px-2 py-1"
+                  className="text-center text-xs font-medium text-[var(--text-secondary)] px-2 py-1"
                 >
                   {DEPTH_LABEL[depth]}
                 </th>
@@ -175,7 +188,7 @@ export function ConceptHeatmap({ cells }: ConceptHeatmapProps) {
           <tbody>
             {LANGS.map((lang) => (
               <tr key={lang}>
-                <td className="font-mono text-slate-200 px-2 py-2 whitespace-nowrap bg-slate-900/60 rounded-lg border border-slate-800/80">
+                <td className="font-medium text-[var(--text-primary)] px-2 py-2.5 whitespace-nowrap">
                   {LANG_LABEL[lang]}
                 </td>
                 {DEPTHS.map((depth) => {
@@ -185,33 +198,43 @@ export function ConceptHeatmap({ cells }: ConceptHeatmapProps) {
                     byDomain: { finance: 0, politics: 0, ai: 0 },
                   };
                   const ratio = cell.total / Math.max(1, matrix.maxCount);
-                  const alpha =
-                    cell.total === 0
-                      ? 0.06
-                      : Number((0.14 + ratio * 0.54).toFixed(2));
+                  const tintPct = Math.round(12 + ratio * 28);
+                  const isSelected = selectedCellKey === key;
+                  const tooltip = `${LANG_LABEL[lang]} · ${DEPTH_LABEL[depth]}（金融 ${cell.byDomain.finance} · 政治 ${cell.byDomain.politics} · AI ${cell.byDomain.ai}）`;
+
                   return (
                     <td key={key} className="p-0">
-                      <div
+                      <button
+                        type="button"
                         data-testid={`heatmap-cell-${lang}-L${depth}`}
+                        title={tooltip}
+                        aria-label={tooltip}
+                        aria-pressed={isSelected}
+                        onClick={() =>
+                          setSelectedCellKey((prev) =>
+                            prev === key ? null : key
+                          )
+                        }
                         style={{
-                          backgroundColor: `rgba(56, 189, 248, ${alpha})`,
+                          backgroundColor:
+                            cell.total === 0
+                              ? "var(--bg-subtle)"
+                              : `color-mix(in srgb, var(--accent) ${tintPct}%, var(--bg-surface))`,
                         }}
-                        title={`${LANG_LABEL[lang]} ${DEPTH_LABEL[depth]} — 金融:${cell.byDomain.finance} 政治:${cell.byDomain.politics} AI:${cell.byDomain.ai}`}
-                        className={`rounded-lg border px-2.5 py-2 text-center transition-colors ${
+                        className={`w-full rounded-xl py-3 px-2 text-center transition-all cursor-pointer border ${
+                          isSelected
+                            ? "border-[var(--accent)]"
+                            : "border-[var(--border-subtle)]"
+                        } ${
                           cell.total > 0
-                            ? "border-sky-400/40 text-slate-100"
-                            : "border-slate-800/80 text-slate-500"
+                            ? "text-[var(--text-primary)]"
+                            : "text-[var(--text-tertiary)]"
                         }`}
                       >
-                        <div className="text-sm font-mono font-semibold">
+                        <span className="text-base font-semibold tabular-nums">
                           {cell.total}
-                        </div>
-                        <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-                          {domainFilter === "all"
-                            ? `F:${cell.byDomain.finance} P:${cell.byDomain.politics} A:${cell.byDomain.ai}`
-                            : domainFilter.toUpperCase()}
-                        </div>
-                      </div>
+                        </span>
+                      </button>
                     </td>
                   );
                 })}
@@ -220,6 +243,23 @@ export function ConceptHeatmap({ cells }: ConceptHeatmapProps) {
           </tbody>
         </table>
       </div>
+
+      {selectedDetail && (
+        <div
+          data-testid="heatmap-selected-detail"
+          className="rounded-xl bg-[var(--bg-subtle)] px-3.5 py-2 text-xs text-[var(--text-secondary)] flex flex-wrap items-center justify-between gap-2 tabular-nums"
+        >
+          <span className="font-medium text-[var(--text-primary)]">
+            {LANG_LABEL[selectedDetail.lang]} ·{" "}
+            {DEPTH_LABEL[selectedDetail.depth]}
+          </span>
+          <span>
+            金融 {selectedDetail.cell.byDomain.finance} · 政治{" "}
+            {selectedDetail.cell.byDomain.politics} · AI{" "}
+            {selectedDetail.cell.byDomain.ai}
+          </span>
+        </div>
+      )}
     </section>
   );
 }

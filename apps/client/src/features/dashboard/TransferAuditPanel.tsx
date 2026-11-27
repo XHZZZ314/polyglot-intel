@@ -12,9 +12,9 @@ export interface TransferAuditPanelProps {
 
 const LANGS: CoreLang[] = ["en", "ja", "de"];
 const LANG_NAMES: Record<CoreLang, string> = {
-  en: "EN 英语",
-  ja: "JA 日语",
-  de: "DE 德语",
+  en: "英语",
+  ja: "日语",
+  de: "德语",
 };
 
 function safeFinite(value: number, fallback = 0): number {
@@ -37,17 +37,17 @@ export function TransferAuditPanel({
   lexicalLedger,
 }: TransferAuditPanelProps) {
   const totalLemmas = Math.max(0, Math.round(safeFinite(audit.total_lemmas, 0)));
-  const tier3Mastered = Math.max(
+  const masteredCount = Math.max(
     0,
     Math.min(totalLemmas, Math.round(safeFinite(audit.tier3_mastered, 0)))
   );
   const masteryPct =
-    totalLemmas > 0 ? ((tier3Mastered / totalLemmas) * 100).toFixed(1) : "0.0";
-  const medianHalfLife = Math.max(
+    totalLemmas > 0 ? ((masteredCount / totalLemmas) * 100).toFixed(1) : "0.0";
+  const avgMemoryDays = Math.max(
     0,
     safeFinite(audit.median_half_life_days, 0)
   );
-  const leveragePct = Math.max(
+  const jaDeSharePct = Math.max(
     0,
     Math.min(100, safeFinite(audit.cross_lingual_leverage_pct, 0))
   );
@@ -55,12 +55,12 @@ export function TransferAuditPanel({
   const langBreakdown = useMemo(() => {
     const rows = LANGS.map((lang) => {
       const items = lexicalLedger.filter((row) => row.lang === lang);
-      const tier3 = items.filter((row) => row.scaffold_tier === 3).length;
-      const tier0to2 = items.length - tier3;
+      const mastered = items.filter((row) => row.scaffold_tier === 3).length;
+      const learning = items.length - mastered;
       const medianDays = computeMedian(
         items.map((row) => safeFinite(row.fsrs_stability, 0))
       );
-      const falseFriends = items.filter(
+      const confusableCount = items.filter(
         (row) =>
           typeof row.false_friend_note === "string" &&
           row.false_friend_note.trim().length > 0
@@ -69,10 +69,10 @@ export function TransferAuditPanel({
         key: lang,
         label: LANG_NAMES[lang],
         total: items.length,
-        tier0to2,
-        tier3,
+        learning,
+        mastered,
         medianDays,
-        falseFriends,
+        confusableCount,
       };
     });
 
@@ -83,10 +83,10 @@ export function TransferAuditPanel({
       key: "total",
       label: "合计",
       total: lexicalLedger.length,
-      tier0to2: rows.reduce((acc, r) => acc + r.tier0to2, 0),
-      tier3: rows.reduce((acc, r) => acc + r.tier3, 0),
+      learning: rows.reduce((acc, r) => acc + r.learning, 0),
+      mastered: rows.reduce((acc, r) => acc + r.mastered, 0),
       medianDays: allMedian,
-      falseFriends: rows.reduce((acc, r) => acc + r.falseFriends, 0),
+      confusableCount: rows.reduce((acc, r) => acc + r.confusableCount, 0),
     };
 
     return { rows, totalRow };
@@ -95,128 +95,132 @@ export function TransferAuditPanel({
   return (
     <section
       data-testid="transfer-audit-panel"
-      className="terminal-panel rounded-xl p-4 flex flex-col gap-3"
+      className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-xs)] flex flex-col gap-4"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <p className="text-[11px] font-mono uppercase tracking-wider text-violet-400">
-            TRANSFER &amp; FSRS AUDIT · 跨语正迁移与半衰期审计
-          </p>
-          <h3 className="text-sm font-semibold text-slate-100">
-            FSRS-6 语料稳定性资产表与撤拐达成率
+          <h3 className="text-base font-semibold text-[var(--text-primary)]">
+            词汇掌握情况
           </h3>
+          <p className="text-xs text-[var(--text-tertiary)] mt-0.5">
+            各语种词汇学习进度与记忆时长
+          </p>
         </div>
-        <span className="text-xs font-mono px-2 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/30">
-          Tier 3 撤拐率 {masteryPct}%
+        <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] tabular-nums">
+          掌握率 {masteryPct}%
         </span>
       </div>
 
+      {/* Minimalist Summary Row */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-        <div className="rounded-lg bg-slate-900/70 border border-slate-800 p-2.5">
-          <p className="text-[10px] font-mono uppercase text-slate-400">
-            词库资产总计
-          </p>
+        <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2.5">
+          <p className="text-[11px] text-[var(--text-tertiary)]">生词总数</p>
           <p
             data-testid="audit-total-lemmas"
-            className="text-lg font-mono font-semibold text-slate-100 mt-0.5"
+            className="text-base font-semibold text-[var(--text-primary)] mt-0.5 tabular-nums"
           >
             {totalLemmas}
           </p>
         </div>
-        <div className="rounded-lg bg-slate-900/70 border border-slate-800 p-2.5">
-          <p className="text-[10px] font-mono uppercase text-slate-400">
-            Tier 3 已撤拐
-          </p>
+        <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2.5">
+          <p className="text-[11px] text-[var(--text-tertiary)]">已掌握</p>
           <p
             data-testid="audit-tier3-mastered"
-            className="text-lg font-mono font-semibold text-emerald-300 mt-0.5"
+            className="text-base font-semibold text-[var(--success)] mt-0.5 tabular-nums"
           >
-            {tier3Mastered}{" "}
-            <span className="text-xs text-slate-400">({masteryPct}%)</span>
+            {masteredCount}{" "}
+            <span className="text-xs font-normal text-[var(--text-tertiary)]">
+              ({masteryPct}%)
+            </span>
           </p>
         </div>
-        <div className="rounded-lg bg-slate-900/70 border border-slate-800 p-2.5">
-          <p className="text-[10px] font-mono uppercase text-slate-400">
-            中位半衰期
+        <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2.5">
+          <p className="text-[11px] text-[var(--text-tertiary)]">
+            平均记忆天数
           </p>
           <p
             data-testid="audit-median-halflife"
-            className="text-lg font-mono font-semibold text-sky-300 mt-0.5"
+            className="text-base font-semibold text-[var(--accent)] mt-0.5 tabular-nums"
           >
-            {medianHalfLife.toFixed(1)} 天
+            {avgMemoryDays.toFixed(1)} 天
           </p>
         </div>
-        <div className="rounded-lg bg-slate-900/70 border border-slate-800 p-2.5">
-          <p className="text-[10px] font-mono uppercase text-slate-400">
-            跨语免背杠杆
-          </p>
+        <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2.5">
+          <p className="text-[11px] text-[var(--text-tertiary)]">日德语占比</p>
           <p
             data-testid="audit-leverage-pct"
-            className="text-lg font-mono font-semibold text-amber-300 mt-0.5"
+            className="text-base font-semibold text-[var(--text-primary)] mt-0.5 tabular-nums"
           >
-            {leveragePct.toFixed(1)}%
+            {jaDeSharePct.toFixed(1)}%
           </p>
         </div>
       </div>
 
+      {/* Language Breakdown Table */}
       <div className="overflow-x-auto">
-        <table className="w-full text-xs border-collapse">
+        <table className="w-full text-xs border-collapse tabular-nums">
           <thead>
-            <tr className="border-b border-slate-800 text-[11px] font-mono text-slate-400">
-              <th className="text-left py-1.5 px-2">语言</th>
-              <th className="text-right py-1.5 px-2">词条总数</th>
-              <th className="text-right py-1.5 px-2">Tier 0–2</th>
-              <th className="text-right py-1.5 px-2">Tier 3</th>
-              <th className="text-right py-1.5 px-2">中位半衰期 (d)</th>
-              <th className="text-right py-1.5 px-2">假朋友警示</th>
+            <tr className="border-b border-[var(--border-subtle)] text-[var(--text-tertiary)]">
+              <th className="text-left font-medium py-2 px-2">语种</th>
+              <th className="text-right font-medium py-2 px-2">总数</th>
+              <th className="text-right font-medium py-2 px-2">学习中</th>
+              <th className="text-right font-medium py-2 px-2">已掌握</th>
+              <th className="text-right font-medium py-2 px-2">记忆天数</th>
+              <th className="text-right font-medium py-2 px-2">易混词</th>
             </tr>
           </thead>
-          <tbody className="font-mono">
+          <tbody>
             {langBreakdown.rows.map((row) => (
               <tr
                 key={row.key}
                 data-testid={`audit-row-${row.key}`}
-                className="border-b border-slate-800/60 text-slate-200"
+                className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]"
               >
-                <td className="py-1.5 px-2 font-sans text-slate-200">
+                <td className="py-2.5 px-2 font-medium text-[var(--text-primary)]">
                   {row.label}
                 </td>
-                <td className="py-1.5 px-2 text-right">{row.total}</td>
-                <td className="py-1.5 px-2 text-right text-amber-300">
-                  {row.tier0to2}
+                <td className="py-2.5 px-2 text-right">{row.total}</td>
+                <td className="py-2.5 px-2 text-right text-[var(--highlight-ink)]">
+                  {row.learning}
                 </td>
-                <td className="py-1.5 px-2 text-right text-emerald-300">
-                  {row.tier3}
+                <td className="py-2.5 px-2 text-right text-[var(--success)]">
+                  {row.mastered}
                 </td>
-                <td className="py-1.5 px-2 text-right text-sky-300">
+                <td className="py-2.5 px-2 text-right text-[var(--accent)]">
                   {row.medianDays.toFixed(1)}
                 </td>
-                <td className="py-1.5 px-2 text-right text-rose-300">
-                  {row.falseFriends}
+                <td
+                  className={`py-2.5 px-2 text-right ${
+                    row.confusableCount > 0
+                      ? "text-[var(--danger)]"
+                      : "text-[var(--text-tertiary)]"
+                  }`}
+                >
+                  {row.confusableCount}
                 </td>
               </tr>
             ))}
             <tr
               data-testid="audit-row-total"
-              className="bg-slate-900/60 text-slate-100 font-semibold"
+              className="bg-[var(--bg-subtle)]/70 text-[var(--text-primary)] font-semibold"
             >
-              <td className="py-1.5 px-2 font-sans">
+              <td className="py-2.5 px-2 rounded-l-lg">
                 {langBreakdown.totalRow.label}
               </td>
-              <td className="py-1.5 px-2 text-right">
+              <td className="py-2.5 px-2 text-right">
                 {langBreakdown.totalRow.total}
               </td>
-              <td className="py-1.5 px-2 text-right text-amber-300">
-                {langBreakdown.totalRow.tier0to2}
+              <td className="py-2.5 px-2 text-right text-[var(--highlight-ink)]">
+                {langBreakdown.totalRow.learning}
               </td>
-              <td className="py-1.5 px-2 text-right text-emerald-300">
-                {langBreakdown.totalRow.tier3}
+              <td className="py-2.5 px-2 text-right text-[var(--success)]">
+                {langBreakdown.totalRow.mastered}
               </td>
-              <td className="py-1.5 px-2 text-right text-sky-300">
+              <td className="py-2.5 px-2 text-right text-[var(--accent)]">
                 {langBreakdown.totalRow.medianDays.toFixed(1)}
               </td>
-              <td className="py-1.5 px-2 text-right text-rose-300">
-                {langBreakdown.totalRow.falseFriends}
+              <td className="py-2.5 px-2 text-right rounded-r-lg text-[var(--danger)]">
+                {langBreakdown.totalRow.confusableCount}
               </td>
             </tr>
           </tbody>

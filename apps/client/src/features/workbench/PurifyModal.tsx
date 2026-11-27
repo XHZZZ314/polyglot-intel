@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowRight, Gem, X } from "lucide-react";
+import { ArrowRight, BookmarkPlus, CheckCircle2, X } from "lucide-react";
 import type {
   Domain,
   DossierPurifyRequest,
@@ -26,6 +26,9 @@ export interface PurifyModalProps {
   onGoToDossiers: () => void;
 }
 
+const INPUT_CLASS =
+  "w-full rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none transition-colors";
+
 export function PurifyModal({
   isOpen,
   articleId,
@@ -44,7 +47,6 @@ export function PurifyModal({
     dossiers.find((d) => d.domain === domain)?.id ?? dossiers[0]?.id ?? ""
   );
   const [newTitle, setNewTitle] = useState("");
-  const [newSlug, setNewSlug] = useState("");
   const [anchor, setAnchor] = useState(paragraphAnchor);
   const [coreClaim, setCoreClaim] = useState(initialDraft.coreClaim);
   const [dominoesText, setDominoesText] = useState(
@@ -61,6 +63,7 @@ export function PurifyModal({
   const [result, setResult] = useState<DossierPurifyResponse | null>(null);
   const prevOpenRef = useRef(false);
 
+  // Initialize form fields ONLY on closed -> open transition to preserve user edits across store updates
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = isOpen;
@@ -75,10 +78,18 @@ export function PurifyModal({
     const matching = dossiers.find((d) => d.domain === domain) ?? dossiers[0];
     setSelectedDossierId(matching?.id ?? "");
     setNewTitle("");
-    setNewSlug("");
     setResult(null);
     setErrorMsg(null);
   }, [isOpen, paragraphAnchor, domain, dossiers, initialDraft]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -86,7 +97,7 @@ export function PurifyModal({
     e.preventDefault();
     const claim = coreClaim.trim();
     if (!claim) {
-      setErrorMsg("请填写核心因果断言 (core_claim)。");
+      setErrorMsg("请填写核心观点。");
       return;
     }
     setErrorMsg(null);
@@ -110,9 +121,7 @@ export function PurifyModal({
       const res = await onPurify({
         article_id: articleId,
         paragraph_anchor: anchor.trim() || "p1",
-        dossier_slug: chosenExisting
-          ? chosenExisting.slug
-          : newSlug.trim() || undefined,
+        dossier_slug: chosenExisting ? chosenExisting.slug : undefined,
         dossier_title: chosenExisting
           ? chosenExisting.title
           : newTitle.trim() || undefined,
@@ -126,7 +135,7 @@ export function PurifyModal({
       });
       setResult(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "提纯入库失败");
+      setErrorMsg(err instanceof Error ? err.message : "保存笔记失败，请稍后重试。");
     } finally {
       setIsSubmitting(false);
     }
@@ -136,211 +145,226 @@ export function PurifyModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="一键提纯入库 Dossier"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4"
+      aria-label="保存为笔记卡片"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] backdrop-blur-[2px] p-4"
     >
-      <div className="terminal-panel w-full max-w-xl rounded-xl p-4 shadow-2xl border border-amber-500/40 flex flex-col gap-3 max-h-[90vh] overflow-y-auto">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-[540px] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-md)] overflow-hidden flex flex-col max-h-[90vh]"
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border-subtle)]">
           <div className="flex items-center gap-2">
-            <Gem className="w-4 h-4 text-amber-400" />
-            <h3 className="text-sm font-semibold text-slate-100">
-              💎 一键提纯入库 · Dossier 论点卡
+            <BookmarkPlus className="w-4 h-4 text-[var(--accent)]" />
+            <h3 className="text-base font-semibold text-[var(--text-primary)]">
+              保存为笔记卡片
             </h3>
-            <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-800 text-amber-300">
+            <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
               {DOMAIN_LABELS[domain]}
             </span>
           </div>
           <button
             type="button"
-            aria-label="关闭提纯弹窗"
+            aria-label="关闭笔记弹窗"
             onClick={onClose}
-            className="text-slate-400 hover:text-slate-200 p-1"
+            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {result ? (
-          <div className="flex flex-col gap-3 py-2">
-            <div className="rounded-md border border-emerald-500/50 bg-emerald-500/10 p-3 text-xs text-emerald-200 space-y-1">
-              <div className="font-semibold text-sm">
-                已提纯并写入卷宗：{result.dossier.title}
+        {/* Body */}
+        <div className="p-5 overflow-y-auto">
+          {result ? (
+            <div className="flex flex-col gap-5 py-2">
+              <div className="rounded-xl border border-[var(--success-border)] bg-[var(--success-soft)] p-4 space-y-1.5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[var(--success)]">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>已保存到专题：{result.dossier.title}</span>
+                </div>
+                <p className="text-sm text-[var(--text-primary)] leading-relaxed">
+                  {result.thesis_card.core_claim}
+                </p>
               </div>
-              <div>
-                论点卡：{result.thesis_card.core_claim}（锚点 #
-                {result.thesis_card.paragraph_anchor}）
+              <div className="flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-xl text-sm font-medium bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] text-[var(--text-primary)] transition-colors"
+                >
+                  继续阅读
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onGoToDossiers();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-medium bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white transition-colors"
+                >
+                  <span>查看笔记</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
               </div>
             </div>
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-3 py-1.5 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600"
-              >
-                留在工作台
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onGoToDossiers();
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs bg-amber-600 hover:bg-amber-500 text-white font-medium"
-              >
-                <span>前往 Dossiers 卷宗</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        ) : (
-          <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-2.5">
-            <div className="flex items-center gap-3 text-xs">
-              <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
-                <input
-                  type="radio"
-                  name="dossierMode"
-                  checked={targetMode === "existing"}
-                  onChange={() => setTargetMode("existing")}
-                  disabled={dossiers.length === 0}
-                />
-                <span>归入现有母题卷宗</span>
-              </label>
-              <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
-                <input
-                  type="radio"
-                  name="dossierMode"
-                  checked={targetMode === "new"}
-                  onChange={() => setTargetMode("new")}
-                />
-                <span>新建母题卷宗</span>
-              </label>
-            </div>
+          ) : (
+            <form
+              onSubmit={(e) => void handleSubmit(e)}
+              className="flex flex-col gap-4"
+            >
+              {/* Topic Destination */}
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-4 text-sm">
+                  <label className="inline-flex items-center gap-2 text-[var(--text-primary)] cursor-pointer">
+                    <input
+                      type="radio"
+                      name="dossierMode"
+                      checked={targetMode === "existing"}
+                      onChange={() => setTargetMode("existing")}
+                      disabled={dossiers.length === 0}
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>添加到已有专题</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-[var(--text-primary)] cursor-pointer">
+                    <input
+                      type="radio"
+                      name="dossierMode"
+                      checked={targetMode === "new"}
+                      onChange={() => setTargetMode("new")}
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>新建专题</span>
+                  </label>
+                </div>
 
-            {targetMode === "existing" && dossiers.length > 0 ? (
-              <select
-                aria-label="选择目标卷宗"
-                value={selectedDossierId}
-                onChange={(e) => setSelectedDossierId(e.target.value)}
-                className="w-full rounded bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100"
-              >
-                {dossiers.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    [{DOMAIN_LABELS[d.domain]}] {d.title} ({d.slug})
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input
-                  type="text"
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder="新卷宗名称（如：日银利率转向与全球套息）"
-                  aria-label="新卷宗标题"
-                  className="rounded bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100"
-                />
-                <input
-                  type="text"
-                  value={newSlug}
-                  onChange={(e) => setNewSlug(e.target.value)}
-                  placeholder="卷宗 Slug（如：boj-carry-trade）"
-                  aria-label="新卷宗 Slug"
-                  className="rounded bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 font-mono"
+                {targetMode === "existing" && dossiers.length > 0 ? (
+                  <select
+                    aria-label="选择目标专题"
+                    value={selectedDossierId}
+                    onChange={(e) => setSelectedDossierId(e.target.value)}
+                    className={INPUT_CLASS}
+                  >
+                    {dossiers.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        [{DOMAIN_LABELS[d.domain]}] {d.title}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={newTitle}
+                    onChange={(e) => setNewTitle(e.target.value)}
+                    placeholder="输入专题名称，例如：美联储利率与流动性"
+                    aria-label="新专题标题"
+                    className={INPUT_CLASS}
+                  />
+                )}
+              </div>
+
+              {/* Core Claim & Source Paragraph */}
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <div className="sm:col-span-3 space-y-1.5">
+                  <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                    核心观点
+                  </label>
+                  <input
+                    type="text"
+                    value={coreClaim}
+                    onChange={(e) => setCoreClaim(e.target.value)}
+                    aria-label="核心观点"
+                    placeholder="用一句话概括核心观点"
+                    className={INPUT_CLASS}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                    来源段落
+                  </label>
+                  <input
+                    type="text"
+                    value={anchor}
+                    onChange={(e) => setAnchor(e.target.value)}
+                    aria-label="来源段落"
+                    className={INPUT_CLASS}
+                  />
+                </div>
+              </div>
+
+              {/* Key Points */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                  逻辑要点（每行一条）
+                </label>
+                <textarea
+                  rows={3}
+                  value={dominoesText}
+                  onChange={(e) => setDominoesText(e.target.value)}
+                  aria-label="逻辑要点"
+                  className={`${INPUT_CLASS} resize-y`}
                 />
               </div>
-            )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <div className="sm:col-span-2">
-                <label className="block text-[11px] text-slate-400 mb-1">
-                  核心因果断言 (Core Claim)
+              {/* Counter Argument */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                  反方观点 / 局限（可选）
+                </label>
+                <textarea
+                  rows={2}
+                  value={counterSteelman}
+                  onChange={(e) => setCounterSteelman(e.target.value)}
+                  aria-label="反方观点"
+                  placeholder="记录可能的反方看法或前提局限"
+                  className={`${INPUT_CLASS} resize-y`}
+                />
+              </div>
+
+              {/* Foreign Expressions */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                  重点外语表达（逗号分隔）
                 </label>
                 <input
                   type="text"
-                  value={coreClaim}
-                  onChange={(e) => setCoreClaim(e.target.value)}
-                  aria-label="核心因果断言"
-                  className="w-full rounded bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100"
+                  value={expressionsText}
+                  onChange={(e) => setExpressionsText(e.target.value)}
+                  aria-label="重点外语表达"
+                  className={INPUT_CLASS}
                 />
               </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">
-                  原文段落锚点
-                </label>
-                <input
-                  type="text"
-                  value={anchor}
-                  onChange={(e) => setAnchor(e.target.value)}
-                  aria-label="原文段落锚点"
-                  className="w-full rounded bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 font-mono"
-                />
+
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2 text-xs text-[var(--danger)]"
+                >
+                  {errorMsg}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--border-subtle)]">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-xl text-sm font-medium bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] text-[var(--text-secondary)] transition-colors"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-medium bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white transition-colors"
+                >
+                  <BookmarkPlus className="w-4 h-4" />
+                  {isSubmitting ? "正在保存..." : "保存笔记"}
+                </button>
               </div>
-            </div>
-
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">
-                因果骨牌链（每行一环）
-              </label>
-              <textarea
-                rows={3}
-                value={dominoesText}
-                onChange={(e) => setDominoesText(e.target.value)}
-                aria-label="因果骨牌链"
-                className="w-full rounded bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">
-                最强反方 Steelman / 隐含前提漏洞
-              </label>
-              <textarea
-                rows={2}
-                value={counterSteelman}
-                onChange={(e) => setCounterSteelman(e.target.value)}
-                aria-label="最强反方 Steelman"
-                className="w-full rounded bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">
-                绑定核心外语表达（英文逗号分隔）
-              </label>
-              <input
-                type="text"
-                value={expressionsText}
-                onChange={(e) => setExpressionsText(e.target.value)}
-                aria-label="核心外语表达"
-                className="w-full rounded bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100"
-              />
-            </div>
-
-            {errorMsg && (
-              <div className="rounded border border-rose-500/50 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300">
-                {errorMsg}
-              </div>
-            )}
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-3 py-1.5 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={isSubmitting}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-xs bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-semibold"
-              >
-                <Gem className="w-3.5 h-3.5" />
-                {isSubmitting ? "正在提纯入库..." : "确认提纯入库"}
-              </button>
-            </div>
-          </form>
-        )}
+            </form>
+          )}
+        </div>
       </div>
     </div>
   );

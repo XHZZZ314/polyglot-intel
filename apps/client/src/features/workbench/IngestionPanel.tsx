@@ -1,8 +1,13 @@
-import { useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
+import {
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type FormEvent,
+} from "react";
 import {
   Bookmark,
   ChevronDown,
-  ChevronUp,
+  ChevronRight,
   Copy,
   FileText,
   Link2,
@@ -29,6 +34,10 @@ export interface IngestionPanelProps {
     file: File | Blob,
     meta?: IngestPdfMeta
   ) => Promise<{ article: StudyArticleRow; bundle: StudyBundle }>;
+  onSuccess?: (result: {
+    article: StudyArticleRow;
+    bundle: StudyBundle;
+  }) => void;
 }
 
 type IngestTab = "url" | "bookmarklet" | "pdf";
@@ -43,32 +52,39 @@ function isPdfFile(file: File): boolean {
   );
 }
 
+const INPUT_CLASS =
+  "w-full rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none transition-colors";
+
+const SELECT_CLASS =
+  "rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none transition-colors";
+
 export function IngestionPanel({
   onIngestUrl,
   onIngestBookmarklet,
   onIngestPdf,
+  onSuccess,
 }: IngestionPanelProps) {
-  const [isExpanded, setIsExpanded] = useState(true);
   const [activeTab, setActiveTab] = useState<IngestTab>("url");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  // URL form
+  // URL tab state
   const [urlInput, setUrlInput] = useState("");
   const [urlTitle, setUrlTitle] = useState("");
   const [urlDomain, setUrlDomain] = useState<Domain>("finance");
   const [urlLang, setUrlLang] = useState<CoreLang>("en");
 
-  // Bookmarklet form
+  // Paste / Bookmarklet tab state
   const [bmUrl, setBmUrl] = useState("");
   const [bmTitle, setBmTitle] = useState("");
   const [bmContent, setBmContent] = useState("");
   const [bmDomain, setBmDomain] = useState<Domain>("finance");
   const [bmLang, setBmLang] = useState<CoreLang>("en");
+  const [showSnippet, setShowSnippet] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
-  // PDF form
+  // PDF tab state
   const [pdfTitle, setPdfTitle] = useState("");
   const [pdfDomain, setPdfDomain] = useState<Domain>("ai");
   const [isDragActive, setIsDragActive] = useState(false);
@@ -77,7 +93,7 @@ export function IngestionPanel({
     e.preventDefault();
     const trimmed = urlInput.trim();
     if (!trimmed) {
-      setErrorMsg("请输入有效的外刊或研报 URL。");
+      setErrorMsg("请输入有效的文章网页链接。");
       return;
     }
     setErrorMsg(null);
@@ -91,11 +107,12 @@ export function IngestionPanel({
         lang: urlLang,
         is_pinned: true,
       });
-      setSuccessMsg(`已投喂并置顶：${res.article.title}`);
+      setSuccessMsg(`已导入文章：${res.article.title}`);
       setUrlInput("");
       setUrlTitle("");
+      onSuccess?.(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "URL 投喂失败");
+      setErrorMsg(err instanceof Error ? err.message : "链接导入失败，请稍后重试。");
     } finally {
       setIsSubmitting(false);
     }
@@ -105,7 +122,7 @@ export function IngestionPanel({
     e.preventDefault();
     const trimmedUrl = bmUrl.trim();
     if (!trimmedUrl) {
-      setErrorMsg("请输入剪藏来源 URL。");
+      setErrorMsg("请输入原文网页链接。");
       return;
     }
     setErrorMsg(null);
@@ -119,12 +136,13 @@ export function IngestionPanel({
         domain: bmDomain,
         lang: bmLang,
       });
-      setSuccessMsg(`已接收书签剪藏：${res.article.title}`);
+      setSuccessMsg(`已导入正文：${res.article.title}`);
       setBmUrl("");
       setBmTitle("");
       setBmContent("");
+      onSuccess?.(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "书签剪藏投喂失败");
+      setErrorMsg(err instanceof Error ? err.message : "正文导入失败，请稍后重试。");
     } finally {
       setIsSubmitting(false);
     }
@@ -145,10 +163,11 @@ export function IngestionPanel({
         domain: pdfDomain,
         title: pdfTitle.trim() || file.name,
       });
-      setSuccessMsg(`已解析置顶 PDF：${res.article.title}`);
+      setSuccessMsg(`已导入 PDF：${res.article.title}`);
       setPdfTitle("");
+      onSuccess?.(res);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "PDF 上传解析失败");
+      setErrorMsg(err instanceof Error ? err.message : "PDF 上传解析失败，请稍后重试。");
     } finally {
       setIsSubmitting(false);
     }
@@ -181,284 +200,346 @@ export function IngestionPanel({
 
   return (
     <section
-      className="terminal-panel rounded-lg p-3 flex flex-col gap-2.5"
-      aria-label="情报投喂面板"
+      className="flex flex-col gap-4"
+      aria-label="导入文章表单"
     >
-      <button
-        type="button"
-        onClick={() => setIsExpanded((v) => !v)}
-        className="flex items-center justify-between w-full text-left"
+      {/* 3-Tab Segmented Control */}
+      <div
+        className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]"
+        role="tablist"
+        aria-label="导入方式"
       >
-        <div className="flex items-center gap-2">
-          <Upload className="w-4 h-4 text-sky-400" />
-          <h2 className="text-sm font-semibold text-slate-100">投喂新情报</h2>
-        </div>
-        {isExpanded ? (
-          <ChevronUp className="w-4 h-4 text-slate-400" />
-        ) : (
-          <ChevronDown className="w-4 h-4 text-slate-400" />
-        )}
-      </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "url"}
+          onClick={() => {
+            setActiveTab("url");
+            setErrorMsg(null);
+          }}
+          className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-[13px] font-medium transition-all ${
+            activeTab === "url"
+              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          <Link2 className="w-3.5 h-3.5" />
+          网页链接
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "bookmarklet"}
+          onClick={() => {
+            setActiveTab("bookmarklet");
+            setErrorMsg(null);
+          }}
+          className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-[13px] font-medium transition-all ${
+            activeTab === "bookmarklet"
+              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          <Bookmark className="w-3.5 h-3.5" />
+          粘贴正文
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "pdf"}
+          onClick={() => {
+            setActiveTab("pdf");
+            setErrorMsg(null);
+          }}
+          className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-[13px] font-medium transition-all ${
+            activeTab === "pdf"
+              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          <FileText className="w-3.5 h-3.5" />
+          上传 PDF
+        </button>
+      </div>
 
-      {isExpanded && (
-        <>
-          <div className="grid grid-cols-3 gap-1" role="tablist" aria-label="投喂通道">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "url"}
-              onClick={() => {
-                setActiveTab("url");
-                setErrorMsg(null);
-              }}
-              className={`inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded text-xs border transition-colors ${
-                activeTab === "url"
-                  ? "bg-sky-500/20 text-sky-300 border-sky-500/50"
-                  : "bg-slate-900/60 text-slate-400 border-slate-700/60 hover:text-slate-200"
-              }`}
-            >
-              <Link2 className="w-3.5 h-3.5" />
-              URL 投喂
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "bookmarklet"}
-              onClick={() => {
-                setActiveTab("bookmarklet");
-                setErrorMsg(null);
-              }}
-              className={`inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded text-xs border transition-colors ${
-                activeTab === "bookmarklet"
-                  ? "bg-sky-500/20 text-sky-300 border-sky-500/50"
-                  : "bg-slate-900/60 text-slate-400 border-slate-700/60 hover:text-slate-200"
-              }`}
-            >
-              <Bookmark className="w-3.5 h-3.5" />
-              书签剪藏
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "pdf"}
-              onClick={() => {
-                setActiveTab("pdf");
-                setErrorMsg(null);
-              }}
-              className={`inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded text-xs border transition-colors ${
-                activeTab === "pdf"
-                  ? "bg-sky-500/20 text-sky-300 border-sky-500/50"
-                  : "bg-slate-900/60 text-slate-400 border-slate-700/60 hover:text-slate-200"
-              }`}
-            >
-              <FileText className="w-3.5 h-3.5" />
-              PDF 拖拽
-            </button>
+      {/* Tab 1: URL Import */}
+      {activeTab === "url" && (
+        <form onSubmit={handleUrlSubmit} className="flex flex-col gap-3">
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-[var(--text-secondary)]">
+              文章链接
+            </label>
+            <input
+              type="url"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              placeholder="https://example.com/article"
+              aria-label="文章链接"
+              className={INPUT_CLASS}
+            />
           </div>
 
-          {activeTab === "url" && (
-            <form onSubmit={handleUrlSubmit} className="flex flex-col gap-2">
-              <input
-                type="url"
-                value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="https://example.com/article"
-                aria-label="情报文章 URL"
-                className="w-full rounded bg-slate-950/80 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-              />
-              <input
-                type="text"
-                value={urlTitle}
-                onChange={(e) => setUrlTitle(e.target.value)}
-                placeholder="可选标题（留空自动提取）"
-                aria-label="可选文章标题"
-                className="w-full rounded bg-slate-950/80 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-              />
-              <div className="grid grid-cols-2 gap-1.5">
-                <select
-                  aria-label="URL 领域"
-                  value={urlDomain}
-                  onChange={(e) => setUrlDomain(e.target.value as Domain)}
-                  className="rounded bg-slate-950/80 border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
-                >
-                  <option value="finance">金融经济</option>
-                  <option value="politics">社会政治</option>
-                  <option value="ai">AI 发展</option>
-                </select>
-                <select
-                  aria-label="URL 语种"
-                  value={urlLang}
-                  onChange={(e) => setUrlLang(e.target.value as CoreLang)}
-                  className="rounded bg-slate-950/80 border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
-                >
-                  <option value="en">英语 (EN)</option>
-                  <option value="ja">日语 (JA)</option>
-                  <option value="de">德语 (DE)</option>
-                </select>
-              </div>
-              <button
-                type="submit"
-                disabled={isSubmitting}
-                className="w-full rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-50 py-1.5 text-xs font-medium text-white transition-colors"
-              >
-                {isSubmitting ? "正在投喂解析..." : "投喂并置顶精读"}
-              </button>
-            </form>
-          )}
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-[var(--text-secondary)]">
+              文章标题（可选）
+            </label>
+            <input
+              type="text"
+              value={urlTitle}
+              onChange={(e) => setUrlTitle(e.target.value)}
+              placeholder="留空将自动识别标题"
+              aria-label="文章标题（可选）"
+              className={INPUT_CLASS}
+            />
+          </div>
 
-          {activeTab === "bookmarklet" && (
-            <form
-              onSubmit={handleBookmarkletSubmit}
-              className="flex flex-col gap-2"
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                分类
+              </label>
+              <select
+                aria-label="文章领域"
+                value={urlDomain}
+                onChange={(e) => setUrlDomain(e.target.value as Domain)}
+                className={`w-full ${SELECT_CLASS}`}
+              >
+                <option value="finance">金融经济</option>
+                <option value="politics">社会政治</option>
+                <option value="ai">AI 发展</option>
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                语种
+              </label>
+              <select
+                aria-label="文章语种"
+                value={urlLang}
+                onChange={(e) => setUrlLang(e.target.value as CoreLang)}
+                className={`w-full ${SELECT_CLASS}`}
+              >
+                <option value="en">英语</option>
+                <option value="ja">日语</option>
+                <option value="de">德语</option>
+              </select>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={isSubmitting}
+            className="mt-1 w-full rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 py-2.5 text-sm font-medium text-white transition-colors cursor-pointer"
+          >
+            {isSubmitting ? "正在导入..." : "导入并阅读"}
+          </button>
+        </form>
+      )}
+
+      {/* Tab 2: Paste Content / Bookmarklet */}
+      {activeTab === "bookmarklet" && (
+        <form
+          onSubmit={handleBookmarkletSubmit}
+          className="flex flex-col gap-3"
+        >
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-[var(--text-secondary)]">
+              原文链接
+            </label>
+            <input
+              type="url"
+              value={bmUrl}
+              onChange={(e) => setBmUrl(e.target.value)}
+              placeholder="https://example.com/article"
+              aria-label="原文链接"
+              className={INPUT_CLASS}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-[var(--text-secondary)]">
+              文章标题（可选）
+            </label>
+            <input
+              type="text"
+              value={bmTitle}
+              onChange={(e) => setBmTitle(e.target.value)}
+              placeholder="输入文章标题"
+              aria-label="粘贴标题"
+              className={INPUT_CLASS}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-[var(--text-secondary)]">
+              正文内容（可选）
+            </label>
+            <textarea
+              rows={4}
+              value={bmContent}
+              onChange={(e) => setBmContent(e.target.value)}
+              placeholder="粘贴文章内容（可选）"
+              aria-label="粘贴正文内容"
+              className={`${INPUT_CLASS} resize-y`}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <select
+              aria-label="粘贴文章领域"
+              value={bmDomain}
+              onChange={(e) => setBmDomain(e.target.value as Domain)}
+              className={`w-full ${SELECT_CLASS}`}
             >
-              <div className="rounded bg-slate-950/90 border border-slate-800 p-2">
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <span className="text-[11px] text-slate-400">
-                    浏览器一键剪藏书签脚本
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopySnippet()}
-                    className="inline-flex items-center gap-1 text-[11px] text-sky-400 hover:text-sky-300"
-                  >
-                    <Copy className="w-3 h-3" />
-                    {copiedSnippet ? "已复制" : "复制脚本"}
-                  </button>
-                </div>
-                <code className="block text-[10px] font-mono text-slate-400 break-all line-clamp-2">
+              <option value="finance">金融经济</option>
+              <option value="politics">社会政治</option>
+              <option value="ai">AI 发展</option>
+            </select>
+            <select
+              aria-label="粘贴文章语种"
+              value={bmLang}
+              onChange={(e) => setBmLang(e.target.value as CoreLang)}
+              className={`w-full ${SELECT_CLASS}`}
+            >
+              <option value="en">英语</option>
+              <option value="ja">日语</option>
+              <option value="de">德语</option>
+            </select>
+          </div>
+
+          {/* Collapsible Browser Bookmarklet Script */}
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3 py-2">
+            <button
+              type="button"
+              onClick={() => setShowSnippet((v) => !v)}
+              className="flex items-center justify-between w-full text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              <span className="inline-flex items-center gap-1 font-medium">
+                {showSnippet ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                浏览器剪藏脚本
+              </span>
+              <span className="text-[11px] text-[var(--text-tertiary)]">
+                {showSnippet ? "收起" : "查看"}
+              </span>
+            </button>
+            {showSnippet && (
+              <div className="mt-2 pt-2 border-t border-[var(--border-subtle)] space-y-2">
+                <code
+                  style={{ fontFamily: "var(--font-mono)" }}
+                  className="block text-[11px] text-[var(--text-secondary)] break-all line-clamp-2"
+                >
                   {BOOKMARKLET_SNIPPET}
                 </code>
-              </div>
-
-              <input
-                type="url"
-                value={bmUrl}
-                onChange={(e) => setBmUrl(e.target.value)}
-                placeholder="剪藏原文链接 URL"
-                aria-label="剪藏原文 URL"
-                className="w-full rounded bg-slate-950/80 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-              />
-              <input
-                type="text"
-                value={bmTitle}
-                onChange={(e) => setBmTitle(e.target.value)}
-                placeholder="剪藏页面标题"
-                aria-label="剪藏标题"
-                className="w-full rounded bg-slate-950/80 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-              />
-              <textarea
-                rows={3}
-                value={bmContent}
-                onChange={(e) => setBmContent(e.target.value)}
-                placeholder="粘贴合法订阅页正文摘录（可选）"
-                aria-label="剪藏正文文本"
-                className="w-full rounded bg-slate-950/80 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-              />
-              <div className="grid grid-cols-2 gap-1.5">
-                <select
-                  aria-label="剪藏领域"
-                  value={bmDomain}
-                  onChange={(e) => setBmDomain(e.target.value as Domain)}
-                  className="rounded bg-slate-950/80 border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
+                <button
+                  type="button"
+                  onClick={() => void handleCopySnippet()}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:text-[var(--accent-hover)]"
                 >
-                  <option value="finance">金融经济</option>
-                  <option value="politics">社会政治</option>
-                  <option value="ai">AI 发展</option>
-                </select>
-                <select
-                  aria-label="剪藏语种"
-                  value={bmLang}
-                  onChange={(e) => setBmLang(e.target.value as CoreLang)}
-                  className="rounded bg-slate-950/80 border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
-                >
-                  <option value="en">英语 (EN)</option>
-                  <option value="ja">日语 (JA)</option>
-                  <option value="de">德语 (DE)</option>
-                </select>
+                  <Copy className="w-3.5 h-3.5" />
+                  {copiedSnippet ? "已复制" : "复制脚本"}
+                </button>
               </div>
-              <button
-                type="submit"
-                disabled={isSubmitting}
-                className="w-full rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-50 py-1.5 text-xs font-medium text-white transition-colors"
-              >
-                {isSubmitting ? "正在接收剪藏..." : "提交书签剪藏"}
-              </button>
-            </form>
-          )}
+            )}
+          </div>
 
-          {activeTab === "pdf" && (
-            <div className="flex flex-col gap-2">
+          <button
+            type="submit"
+            disabled={isSubmitting}
+            className="mt-1 w-full rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 py-2.5 text-sm font-medium text-white transition-colors cursor-pointer"
+          >
+            {isSubmitting ? "正在导入..." : "导入正文"}
+          </button>
+        </form>
+      )}
+
+      {/* Tab 3: Upload PDF */}
+      {activeTab === "pdf" && (
+        <div className="flex flex-col gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                文档标题（可选）
+              </label>
               <input
                 type="text"
                 value={pdfTitle}
                 onChange={(e) => setPdfTitle(e.target.value)}
-                placeholder="可选研报/论文标题"
+                placeholder="留空则使用文件名"
                 aria-label="PDF 标题"
-                className="w-full rounded bg-slate-950/80 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                className={INPUT_CLASS}
               />
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                分类
+              </label>
               <select
                 aria-label="PDF 领域"
                 value={pdfDomain}
                 onChange={(e) => setPdfDomain(e.target.value as Domain)}
-                className="rounded bg-slate-950/80 border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
+                className={`w-full ${SELECT_CLASS}`}
               >
                 <option value="ai">AI 发展</option>
                 <option value="finance">金融经济</option>
                 <option value="politics">社会政治</option>
               </select>
+            </div>
+          </div>
 
-              <div
-                data-testid="pdf-dropzone"
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setIsDragActive(true);
-                }}
-                onDragLeave={() => setIsDragActive(false)}
-                onDrop={(e) => void handlePdfDrop(e)}
-                className={`rounded-md border-2 border-dashed p-4 text-center transition-colors ${
-                  isDragActive
-                    ? "border-sky-400 bg-sky-500/15"
-                    : "border-slate-700 bg-slate-950/60 hover:border-slate-500"
-                }`}
-              >
-                <FileText className="w-6 h-6 text-sky-400 mx-auto mb-1.5" />
-                <p className="text-xs text-slate-300">
-                  将 .pdf 论文或机构研报拖入此处
-                </p>
-                <p className="text-[11px] text-slate-500 mt-0.5 mb-2">
-                  纯 CPU Docling 洗稿 · 图表与公式直觉提炼
-                </p>
-                <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs text-slate-200 cursor-pointer">
-                  <span>选择本地 PDF</span>
-                  <input
-                    type="file"
-                    accept=".pdf,application/pdf"
-                    aria-label="选择本地 PDF 文件"
-                    onChange={(e) => void handlePdfInputChange(e)}
-                    className="sr-only"
-                  />
-                </label>
-              </div>
-            </div>
-          )}
+          <div
+            data-testid="pdf-dropzone"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragActive(true);
+            }}
+            onDragLeave={() => setIsDragActive(false)}
+            onDrop={(e) => void handlePdfDrop(e)}
+            className={`rounded-2xl border-2 border-dashed px-5 py-7 text-center transition-colors ${
+              isDragActive
+                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                : "border-[var(--border-strong)] bg-[var(--bg-subtle)]/50 hover:border-[var(--accent)]/60"
+            }`}
+          >
+            <Upload className="w-6 h-6 text-[var(--accent)] mx-auto mb-2" />
+            <p className="text-sm font-medium text-[var(--text-primary)]">
+              将 PDF 论文或研报拖到此处
+            </p>
+            <p className="text-xs text-[var(--text-tertiary)] mt-1 mb-4">
+              支持提取正文、图表与公式
+            </p>
+            <label className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--bg-surface)] hover:bg-[var(--bg-muted)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-primary)] shadow-[var(--shadow-xs)] cursor-pointer transition-colors">
+              <span>选择本地 PDF</span>
+              <input
+                type="file"
+                accept=".pdf,application/pdf"
+                aria-label="选择本地 PDF 文件"
+                onChange={(e) => void handlePdfInputChange(e)}
+                className="sr-only"
+              />
+            </label>
+          </div>
+        </div>
+      )}
 
-          {errorMsg && (
-            <div
-              role="alert"
-              className="rounded border border-rose-500/50 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300"
-            >
-              {errorMsg}
-            </div>
-          )}
-          {successMsg && (
-            <div
-              role="status"
-              className="rounded border border-emerald-500/50 bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-300"
-            >
-              {successMsg}
-            </div>
-          )}
-        </>
+      {errorMsg && (
+        <div
+          role="alert"
+          className="rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs text-[var(--danger)]"
+        >
+          {errorMsg}
+        </div>
+      )}
+      {successMsg && (
+        <div
+          role="status"
+          className="rounded-xl border border-[var(--success-border)] bg-[var(--success-soft)] px-3.5 py-2.5 text-xs text-[var(--success)]"
+        >
+          {successMsg}
+        </div>
       )}
     </section>
   );

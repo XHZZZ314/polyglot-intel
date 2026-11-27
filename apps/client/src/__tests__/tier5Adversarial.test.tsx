@@ -369,8 +369,9 @@ describe("M6 Tier 5 Adversarial Regression Suite", () => {
         onLookupTarget={onLookupTarget}
       />
     );
-    const chipBtn = screen.getByRole("button", { name: /inflation.*T0/i });
+    const chipBtn = screen.getByTestId("target-word-p1-s1-inflation");
     expect(chipBtn).toBeInTheDocument();
+    expect(chipBtn).toHaveTextContent("inflation");
     act(() => {
       fireEvent.click(chipBtn);
     });
@@ -651,7 +652,8 @@ describe("M6 Tier 5 Adversarial Regression Suite", () => {
       activeBundle: bundle,
     });
 
-    render(<WorkbenchView />);
+    render(<WorkbenchView initialView="reader" />);
+    fireEvent.click(screen.getByRole("button", { name: "双语译文" }));
     const revealBtn = screen.getByTestId("glass-compare-p1-s1");
     await act(async () => {
       fireEvent.click(revealBtn);

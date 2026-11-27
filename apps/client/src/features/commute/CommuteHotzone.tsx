@@ -1,17 +1,49 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
-import { Flag, Mic, Square } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent,
+} from "react";
+import {
+  Flag,
+  Mic,
+  Pause,
+  Play,
+  RotateCcw,
+  RotateCw,
+  Square,
+  X,
+} from "lucide-react";
 import { useAppStore } from "@/store/useAppStore";
+import { formatTimeSec } from "./commuteLabels";
 
 export interface CommuteHotzoneProps {
   hidden?: boolean;
+  mode?: "standalone" | "audio-player";
+  bottomOffsetClass?: string;
+  onOpenReader?: () => void;
+  onClose?: () => void;
 }
 
-export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
+export function CommuteHotzone({
+  hidden = false,
+  mode = "standalone",
+  bottomOffsetClass = "bottom-3",
+  onOpenReader,
+  onClose,
+}: CommuteHotzoneProps = {}) {
+  const activeBundle = useAppStore((s) => s.activeBundle);
+  const articles = useAppStore((s) => s.articles);
   const audioState = useAppStore((s) => s.audioState);
   const isRecordingMemo = useAppStore((s) => s.isRecordingMemo);
   const flagMoment = useAppStore((s) => s.flagMoment);
   const startVoiceMemo = useAppStore((s) => s.startVoiceMemo);
   const stopVoiceMemoAndFlag = useAppStore((s) => s.stopVoiceMemoAndFlag);
+  const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
+  const pauseAudio = useAppStore((s) => s.pauseAudio);
+  const resumeAudio = useAppStore((s) => s.resumeAudio);
+  const seekAudio = useAppStore((s) => s.seekAudio);
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [countdownSec, setCountdownSec] = useState<number>(10);
@@ -19,11 +51,17 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
   const mountedRef = useRef(true);
   const pointerActiveRef = useRef(false);
   const ignoreNextClickRef = useRef(false);
-  const ignoreClickResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const ignoreClickResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
   const memoSessionIdRef = useRef(0);
-  const memoPhaseRef = useRef<"idle" | "starting" | "recording" | "stopping">("idle");
+  const memoPhaseRef = useRef<"idle" | "starting" | "recording" | "stopping">(
+    "idle"
+  );
   const cancelPendingStartRef = useRef(false);
-  const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
+    null
+  );
   const autoStopTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const finishRecordingMemoRef = useRef<() => Promise<void>>(async () => {});
 
@@ -77,7 +115,10 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
 
   useEffect(() => {
     mountedRef.current = true;
-    if (useAppStore.getState().isRecordingMemo && memoPhaseRef.current === "idle") {
+    if (
+      useAppStore.getState().isRecordingMemo &&
+      memoPhaseRef.current === "idle"
+    ) {
       memoPhaseRef.current = "recording";
     }
     return () => {
@@ -107,7 +148,7 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
   const handleOneTapFlag = async () => {
     const { articleId, paragraphId } = resolveContext();
     if (!articleId) {
-      setStatusMessage("当前无可插旗文章");
+      setStatusMessage("请先打开文章");
       return;
     }
     await flagMoment({
@@ -116,7 +157,7 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
       audioSec: audioState.positionSec,
       trackHint: "both",
     });
-    setStatusMessage(`已插旗 (${paragraphId} · ${Math.round(audioState.positionSec)}s)`);
+    setStatusMessage("已标记当前段落");
   };
 
   const finishRecordingMemo = useCallback(async () => {
@@ -124,7 +165,10 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
       cancelPendingStartRef.current = true;
       return;
     }
-    if (memoPhaseRef.current === "idle" && useAppStore.getState().isRecordingMemo) {
+    if (
+      memoPhaseRef.current === "idle" &&
+      useAppStore.getState().isRecordingMemo
+    ) {
       memoPhaseRef.current = "recording";
     }
     if (memoPhaseRef.current !== "recording") {
@@ -138,7 +182,7 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
       const { articleId, paragraphId } = resolveContext();
       if (!articleId) {
         if (mountedRef.current) {
-          setStatusMessage("当前无可插旗文章");
+          setStatusMessage("请先打开文章");
         }
         return;
       }
@@ -148,7 +192,7 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
         trackHint: "both",
       });
       if (mountedRef.current) {
-        setStatusMessage("10秒语音备忘已锚定入队列");
+        setStatusMessage("语音笔记已保存");
       }
     } finally {
       if (mountedRef.current) {
@@ -162,13 +206,13 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
   finishRecordingMemoRef.current = finishRecordingMemo;
 
   const beginRecordingMemo = useCallback(
-    async (mode: "hold" | "click") => {
+    async (triggerMode: "hold" | "click") => {
       const { articleId } = resolveContext();
       if (!articleId) {
         pointerActiveRef.current = false;
         memoPhaseRef.current = "idle";
         if (mountedRef.current) {
-          setStatusMessage("当前无可插旗文章");
+          setStatusMessage("请先打开文章");
         }
         return;
       }
@@ -206,7 +250,7 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
       const cancelledBeforeStart =
         !mountedRef.current ||
         cancelPendingStartRef.current ||
-        (mode === "hold" && !pointerActiveRef.current);
+        (triggerMode === "hold" && !pointerActiveRef.current);
 
       if (cancelledBeforeStart) {
         memoPhaseRef.current = "recording";
@@ -216,7 +260,7 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
 
       memoPhaseRef.current = "recording";
       if (mountedRef.current) {
-        setStatusMessage("正在录制语音备忘...");
+        setStatusMessage("正在录音...");
       }
       countdownIntervalRef.current = setInterval(() => {
         if (mountedRef.current) {
@@ -296,19 +340,212 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
     }
   };
 
+  // Audio player helpers for mode="audio-player"
+  const playingArticle =
+    articles.find((a) => a.id === audioState.articleId) ?? null;
+  const targetArticleId =
+    audioState.articleId ?? activeBundle?.articleId ?? articles[0]?.id ?? null;
+  const durationSec = Math.max(
+    1,
+    audioState.durationSec ||
+      activeBundle?.audioTrack?.durationSec ||
+      playingArticle?.audio_duration_sec ||
+      45
+  );
+  const currentPos = Math.min(durationSec, Math.max(0, audioState.positionSec));
+
+  const handlePrimaryPlayPause = () => {
+    if (audioState.articleId) {
+      if (audioState.isPlaying) {
+        void pauseAudio();
+      } else {
+        void resumeAudio();
+      }
+      return;
+    }
+    if (targetArticleId) {
+      const firstPid = activeBundle?.paragraphs[0]?.pid ?? "p1";
+      const startSec = activeBundle?.paragraphs[0]?.audioStartSec ?? 0;
+      void playArticleParagraph(targetArticleId, firstPid, startSec);
+    }
+  };
+
+  const handleCloseAudioPlayer = () => {
+    if (audioState.isPlaying) {
+      void pauseAudio();
+    }
+    onClose?.();
+  };
+
+  if (mode === "audio-player") {
+    return (
+      <div
+        hidden={hidden}
+        aria-hidden={hidden || undefined}
+        className={`fixed left-0 right-0 z-30 px-3 pointer-events-none ${bottomOffsetClass}${
+          hidden ? " hidden" : ""
+        }`}
+        style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
+        data-testid="commute-hotzone"
+      >
+        <div className="max-w-[680px] mx-auto space-y-1.5 pointer-events-auto">
+          {statusMessage && (
+            <div
+              className="mx-auto w-fit px-3 py-1 rounded-full bg-[var(--text-primary)] text-[var(--text-inverse)] text-xs shadow-[var(--shadow-sm)]"
+              data-testid="hotzone-feedback"
+            >
+              {statusMessage}
+            </div>
+          )}
+
+          <div
+            className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur shadow-[var(--shadow-sheet)] overflow-hidden"
+            data-testid="floating-audio-player"
+          >
+            {/* Slim top scrubber */}
+            <div className="px-3 pt-1.5">
+              <input
+                type="range"
+                min={0}
+                max={durationSec}
+                step={1}
+                value={Math.floor(currentPos)}
+                onChange={(e) => void seekAudio(Number(e.target.value))}
+                aria-label="音频进度条"
+                className="w-full h-1 accent-[var(--accent)] cursor-pointer block"
+              />
+            </div>
+
+            {/* 56px compact control bar */}
+            <div className="h-[52px] px-3 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void seekAudio(Math.max(0, currentPos - 10))}
+                  aria-label="后退10秒"
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handlePrimaryPlayPause}
+                  aria-label={audioState.isPlaying ? "暂停播放" : "开始播放"}
+                  data-testid="reader-play-pause-btn"
+                  className="w-9 h-9 rounded-full flex items-center justify-center bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white transition-colors cursor-pointer"
+                >
+                  {audioState.isPlaying ? (
+                    <Pause className="w-4 h-4" />
+                  ) : (
+                    <Play className="w-4 h-4 fill-current translate-x-[0.5px]" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    void seekAudio(Math.min(durationSec, currentPos + 10))
+                  }
+                  aria-label="前进10秒"
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <RotateCw className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="min-w-0 flex-1 flex items-center justify-center gap-2">
+                {onOpenReader ? (
+                  <button
+                    type="button"
+                    onClick={onOpenReader}
+                    className="text-xs text-[var(--text-secondary)] hover:text-[var(--accent)] truncate max-w-[160px] cursor-pointer"
+                  >
+                    正在播放 · 返回正文
+                  </button>
+                ) : (
+                  <span className="text-xs text-[var(--text-tertiary)] tabular-nums">
+                    {formatTimeSec(currentPos)} / {formatTimeSec(durationSec)}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleOneTapFlag()}
+                  data-testid="hotzone-flag-btn"
+                  aria-label="收藏标记"
+                  title="收藏此处"
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--highlight-ink)] hover:bg-[var(--highlight-bg)] transition-colors cursor-pointer"
+                >
+                  <Flag className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onPointerDown={handleMemoPointerDown}
+                  onPointerUp={handleMemoPointerUp}
+                  onPointerCancel={handleMemoPointerUp}
+                  onClick={handleMemoClick}
+                  data-testid="hotzone-memo-btn"
+                  aria-label={
+                    isRecordingMemo
+                      ? `松开结束 (${countdownSec}s)`
+                      : "语音笔记"
+                  }
+                  aria-pressed={isRecordingMemo}
+                  title="语音笔记"
+                  className={`h-9 rounded-full flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                    isRecordingMemo
+                      ? "px-2.5 bg-[var(--danger-soft)] text-[var(--danger)] border border-[var(--danger-border)]"
+                      : "w-9 text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                  }`}
+                >
+                  {isRecordingMemo ? (
+                    <>
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                      <span className="text-xs font-medium tabular-nums">
+                        {countdownSec}s
+                      </span>
+                    </>
+                  ) : (
+                    <Mic className="w-4 h-4" />
+                  )}
+                </button>
+
+                {onClose && (
+                  <button
+                    type="button"
+                    onClick={handleCloseAudioPlayer}
+                    aria-label="关闭播放器"
+                    className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       hidden={hidden}
       aria-hidden={hidden || undefined}
-      className={`fixed bottom-0 left-0 right-0 z-30 border-t border-slate-800 bg-slate-950/95 backdrop-blur px-3 py-2.5${
+      className={`fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur px-4 py-2.5 shadow-[var(--shadow-sheet)]${
         hidden ? " hidden" : ""
       }`}
+      style={{ paddingBottom: "calc(0.625rem + env(safe-area-inset-bottom))" }}
       data-testid="commute-hotzone"
     >
-      <div className="max-w-lg mx-auto space-y-1.5">
+      <div className="max-w-[680px] mx-auto space-y-1.5">
         {statusMessage && (
           <div
-            className="text-center text-[11px] font-mono text-sky-300"
+            className="text-center text-xs text-[var(--accent)]"
             data-testid="hotzone-feedback"
           >
             {statusMessage}
@@ -320,10 +557,10 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
             type="button"
             onClick={() => void handleOneTapFlag()}
             data-testid="hotzone-flag-btn"
-            className="flex items-center justify-center gap-1.5 py-3 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 active:scale-[0.98] border border-amber-400/50 text-amber-200 text-xs font-semibold transition-all"
+            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[var(--highlight-bg)] hover:opacity-90 border border-[var(--highlight-border)] text-[var(--highlight-ink)] text-xs font-medium transition-opacity cursor-pointer"
           >
             <Flag className="w-4 h-4 shrink-0" />
-            <span>🚩 1秒插旗</span>
+            <span>收藏标记</span>
           </button>
 
           <button
@@ -334,21 +571,21 @@ export function CommuteHotzone({ hidden = false }: CommuteHotzoneProps = {}) {
             onClick={handleMemoClick}
             data-testid="hotzone-memo-btn"
             aria-pressed={isRecordingMemo}
-            className={`flex items-center justify-center gap-1.5 py-3 px-3 rounded-xl border text-xs font-semibold transition-all active:scale-[0.98] ${
+            className={`flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
               isRecordingMemo
-                ? "bg-rose-500/30 border-rose-400 text-rose-100 animate-pulse"
-                : "bg-sky-500/20 hover:bg-sky-500/30 border-sky-400/50 text-sky-200"
+                ? "bg-[var(--danger-soft)] border-[var(--danger-border)] text-[var(--danger)]"
+                : "bg-[var(--accent-soft)] hover:opacity-90 border-[var(--accent-border)] text-[var(--accent)]"
             }`}
           >
             {isRecordingMemo ? (
               <>
-                <Square className="w-4 h-4 shrink-0" />
-                <span>松开/点击结束 ({countdownSec}s)</span>
+                <Square className="w-3.5 h-3.5 shrink-0 fill-current" />
+                <span>松开结束 ({countdownSec}s)</span>
               </>
             ) : (
               <>
                 <Mic className="w-4 h-4 shrink-0" />
-                <span>🎙️ 按住说10秒备忘</span>
+                <span>语音笔记</span>
               </>
             )}
           </button>

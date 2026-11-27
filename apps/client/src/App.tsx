@@ -1,38 +1,46 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  BarChart3,
+  BarChart2,
   BookMarked,
-  Columns3,
-  Monitor,
+  BookOpen,
+  Cloud,
+  CloudOff,
+  Layers,
+  Moon,
+  Plus,
   RefreshCw,
-  Smartphone,
+  Sun,
   UploadCloud,
-  Wifi,
-  WifiOff,
+  X,
 } from "lucide-react";
-import { CommuteView } from "@/features/commute";
+import { CommuteView, ReviewHub } from "@/features/commute";
 import { DashboardView } from "@/features/dashboard";
 import { DossiersView } from "@/features/dossiers";
-import { WorkbenchView } from "@/features/workbench";
+import { IngestionModal, WorkbenchView } from "@/features/workbench";
+import { useReadingPrefs } from "@/lib/theme";
 import {
   useAppStore,
   type DesktopTab,
   type ViewModeOverride,
 } from "@/store/useAppStore";
 
-const DESKTOP_TABS: Array<{
-  id: DesktopTab;
+export type AppTab = "read" | "review" | "notes" | "progress";
+
+const NAV_TABS: Array<{
+  id: AppTab;
   label: string;
-  Icon: typeof Columns3;
+  title: string;
+  Icon: typeof BookOpen;
 }> = [
-  { id: "workbench", label: "三栏研学台", Icon: Columns3 },
-  { id: "dossiers", label: "Dossiers 活卷宗", Icon: BookMarked },
-  { id: "dashboard", label: "彭博复利仪表盘", Icon: BarChart3 },
+  { id: "read", label: "阅读", title: "阅读", Icon: BookOpen },
+  { id: "review", label: "复习", title: "复习", Icon: Layers },
+  { id: "notes", label: "笔记", title: "笔记", Icon: BookMarked },
+  { id: "progress", label: "进度", title: "进度", Icon: BarChart2 },
 ];
 
 const VIEW_MODES: Array<{ id: ViewModeOverride; label: string }> = [
   { id: "auto", label: "自动" },
-  { id: "mobile", label: "手机" },
+  { id: "mobile", label: "移动" },
   { id: "desktop", label: "桌面" },
 ];
 
@@ -48,11 +56,24 @@ function detectNarrowViewport(): boolean {
   return mediaMatches || widthMatches;
 }
 
+function desktopTabToAppTab(tab: DesktopTab): AppTab {
+  switch (tab) {
+    case "dossiers":
+      return "notes";
+    case "dashboard":
+      return "progress";
+    case "workbench":
+    default:
+      return "read";
+  }
+}
+
 export default function App() {
   const viewModeOverride = useAppStore((s) => s.viewModeOverride);
   const setViewModeOverride = useAppStore((s) => s.setViewModeOverride);
   const desktopTab = useAppStore((s) => s.desktopTab);
   const setDesktopTab = useAppStore((s) => s.setDesktopTab);
+  const setCommuteSubView = useAppStore((s) => s.setCommuteSubView);
   const isOfflineSimulated = useAppStore((s) => s.isOfflineSimulated);
   const setOfflineSimulated = useAppStore((s) => s.setOfflineSimulated);
   const pendingOutboxCount = useAppStore((s) => s.pendingOutboxCount);
@@ -62,19 +83,35 @@ export default function App() {
   const refreshArticles = useAppStore((s) => s.refreshArticles);
   const initializeApp = useAppStore((s) => s.initializeApp);
 
+  const { prefs, setTheme, toggleTheme } = useReadingPrefs();
+
+  const [activeTab, setActiveTab] = useState<AppTab>(() =>
+    desktopTabToAppTab(desktopTab)
+  );
+  const [mobileInReader, setMobileInReader] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
     detectNarrowViewport()
   );
-  const [workbenchAnchor, setWorkbenchAnchor] = useState<{
-    articleId: string;
-    paragraphId: string;
-  } | null>(null);
   const [isFlushing, setIsFlushing] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+
+  const prevDesktopTabRef = useRef<DesktopTab>(desktopTab);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     void initializeApp();
   }, [initializeApp]);
+
+  // Keep unified tab in sync if a child feature calls store.setDesktopTab directly
+  useEffect(() => {
+    if (prevDesktopTabRef.current !== desktopTab) {
+      prevDesktopTabRef.current = desktopTab;
+      setActiveTab(desktopTabToAppTab(desktopTab));
+    }
+  }, [desktopTab]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -110,6 +147,32 @@ export default function App() {
     };
   }, []);
 
+  // Close Sync & Settings popover on Escape or outside click
+  useEffect(() => {
+    if (!syncPopoverOpen) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSyncPopoverOpen(false);
+      }
+    };
+
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (target.closest('[data-testid="sync-settings-btn"]')) return;
+      setSyncPopoverOpen(false);
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("mousedown", handlePointerDown);
+    };
+  }, [syncPopoverOpen]);
+
   const effectiveMode: "mobile" | "desktop" =
     viewModeOverride === "auto"
       ? isNarrowViewport
@@ -117,206 +180,494 @@ export default function App() {
         : "desktop"
       : viewModeOverride;
 
+  const handleSelectTab = useCallback(
+    (tab: AppTab) => {
+      setActiveTab(tab);
+      if (tab !== "read") {
+        setMobileInReader(false);
+      }
+      if (tab === "read") {
+        prevDesktopTabRef.current = "workbench";
+        setDesktopTab("workbench");
+      } else if (tab === "notes") {
+        prevDesktopTabRef.current = "dossiers";
+        setDesktopTab("dossiers");
+      } else if (tab === "progress") {
+        prevDesktopTabRef.current = "dashboard";
+        setDesktopTab("dashboard");
+      }
+    },
+    [setDesktopTab]
+  );
+
   const handleFlushOutbox = async () => {
     setIsFlushing(true);
+    setSyncFeedback(null);
     try {
-      await flushOutbox();
+      const res = await flushOutbox();
+      setSyncFeedback(
+        res.remainingCount === 0
+          ? `已同步 ${res.flushedCount} 条记录`
+          : `仍有 ${res.remainingCount} 条待联网同步`
+      );
     } finally {
       setIsFlushing(false);
     }
   };
 
-  const handleSyncMagazine = async () => {
+  const handleSyncOffline = async () => {
     setIsSyncing(true);
+    setSyncFeedback(null);
     try {
       if (isOfflineSimulated) {
         await syncOfflineMagazine();
+        setSyncFeedback("离线内容已更新");
       } else {
         await refreshArticles();
+        setSyncFeedback("文章列表已刷新");
       }
     } finally {
       setIsSyncing(false);
     }
   };
 
+  const handleJumpToArticle = () => {
+    handleSelectTab("read");
+    if (effectiveMode === "mobile") {
+      setCommuteSubView("reader");
+      setMobileInReader(true);
+    }
+  };
+
+  const handleImported = () => {
+    setImportOpen(false);
+    handleSelectTab("read");
+    if (effectiveMode === "mobile") {
+      setCommuteSubView("reader");
+      setMobileInReader(true);
+    }
+  };
+
+  const currentTabMeta =
+    NAV_TABS.find((t) => t.id === activeTab) ?? NAV_TABS[0];
+
+  const hideMobileChrome =
+    effectiveMode === "mobile" && activeTab === "read" && mobileInReader;
+
+  const hasSyncAttention = isOfflineSimulated || pendingOutboxCount > 0;
+
+  const renderSyncPopover = () => {
+    if (!syncPopoverOpen) return null;
+
+    return (
+      <div
+        ref={popoverRef}
+        role="dialog"
+        aria-label="同步与界面设置"
+        data-testid="sync-settings-popover"
+        className={`fixed z-50 w-72 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-[var(--text-primary)] shadow-[var(--shadow-md)] space-y-3.5 ${
+          effectiveMode === "desktop"
+            ? "bottom-16 left-4"
+            : "top-14 right-3"
+        }`}
+      >
+        <div className="flex items-center justify-between">
+          <span className="text-sm font-semibold">同步与设置</span>
+          <button
+            type="button"
+            aria-label="关闭设置面板"
+            onClick={() => setSyncPopoverOpen(false)}
+            className="rounded-lg p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Offline Mode Switch */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+            {isOfflineSimulated ? (
+              <CloudOff className="w-4 h-4 text-[var(--highlight-ink)]" />
+            ) : (
+              <Cloud className="w-4 h-4 text-[var(--success)]" />
+            )}
+            <span>离线模式</span>
+          </div>
+          <button
+            type="button"
+            data-testid="offline-toggle"
+            aria-pressed={isOfflineSimulated}
+            onClick={() => setOfflineSimulated(!isOfflineSimulated)}
+            className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors ${
+              isOfflineSimulated
+                ? "bg-[var(--highlight-bg)] border-[var(--highlight-border)] text-[var(--highlight-ink)]"
+                : "bg-[var(--bg-subtle)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            {isOfflineSimulated ? "已开启" : "已关闭"}
+          </button>
+        </div>
+
+        {/* Pending Outbox & Flush */}
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
+          <span
+            data-testid="outbox-badge"
+            className="text-xs text-[var(--text-secondary)] tabular-nums"
+          >
+            待同步 {pendingOutboxCount} 条
+          </span>
+          <button
+            type="button"
+            data-testid="flush-outbox-btn"
+            disabled={isOfflineSimulated || pendingOutboxCount === 0 || isFlushing}
+            onClick={() => void handleFlushOutbox()}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] text-[var(--text-primary)] disabled:opacity-45 transition-colors"
+          >
+            <UploadCloud className="w-3.5 h-3.5" />
+            立即同步
+          </button>
+        </div>
+
+        {/* Offline Cache & Update */}
+        <div className="flex items-center justify-between gap-2">
+          <span
+            data-testid="magazine-telemetry"
+            className="text-xs text-[var(--text-tertiary)] tabular-nums"
+          >
+            缓存 {storageTelemetry.totalMB.toFixed(1)} MB ·{" "}
+            {storageTelemetry.articleCount} 篇
+          </span>
+          <button
+            type="button"
+            data-testid="sync-magazine-btn"
+            disabled={isSyncing}
+            onClick={() => void handleSyncOffline()}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--accent-soft)] hover:bg-[var(--accent-border)]/40 text-[var(--accent)] disabled:opacity-50 transition-colors"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${isSyncing ? "animate-spin" : ""}`}
+            />
+            更新离线内容
+          </button>
+        </div>
+
+        {syncFeedback && (
+          <p className="text-xs text-[var(--accent)] bg-[var(--accent-soft)] rounded-lg px-2.5 py-1.5">
+            {syncFeedback}
+          </p>
+        )}
+
+        {/* Reading Theme */}
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
+          <span className="text-xs text-[var(--text-secondary)]">阅读主题</span>
+          <div className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 border border-[var(--border-subtle)]">
+            <button
+              type="button"
+              onClick={() => setTheme("light")}
+              aria-pressed={prefs.theme === "light"}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                prefs.theme === "light"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                  : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              浅色
+            </button>
+            <button
+              type="button"
+              onClick={() => setTheme("dark")}
+              aria-pressed={prefs.theme === "dark"}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                prefs.theme === "dark"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                  : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              深色
+            </button>
+          </div>
+        </div>
+
+        {/* Viewport Override */}
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs text-[var(--text-secondary)]">界面视图</span>
+          <div
+            role="group"
+            aria-label="界面视图切换"
+            className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 border border-[var(--border-subtle)]"
+          >
+            {VIEW_MODES.map((mode) => {
+              const active = viewModeOverride === mode.id;
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  data-testid={`view-mode-${mode.id}`}
+                  aria-pressed={active}
+                  onClick={() => setViewModeOverride(mode.id)}
+                  className={`px-2 py-1 rounded-md text-xs font-medium transition-colors ${
+                    active
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                      : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {mode.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderPageContent = () => {
+    if (activeTab === "read") {
+      if (effectiveMode === "mobile") {
+        return (
+          <CommuteView
+            embeddedMode="read"
+            onReaderModeChange={setMobileInReader}
+            onOpenImport={() => setImportOpen(true)}
+          />
+        );
+      }
+      return (
+        <WorkbenchView
+          onOpenImport={() => setImportOpen(true)}
+          onNavigateNotes={() => handleSelectTab("notes")}
+        />
+      );
+    }
+
+    if (activeTab === "review") {
+      return <ReviewHub />;
+    }
+
+    if (activeTab === "notes") {
+      return <DossiersView onJumpToWorkbench={handleJumpToArticle} />;
+    }
+
+    return <DashboardView />;
+  };
+
   return (
     <div
       data-testid="app-root"
       data-effective-mode={effectiveMode}
-      className="min-h-screen bg-slate-950 text-slate-100"
+      data-active-tab={activeTab}
+      className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]"
     >
-      {/* Compact Global Shell Bar in normal document flow so CommuteView sticky header is never covered */}
-      <header
-        data-testid="app-shell-bar"
-        className="border-b border-slate-800/90 bg-slate-950/95 px-3 py-2"
-      >
-        <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2">
-          {/* Left: Brand & Active Shell Mode */}
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-mono font-semibold tracking-wider text-sky-400">
-              POLYGLOT INTEL
-            </span>
-            <span
-              data-testid="effective-mode-badge"
-              className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300"
-            >
-              {effectiveMode === "mobile" ? (
-                <>
-                  <Smartphone className="w-3 h-3 text-sky-400" />
-                  COMMUTE
-                </>
-              ) : (
-                <>
-                  <Monitor className="w-3 h-3 text-emerald-400" />
-                  WORKBENCH
-                </>
-              )}
-            </span>
-          </div>
+      {effectiveMode === "desktop" ? (
+        <div className="flex min-h-screen">
+          {/* Desktop Slim Left Navigation Rail (220px) */}
+          <aside
+            data-testid="app-shell-bar"
+            aria-label="主导航栏"
+            className="w-[220px] shrink-0 sticky top-0 h-screen flex flex-col justify-between border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-5"
+          >
+            <div className="space-y-5">
+              {/* Brand */}
+              <div className="px-2.5 flex items-center gap-2">
+                <span className="w-7 h-7 rounded-lg bg-[var(--accent-solid)] text-white inline-flex items-center justify-center text-sm font-semibold shadow-[var(--shadow-xs)]">
+                  语
+                </span>
+                <span className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                  语读
+                </span>
+              </div>
 
-          {/* Center: Desktop 3-Tab Switcher */}
-          {effectiveMode === "desktop" && (
-            <nav
-              aria-label="桌面端工作区导航"
-              className="flex flex-wrap items-center gap-1.5"
-            >
-              {DESKTOP_TABS.map(({ id, label, Icon }) => {
-                const active = desktopTab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    data-testid={`desktop-tab-${id}`}
-                    aria-current={active ? "page" : undefined}
-                    onClick={() => {
-                      setWorkbenchAnchor(null);
-                      setDesktopTab(id);
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
-                      active
-                        ? "bg-sky-500/20 border-sky-400/60 text-sky-100"
-                        : "bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                    {label}
-                  </button>
-                );
-              })}
-            </nav>
-          )}
+              {/* Primary Import Action */}
+              <button
+                type="button"
+                data-testid="open-import-btn"
+                onClick={() => setImportOpen(true)}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--accent-solid)] hover:bg-[var(--accent-solid-hover)] text-white px-3 py-2.5 text-sm font-medium shadow-[var(--shadow-xs)] transition-colors cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>导入文章</span>
+              </button>
 
-          {/* Right: Preview Toggle, Offline Simulation, Outbox & Magazine Telemetry */}
-          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-            <div
-              role="group"
-              aria-label="单代码库视图切换"
-              className="inline-flex items-center rounded-lg bg-slate-900 border border-slate-800 p-0.5"
-            >
-              {VIEW_MODES.map((mode) => {
-                const active = viewModeOverride === mode.id;
-                return (
-                  <button
-                    key={mode.id}
-                    type="button"
-                    data-testid={`view-mode-${mode.id}`}
-                    aria-pressed={active}
-                    onClick={() => setViewModeOverride(mode.id)}
-                    className={`px-2 py-0.5 rounded-md transition-colors ${
-                      active
-                        ? "bg-sky-500/25 text-sky-200"
-                        : "text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    {mode.label}
-                  </button>
-                );
-              })}
+              {/* 4 Unified Primary Tabs */}
+              <nav aria-label="主功能导航" className="space-y-1">
+                {NAV_TABS.map(({ id, label, Icon }) => {
+                  const active = activeTab === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      data-testid={`nav-tab-${id}`}
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => handleSelectTab(id)}
+                      className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[var(--bg-subtle)] text-[var(--text-primary)] font-semibold"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]/60 hover:text-[var(--text-primary)] font-medium"
+                      }`}
+                    >
+                      <Icon
+                        className={`w-[18px] h-[18px] shrink-0 ${
+                          active
+                            ? "text-[var(--accent)]"
+                            : "text-[var(--text-tertiary)]"
+                        }`}
+                      />
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+              </nav>
             </div>
 
-            <button
-              type="button"
-              data-testid="offline-toggle"
-              aria-pressed={isOfflineSimulated}
-              onClick={() => setOfflineSimulated(!isOfflineSimulated)}
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border transition-colors ${
-                isOfflineSimulated
-                  ? "bg-amber-500/20 border-amber-400/50 text-amber-200"
-                  : "bg-slate-900 border-slate-800 text-slate-300 hover:text-slate-100"
-              }`}
-            >
-              {isOfflineSimulated ? (
-                <>
-                  <WifiOff className="w-3 h-3" />
-                  离线模拟中
-                </>
-              ) : (
-                <>
-                  <Wifi className="w-3 h-3 text-emerald-400" />
-                  在线联机
-                </>
-              )}
-            </button>
+            {/* Quiet Bottom Utility Footer */}
+            <div className="pt-3 border-t border-[var(--border-subtle)] flex items-center justify-between gap-1.5">
+              <button
+                type="button"
+                data-testid="sync-settings-btn"
+                aria-expanded={syncPopoverOpen}
+                aria-label="同步与设置"
+                onClick={() => setSyncPopoverOpen((v) => !v)}
+                className="flex-1 min-w-0 inline-flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    isOfflineSimulated
+                      ? "bg-[var(--highlight-ink)]"
+                      : pendingOutboxCount > 0
+                      ? "bg-[var(--accent)]"
+                      : "bg-[var(--success)]"
+                  }`}
+                />
+                <span className="truncate">
+                  {isOfflineSimulated
+                    ? "离线模式"
+                    : pendingOutboxCount > 0
+                    ? `待同步 ${pendingOutboxCount}`
+                    : "已同步"}
+                </span>
+              </button>
 
-            <span
-              data-testid="outbox-badge"
-              className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300"
-            >
-              Outbox: {pendingOutboxCount}
-            </span>
+              <button
+                type="button"
+                data-testid="theme-toggle-btn"
+                aria-label={prefs.theme === "light" ? "切换深色主题" : "切换浅色主题"}
+                onClick={toggleTheme}
+                className="p-2 rounded-xl text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              >
+                {prefs.theme === "light" ? (
+                  <Moon className="w-4 h-4" />
+                ) : (
+                  <Sun className="w-4 h-4" />
+                )}
+              </button>
+            </div>
+          </aside>
 
-            <button
-              type="button"
-              data-testid="flush-outbox-btn"
-              disabled={isOfflineSimulated || pendingOutboxCount === 0 || isFlushing}
-              onClick={() => void handleFlushOutbox()}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 hover:border-sky-500/50 disabled:opacity-45 transition-colors"
-            >
-              <UploadCloud className="w-3 h-3" />
-              冲刷 Outbox
-            </button>
-
-            <span
-              data-testid="magazine-telemetry"
-              className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-400"
-            >
-              {storageTelemetry.totalMB.toFixed(2)} MB · {storageTelemetry.articleCount}篇
-            </span>
-
-            <button
-              type="button"
-              data-testid="sync-magazine-btn"
-              disabled={isSyncing}
-              onClick={() => void handleSyncMagazine()}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-500/15 border border-sky-500/40 text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 transition-colors"
-            >
-              <RefreshCw
-                className={`w-3 h-3 ${isSyncing ? "animate-spin" : ""}`}
-              />
-              同步弹匣
-            </button>
-          </div>
+          {/* Main Desktop Canvas */}
+          <main className="flex-1 min-w-0 bg-[var(--bg-canvas)]">
+            {renderPageContent()}
+          </main>
         </div>
-      </header>
-
-      {/* Responsive Body */}
-      {effectiveMode === "mobile" ? (
-        <CommuteView />
       ) : (
-        <main className="max-w-[1600px] mx-auto p-3">
-          {desktopTab === "workbench" && (
-            <WorkbenchView initialAnchor={workbenchAnchor} />
+        <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)]">
+          {/* Minimal 52px Mobile Top Bar (hidden when reading an article full-screen) */}
+          {!hideMobileChrome && (
+            <header
+              data-testid="app-shell-bar"
+              className="sticky top-0 z-30 h-[52px] safe-top border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/92 backdrop-blur-md px-4 flex items-center justify-between"
+            >
+              <div className="flex items-center gap-2">
+                <span className="text-[17px] font-semibold tracking-tight text-[var(--text-primary)]">
+                  {currentTabMeta.title}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1">
+                {activeTab === "read" && (
+                  <button
+                    type="button"
+                    data-testid="open-import-btn"
+                    aria-label="导入文章"
+                    onClick={() => setImportOpen(true)}
+                    className="w-9 h-9 rounded-full inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors"
+                  >
+                    <Plus className="w-5 h-5" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  data-testid="sync-settings-btn"
+                  aria-expanded={syncPopoverOpen}
+                  aria-label="同步与设置"
+                  onClick={() => setSyncPopoverOpen((v) => !v)}
+                  className="relative w-9 h-9 rounded-full inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors"
+                >
+                  {isOfflineSimulated ? (
+                    <CloudOff className="w-[18px] h-[18px] text-[var(--highlight-ink)]" />
+                  ) : (
+                    <Cloud className="w-[18px] h-[18px]" />
+                  )}
+                  {hasSyncAttention && (
+                    <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-[var(--highlight-ink)]" />
+                  )}
+                </button>
+              </div>
+            </header>
           )}
-          {desktopTab === "dossiers" && (
-            <DossiersView
-              onJumpToParagraph={(articleId, paragraphId) =>
-                setWorkbenchAnchor({ articleId, paragraphId })
-              }
-            />
+
+          {/* Mobile Main Content */}
+          <main
+            className={`flex-1 min-w-0 ${
+              hideMobileChrome ? "" : "pb-20"
+            }`}
+          >
+            {renderPageContent()}
+          </main>
+
+          {/* Native-Feeling Mobile Bottom Tab Bar (hidden inside full-focus Article Reader) */}
+          {!hideMobileChrome && (
+            <nav
+              aria-label="底部导航"
+              data-testid="mobile-bottom-nav"
+              className="fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md safe-bottom"
+            >
+              <div className="grid grid-cols-4 h-14 max-w-lg mx-auto">
+                {NAV_TABS.map(({ id, label, Icon }) => {
+                  const active = activeTab === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      data-testid={`nav-tab-${id}`}
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => handleSelectTab(id)}
+                      className={`flex flex-col items-center justify-center gap-0.5 text-[11px] transition-colors ${
+                        active
+                          ? "text-[var(--accent)] font-semibold"
+                          : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)] font-medium"
+                      }`}
+                    >
+                      <Icon className="w-5 h-5" strokeWidth={active ? 2.2 : 1.8} />
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
           )}
-          {desktopTab === "dashboard" && <DashboardView />}
-        </main>
+        </div>
       )}
+
+      {/* Sync & Settings Popover */}
+      {renderSyncPopover()}
+
+      {/* On-Demand Article Import Modal */}
+      <IngestionModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImported={handleImported}
+      />
     </div>
   );
 }

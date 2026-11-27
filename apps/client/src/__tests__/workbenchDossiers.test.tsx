@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import {
   createMemoryMagazineBackend,
   resetMagazineBackend,
@@ -17,7 +24,7 @@ import { WorkbenchView } from "@/features/workbench";
 import { sanitizeSvgFormula } from "@/features/workbench/types";
 import { DossiersView } from "@/features/dossiers";
 
-describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () => {
+describe("M4.3 Desktop Reading Workbench & Knowledge Dossiers (F18, F19)", () => {
   let audioInstances: Array<{
     src: string;
     play: ReturnType<typeof vi.fn>;
@@ -51,93 +58,131 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
   });
 
   it("jumps to flagged article & paragraph, hydrates prewarmed Blue/Gold cards, and resolves flags (F18)", async () => {
-    render(<WorkbenchView />);
+    render(<WorkbenchView initialView="reader" />);
 
     // First switch away to AI article
-    const articleSelect = screen.getByLabelText("切换研学文章");
+    const articleSelect = screen.getByLabelText("切换文章");
     fireEvent.change(articleSelect, { target: { value: SEED_ARTICLE_AI_ID } });
     await waitFor(() => {
       expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_AI_ID);
     });
 
-    // Click the prewarmed Finance flag in Deep-Dive Inbox
-    const flagItem = screen.getByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`);
-    expect(within(flagItem).getByText(/wider tail 是供给过剩还是交易商故意压价/)).toBeInTheDocument();
-    fireEvent.click(within(flagItem).getByText("定位原文与双轨卡 →"));
+    // Return to Reading Home and open the pending flags list
+    fireEvent.click(screen.getByRole("button", { name: /文章列表/ }));
+    fireEvent.click(screen.getByTestId("toggle-inbox-pill"));
+
+    // Click the prewarmed Finance flag in DeepDiveInbox
+    const flagItem = screen.getByTestId(
+      `inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`
+    );
+    expect(
+      within(flagItem).getByText(/wider tail 是供给过剩还是交易商故意压价/)
+    ).toBeInTheDocument();
+    fireEvent.click(within(flagItem).getByRole("button", { name: "查看原文" }));
 
     await waitFor(() => {
-      expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_FINANCE_ID);
+      expect(useAppStore.getState().activeArticleId).toBe(
+        SEED_ARTICLE_FINANCE_ID
+      );
     });
 
-    // Paragraph p1 is highlighted
+    // Auto-entered reader with paragraph p1 highlighted & Study Drawer open
     const p1El = document.querySelector('[data-paragraph-id="p1"]');
     expect(p1El).toHaveAttribute("data-flag-highlighted", "true");
 
     // Prewarmed Track A Blue Card & False Friends rendered
     const trackAPanel = screen.getByTestId("track-a-panel");
     expect(
-      within(trackAPanel).getByText("The 10-year auction cleared with a 2.8bp tail.")
+      within(trackAPanel).getByText(
+        "The 10-year auction cleared with a 2.8bp tail."
+      )
     ).toBeInTheDocument();
     expect(
       within(trackAPanel).getByText(/The 10-year sale tailed badly/)
     ).toBeInTheDocument();
-    expect(within(trackAPanel).getByTestId("false-friends-alerts")).toHaveTextContent("tail");
+    expect(
+      within(trackAPanel).getByTestId("false-friends-alerts")
+    ).toHaveTextContent("tail");
 
-    // Prewarmed Track B Gold Card rendered
+    // Switch drawer tab to 延伸思考 -> Prewarmed Track B Gold Card rendered
+    fireEvent.click(screen.getByRole("tab", { name: "延伸思考" }));
     const prewarmedGold = screen.getByTestId("prewarmed-gold-card");
-    expect(prewarmedGold).toHaveTextContent("一级交易商受 SLR 与季末资产负债表约束");
+    expect(prewarmedGold).toHaveTextContent(
+      "一级交易商受 SLR 与季末资产负债表约束"
+    );
     expect(prewarmedGold).toHaveTextContent("若后续非农走弱");
 
-    // Resolve the flag
-    fireEvent.click(within(flagItem).getByRole("button", { name: "标记已解决" }));
+    // Switch drawer tab to 本篇标记 and resolve the flag
+    fireEvent.click(screen.getByRole("tab", { name: /本篇标记/ }));
+    const drawerFlagItem = screen.getByTestId(
+      `inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`
+    );
+    fireEvent.click(
+      within(drawerFlagItem).getByRole("button", { name: "标为完成" })
+    );
     await waitFor(() => {
       expect(
-        useAppStore.getState().commuteFlags.find((f) => f.id === SEED_COMMUTE_FLAGS[0].id)
+        useAppStore
+          .getState()
+          .commuteFlags.find((f) => f.id === SEED_COMMUTE_FLAGS[0].id)
           ?.inbox_status
       ).toBe("resolved");
     });
-    expect(screen.getByTestId(`flag-status-${SEED_COMMUTE_FLAGS[0].id}`)).toHaveTextContent(
-      "已解决"
-    );
+    expect(
+      screen.getByTestId(`flag-status-${SEED_COMMUTE_FLAGS[0].id}`)
+    ).toHaveTextContent("已完成");
 
     // Filter tabs work
-    fireEvent.click(screen.getByRole("tab", { name: "待处理" }));
-    expect(screen.queryByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "已解决" }));
-    expect(screen.getByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "待整理" }));
+    expect(
+      screen.queryByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`)
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "已完成" }));
+    expect(
+      screen.getByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`)
+    ).toBeInTheDocument();
   });
 
   it("supports URL, Bookmarklet, and validated drag-and-drop PDF ingestion (F18)", async () => {
     render(<WorkbenchView />);
     const initialCount = useAppStore.getState().articles.length;
 
-    // 1. URL ingestion
-    fireEvent.change(screen.getByLabelText("情报文章 URL"), {
+    // 1. URL ingestion via Import Modal
+    fireEvent.click(screen.getByRole("button", { name: "导入文章" }));
+    let modal = screen.getByRole("dialog", { name: "导入文章" });
+    fireEvent.change(within(modal).getByLabelText("文章链接"), {
       target: { value: "https://bis.org/speeches/sp2611.htm" },
     });
-    fireEvent.change(screen.getByLabelText("可选文章标题"), {
+    fireEvent.change(within(modal).getByLabelText("文章标题（可选）"), {
       target: { value: "BIS Liquidity Speech" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "投喂并置顶精读" }));
+    fireEvent.click(within(modal).getByRole("button", { name: "导入并阅读" }));
 
     await waitFor(() => {
       expect(useAppStore.getState().articles.length).toBe(initialCount + 1);
     });
-    expect(useAppStore.getState().articles[0].title).toBe("BIS Liquidity Speech");
+    expect(useAppStore.getState().articles[0].title).toBe(
+      "BIS Liquidity Speech"
+    );
     expect(useAppStore.getState().articles[0].is_pinned).toBe(true);
+    // Auto-switched to Full-Focus Reader
+    expect(screen.getByTestId("full-focus-reader")).toBeInTheDocument();
 
-    // 2. Bookmarklet ingestion
-    fireEvent.click(screen.getByRole("tab", { name: "书签剪藏" }));
-    fireEvent.change(screen.getByLabelText("剪藏原文 URL"), {
+    // 2. Bookmarklet / paste ingestion
+    fireEvent.click(screen.getByRole("button", { name: /文章列表/ }));
+    fireEvent.click(screen.getByRole("button", { name: "导入文章" }));
+    modal = screen.getByRole("dialog", { name: "导入文章" });
+    fireEvent.click(within(modal).getByRole("tab", { name: "粘贴正文" }));
+    fireEvent.change(within(modal).getByLabelText("原文链接"), {
       target: { value: "https://ft.com/content/test-clip" },
     });
-    fireEvent.change(screen.getByLabelText("剪藏标题"), {
+    fireEvent.change(within(modal).getByLabelText("粘贴标题"), {
       target: { value: "FT Repo Clip" },
     });
-    fireEvent.change(screen.getByLabelText("剪藏正文文本"), {
+    fireEvent.change(within(modal).getByLabelText("粘贴正文内容"), {
       target: { value: "Repo rates spiked at quarter-end." },
     });
-    fireEvent.click(screen.getByRole("button", { name: "提交书签剪藏" }));
+    fireEvent.click(within(modal).getByRole("button", { name: "导入正文" }));
 
     await waitFor(() => {
       expect(useAppStore.getState().articles.length).toBe(initialCount + 2);
@@ -145,12 +190,19 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
     expect(useAppStore.getState().articles[0].title).toBe("FT Repo Clip");
 
     // 3. PDF drag-and-drop validation (reject non-PDF, accept .pdf)
-    fireEvent.click(screen.getByRole("tab", { name: "PDF 拖拽" }));
-    const dropzone = screen.getByTestId("pdf-dropzone");
+    fireEvent.click(screen.getByRole("button", { name: /文章列表/ }));
+    fireEvent.click(screen.getByRole("button", { name: "导入文章" }));
+    modal = screen.getByRole("dialog", { name: "导入文章" });
+    fireEvent.click(within(modal).getByRole("tab", { name: "上传 PDF" }));
+    const dropzone = within(modal).getByTestId("pdf-dropzone");
 
-    const badFile = new File(["plain text"], "notes.txt", { type: "text/plain" });
+    const badFile = new File(["plain text"], "notes.txt", {
+      type: "text/plain",
+    });
     fireEvent.drop(dropzone, { dataTransfer: { files: [badFile] } });
-    expect(await screen.findByRole("alert")).toHaveTextContent("仅支持 .pdf 文件");
+    expect(await within(modal).findByRole("alert")).toHaveTextContent(
+      "仅支持 .pdf 文件"
+    );
     expect(useAppStore.getState().articles.length).toBe(initialCount + 2);
 
     const pdfFile = new File(["%PDF-1.4 mock"], "sparse-routing.pdf", {
@@ -167,27 +219,36 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
   });
 
   it("renders conditional PDF view toggle, folded L1 concept, SVG formula, and sentence selection (F18)", async () => {
-    render(<WorkbenchView />);
+    render(<WorkbenchView initialView="reader" />);
 
-    // Finance article has hasLocalPdf=false -> toggle must NOT render
+    // Study drawer is CLOSED by default on entry
+    expect(screen.queryByTestId("study-drawer")).not.toBeInTheDocument();
+
+    // Finance article has hasLocalPdf=false -> PDF toggle must NOT render in More menu
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
     expect(
-      screen.queryByRole("button", { name: /原版 PDF 视图对照/ })
+      screen.queryByRole("menuitem", { name: /查看原 PDF/ })
     ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
 
     // Switch to AI article (hasLocalPdf=true)
-    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+    fireEvent.change(screen.getByLabelText("切换文章"), {
       target: { value: SEED_ARTICLE_AI_ID },
     });
+    await waitFor(() => {
+      expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_AI_ID);
+    });
 
-    const pdfToggleBtn = await screen.findByRole("button", {
-      name: /原版 PDF 视图对照/,
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    const pdfToggleBtn = await screen.findByRole("menuitem", {
+      name: /查看原 PDF/,
     });
     fireEvent.click(pdfToggleBtn);
     const pdfPanel = screen.getByTestId("pdf-comparison-panel");
     expect(pdfPanel).toHaveTextContent("https://arxiv.org/abs/2601.04192");
 
     // Expand folded L1 concept banner in p1
-    const foldedBtn = screen.getByRole("button", { name: /展开 L1 概念/ });
+    const foldedBtn = screen.getByRole("button", { name: /展开背景/ });
     fireEvent.click(foldedBtn);
     expect(screen.getByTestId("folded-l1-detail-p1")).toHaveTextContent(
       "scaled_dot_product_attention"
@@ -198,21 +259,28 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
     expect(formulaBox.querySelector("svg")).not.toBeNull();
     expect(formulaBox.querySelector("script")).toBeNull();
 
-    // Select sentence s2 to send to Track A/B
-    const deepDiveButtons = screen.getAllByRole("button", { name: "深挖此句" });
-    fireEvent.click(deepDiveButtons[1]);
-    expect(screen.getByLabelText("轨道 A 待解剖文本")).toHaveValue(
+    // Tap sentence s2 -> inline action bar -> click 精讲 to send to Track A/B drawer
+    const s2Span = document.querySelector('[data-sentence-id="s2"]');
+    expect(s2Span).not.toBeNull();
+    fireEvent.click(s2Span!);
+    const actionBar = screen.getByTestId("sentence-action-bar");
+    fireEvent.click(within(actionBar).getByRole("button", { name: "精讲" }));
+
+    expect(screen.getByTestId("study-drawer")).toBeInTheDocument();
+    expect(screen.getByLabelText("待解析句子")).toHaveValue(
       "Block-sparse routing prunes low-salience key-value blocks before softmax normalization."
     );
   });
 
-  it("unblurs ONLY the clicked/swiped sentence and triggers FSRS recordLookup Lapse once (F18)", async () => {
-    render(<WorkbenchView />);
+  it("reveals ONLY the clicked/swiped sentence translation veil and triggers FSRS recordLookup Lapse once (F18)", async () => {
+    render(<WorkbenchView initialView="reader" />);
+
+    // Enable bilingual translation mode via top-bar 译 toggle
+    fireEvent.click(screen.getByRole("button", { name: "双语译文" }));
 
     const s1Card = screen.getByTestId("glass-compare-p1-s1");
     const s2Card = screen.getByTestId("glass-compare-p2-s2");
 
-    expect(s1Card).toHaveClass("glass-comparison-blur");
     expect(s1Card).toHaveAttribute("data-revealed", "false");
     expect(s2Card).toHaveAttribute("data-revealed", "false");
 
@@ -222,13 +290,13 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
     expect(beforeAnticipate.scaffold_tier).toBe(2);
     const initialLapses = beforeAnticipate.lapses;
 
-    // Click p1:s1 to lift Gaussian blur
+    // Click p1:s1 veil to reveal
     fireEvent.click(s1Card);
 
     await waitFor(() => {
       expect(s1Card).toHaveAttribute("data-revealed", "true");
     });
-    // Sibling p2:s2 remains blurred
+    // Sibling p2:s2 remains veiled
     expect(s2Card).toHaveAttribute("data-revealed", "false");
 
     const afterAnticipate = useAppStore
@@ -255,7 +323,7 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
     );
 
     // Switching to tri_relay digest normalizes "tri_relay" -> "en" on reveal
-    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+    fireEvent.change(screen.getByLabelText("切换文章"), {
       target: { value: SEED_ARTICLE_DIGEST_ID },
     });
     const digestCard = await screen.findByTestId("glass-compare-p1-s1");
@@ -276,27 +344,34 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
     expect(entryAfterDigest!.lapses).toBe(lapsesBeforeDigest + 1);
   });
 
-  it("separates Blue Track A dual TTS channels from Gold Track B isolated collapsible subthreads (F18)", async () => {
+  it("separates Track A dual TTS channels from Track B isolated collapsible subthreads (F18)", async () => {
     const previewSpy = vi.spyOn(useAppStore.getState(), "previewTts");
-    render(<WorkbenchView />);
+    render(<WorkbenchView initialView="reader" />);
 
-    // Select first sentence and trigger Track A
-    fireEvent.click(screen.getAllByRole("button", { name: "深挖此句" })[0]);
-    fireEvent.click(screen.getByRole("button", { name: "语言解剖" }));
+    // Select first sentence -> open Study Drawer -> trigger Track A
+    const s1Span = document.querySelector('[data-sentence-id="s1"]');
+    expect(s1Span).not.toBeNull();
+    fireEvent.click(s1Span!);
+    fireEvent.click(
+      within(screen.getByTestId("sentence-action-bar")).getByRole("button", {
+        name: "精讲",
+      })
+    );
+    fireEvent.click(screen.getByRole("button", { name: "分析表达" }));
 
     await waitFor(() => {
       expect(Object.keys(useAppStore.getState().trackAResults)).toHaveLength(1);
     });
 
     // Click independent Written & Spoken TTS preview buttons
-    fireEvent.click(screen.getByRole("button", { name: "试听新闻书面体" }));
+    fireEvent.click(screen.getByRole("button", { name: "朗读书面表达" }));
     await waitFor(() => {
       expect(previewSpy).toHaveBeenCalledWith(
         expect.objectContaining({ lang: "en", style: "written" })
       );
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "试听咖啡馆母语口语体" }));
+    fireEvent.click(screen.getByRole("button", { name: "朗读地道口语" }));
     await waitFor(() => {
       expect(previewSpy).toHaveBeenCalledWith(
         expect.objectContaining({ lang: "en", style: "spoken" })
@@ -306,26 +381,31 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
     expect(audioInstances[0].play).toHaveBeenCalledTimes(1);
     expect(audioInstances[1].play).toHaveBeenCalledTimes(1);
 
-    // Finance Track B chips
-    expect(screen.getByRole("button", { name: "画传导路径" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "拆隐含宏观假设" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "历史周期类比" })).toBeInTheDocument();
+    // Switch to 延伸思考 (Track B) tab -> Finance quick-question chips
+    fireEvent.click(screen.getByRole("tab", { name: "延伸思考" }));
+    expect(screen.getByRole("button", { name: "影响路径" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "前提假设" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "历史对照" })).toBeInTheDocument();
 
     // Trigger two separate Track B chips -> two isolated subthreads
-    fireEvent.click(screen.getByRole("button", { name: "画传导路径" }));
-    fireEvent.click(screen.getByRole("button", { name: "拆隐含宏观假设" }));
+    fireEvent.click(screen.getByRole("button", { name: "影响路径" }));
+    fireEvent.click(screen.getByRole("button", { name: "前提假设" }));
 
     await waitFor(() => {
       const threads = useAppStore.getState().trackBThreads;
-      expect(threads[`${SEED_ARTICLE_FINANCE_ID}:transmission_path`]).toHaveLength(1);
-      expect(threads[`${SEED_ARTICLE_FINANCE_ID}:macro_assumptions`]).toHaveLength(1);
+      expect(
+        threads[`${SEED_ARTICLE_FINANCE_ID}:transmission_path`]
+      ).toHaveLength(1);
+      expect(
+        threads[`${SEED_ARTICLE_FINANCE_ID}:macro_assumptions`]
+      ).toHaveLength(1);
     });
 
     // Track A results stay strictly untouched
     expect(Object.keys(useAppStore.getState().trackAResults)).toHaveLength(1);
 
     // Follow-up in chip 1 only appends to chip 1
-    fireEvent.change(screen.getByLabelText("画传导路径 子线程追问"), {
+    fireEvent.change(screen.getByLabelText("影响路径 追问"), {
       target: { value: "对隔夜回购有何滞后影响？" },
     });
     const subthread1 = screen.getByTestId("track-b-subthread-transmission_path");
@@ -333,12 +413,18 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
 
     await waitFor(() => {
       const threads = useAppStore.getState().trackBThreads;
-      expect(threads[`${SEED_ARTICLE_FINANCE_ID}:transmission_path`]).toHaveLength(2);
-      expect(threads[`${SEED_ARTICLE_FINANCE_ID}:macro_assumptions`]).toHaveLength(1);
+      expect(
+        threads[`${SEED_ARTICLE_FINANCE_ID}:transmission_path`]
+      ).toHaveLength(2);
+      expect(
+        threads[`${SEED_ARTICLE_FINANCE_ID}:macro_assumptions`]
+      ).toHaveLength(1);
     });
 
     // Collapsing chip 1 does NOT collapse chip 2
-    fireEvent.click(within(subthread1).getByRole("button", { name: /画传导路径/ }));
+    fireEvent.click(
+      within(subthread1).getByRole("button", { name: /影响路径/ })
+    );
     expect(
       screen.queryByTestId("track-b-subthread-body-transmission_path")
     ).not.toBeInTheDocument();
@@ -347,70 +433,81 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
     ).toBeInTheDocument();
 
     // Switching to AI & Politics updates domain chips
-    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+    fireEvent.change(screen.getByLabelText("切换文章"), {
       target: { value: SEED_ARTICLE_AI_ID },
     });
     expect(
-      await screen.findByRole("button", { name: "与前代SOTA核心差异" })
+      await screen.findByRole("button", { name: "核心创新" })
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "实验与算力假设漏洞" })
+      screen.getByRole("button", { name: "局限与问题" })
     ).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+    fireEvent.change(screen.getByLabelText("切换文章"), {
       target: { value: SEED_ARTICLE_DE_ID },
     });
     expect(
-      await screen.findByRole("button", { name: "利益赢家vs输家" })
+      await screen.findByRole("button", { name: "各方利弊" })
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "最强反方 Steelman" })
+      screen.getByRole("button", { name: "反方观点" })
     ).toBeInTheDocument();
   });
 
-  it("purifies thesis card into Dossiers, renders Timeline & SteelmanWall, updates FSRS, exports [[wikilink]] MD, and jumps back (F18, F19)", async () => {
+  it("saves note card into Dossiers, renders Timeline & Pro/Con comparison, updates FSRS, exports [[wikilink]] MD, and jumps back (F18, F19)", async () => {
     const initialCardCount = useAppStore.getState().thesisCards.length;
-    const { unmount } = render(<WorkbenchView />);
+    const { unmount } = render(<WorkbenchView initialView="reader" />);
 
-    // Open PurifyModal and submit
-    fireEvent.click(screen.getByRole("button", { name: /一键提纯入库/ }));
-    const dialog = screen.getByRole("dialog", { name: "一键提纯入库 Dossier" });
+    // Open Study Drawer and click 保存为笔记
+    fireEvent.click(screen.getByRole("button", { name: "精讲助手" }));
+    fireEvent.click(
+      within(screen.getByTestId("study-drawer")).getByRole("button", {
+        name: "保存为笔记",
+      })
+    );
+    const dialog = screen.getByRole("dialog", { name: "保存为笔记卡片" });
 
-    fireEvent.change(within(dialog).getByLabelText("核心因果断言"), {
+    fireEvent.change(within(dialog).getByLabelText("核心观点"), {
       target: { value: "季末一级交易商资本充足率制约拍卖承接深度。" },
     });
-    fireEvent.change(within(dialog).getByLabelText("最强反方 Steelman"), {
+    fireEvent.change(within(dialog).getByLabelText("反方观点"), {
       target: { value: "美联储常备回购便利工具 (SRF) 可封顶隔夜利率上行风险。" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "确认提纯入库" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存笔记" }));
 
     await waitFor(() => {
-      expect(useAppStore.getState().thesisCards.length).toBe(initialCardCount + 1);
+      expect(useAppStore.getState().thesisCards.length).toBe(
+        initialCardCount + 1
+      );
     });
 
     // Navigate to Dossiers via confirmation CTA
-    fireEvent.click(within(dialog).getByRole("button", { name: /前往 Dossiers 卷宗/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /查看笔记/ }));
     expect(useAppStore.getState().desktopTab).toBe("dossiers");
     unmount();
 
     // Render DossiersView standalone with zero required props
     const dossiersView = render(<DossiersView />);
     const timeline = screen.getByTestId("dossier-timeline");
-    expect(timeline).toHaveTextContent("季末一级交易商资本充足率制约拍卖承接深度。");
+    expect(timeline).toHaveTextContent(
+      "季末一级交易商资本充足率制约拍卖承接深度。"
+    );
 
-    // Toggle Steelman Wall
-    fireEvent.click(screen.getByRole("tab", { name: "正反方立场碰撞墙" }));
+    // Toggle 正反对比 (Steelman Wall)
+    fireEvent.click(screen.getByRole("tab", { name: "正反对比" }));
     const wall = screen.getByTestId("steelman-wall");
-    expect(wall).toHaveTextContent("正方核心因果断言 (Pro)");
-    expect(wall).toHaveTextContent("反方最强 Steelman / 漏洞 (Con)");
-    expect(wall).toHaveTextContent("美联储常备回购便利工具 (SRF) 可封顶隔夜利率上行风险。");
+    expect(wall).toHaveTextContent("主要观点");
+    expect(wall).toHaveTextContent("反方观点");
+    expect(wall).toHaveTextContent(
+      "美联储常备回购便利工具 (SRF) 可封顶隔夜利率上行风险。"
+    );
 
-    // Return to timeline and rate FSRS Good (3)
-    fireEvent.click(screen.getByRole("tab", { name: "时间轴视图" }));
+    // Return to 时间线 and rate FSRS Good (3 -> 记得)
+    fireEvent.click(screen.getByRole("tab", { name: "时间线" }));
     const financeCard = useAppStore.getState().thesisCards[0];
     const prevStab = financeCard.fsrs_stability;
     const cardEl = screen.getByTestId(`thesis-card-${financeCard.id}`);
-    fireEvent.click(within(cardEl).getByRole("button", { name: "3: 良好" }));
+    fireEvent.click(within(cardEl).getByRole("button", { name: "记得" }));
 
     await waitFor(() => {
       const updated = useAppStore
@@ -421,14 +518,14 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
     expect(
       useAppStore
         .getState()
-        .outbox.some((e) => e.type === "fsrs_event" && e.payload.kind === "thesis_review")
+        .outbox.some(
+          (e) => e.type === "fsrs_event" && e.payload.kind === "thesis_review"
+        )
     ).toBe(true);
 
-    // One-click [[wikilink]] Markdown export
+    // One-click Markdown export preserving [[wikilink]] in exported content
     const createObjectUrlSpy = vi.spyOn(URL, "createObjectURL");
-    fireEvent.click(
-      screen.getByRole("button", { name: /导出 \[\[wikilink\]\] Markdown/ })
-    );
+    fireEvent.click(screen.getByTestId("export-markdown-btn"));
 
     const exportStatus = await screen.findByTestId("markdown-export-status");
     expect(exportStatus).toHaveTextContent(
@@ -441,12 +538,18 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
     expect(createObjectUrlSpy).toHaveBeenCalled();
 
     // Exported badge stamped on card
-    expect(screen.getByTestId(`exported-badge-${financeCard.id}`)).toBeInTheDocument();
+    expect(
+      screen.getByTestId(`exported-badge-${financeCard.id}`)
+    ).toBeInTheDocument();
 
     // Jump back to Workbench from AI dossier card
-    fireEvent.click(screen.getByTestId("dossier-item-long-context-sparse-attention"));
-    const aiCardEl = await screen.findByTestId("thesis-card-55555555-5555-4555-8555-555555555502");
-    fireEvent.click(within(aiCardEl).getByRole("button", { name: /回跳原文/ }));
+    fireEvent.click(
+      screen.getByTestId("dossier-item-long-context-sparse-attention")
+    );
+    const aiCardEl = await screen.findByTestId(
+      "thesis-card-55555555-5555-4555-8555-555555555502"
+    );
+    fireEvent.click(within(aiCardEl).getByRole("button", { name: /查看原文/ }));
 
     await waitFor(() => {
       expect(useAppStore.getState().desktopTab).toBe("workbench");
@@ -455,7 +558,7 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
 
     dossiersView.unmount();
 
-    // Re-mounting WorkbenchView consumes pending anchor and highlights p2
+    // Re-mounting WorkbenchView consumes pending anchor, auto-enters reader, and highlights p2
     render(<WorkbenchView />);
     await waitFor(() => {
       const p2El = document.querySelector('[data-paragraph-id="p2"]');
@@ -464,15 +567,19 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
   });
 
   it("enforces personal-phase guardrails (zero login, signup, billing, or public plaza UI)", () => {
-    const wb = render(<WorkbenchView />);
-    const wbText = wb.container.textContent ?? "";
-    wb.unmount();
+    const wbFeed = render(<WorkbenchView />);
+    const wbFeedText = wbFeed.container.textContent ?? "";
+    wbFeed.unmount();
+
+    const wbReader = render(<WorkbenchView initialView="reader" />);
+    const wbReaderText = wbReader.container.textContent ?? "";
+    wbReader.unmount();
 
     const dv = render(<DossiersView />);
     const dvText = dv.container.textContent ?? "";
     dv.unmount();
 
-    const combined = `${wbText}\n${dvText}`.toLowerCase();
+    const combined = `${wbFeedText}\n${wbReaderText}\n${dvText}`.toLowerCase();
     const forbidden = [
       "/auth/login",
       "/auth/signup",
@@ -533,7 +640,8 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
   });
 
   it("prevents duplicate recordLookup lapses on same-tick double-click and swipe+click (Probe 3A regression)", async () => {
-    render(<WorkbenchView />);
+    render(<WorkbenchView initialView="reader" />);
+    fireEvent.click(screen.getByRole("button", { name: "双语译文" }));
 
     const s1Card = screen.getByTestId("glass-compare-p1-s1");
     const s2Card = screen.getByTestId("glass-compare-p2-s2");
@@ -597,8 +705,8 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
       "true"
     );
 
-    // Switch article via dropdown
-    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+    // Switch article via reader switcher
+    fireEvent.change(screen.getByLabelText("切换文章"), {
       target: { value: SEED_ARTICLE_DE_ID },
     });
 
@@ -641,62 +749,91 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
 
     render(<WorkbenchView />);
 
-    // Select flag with selected_text and prewarmed cards
-    const firstFlagEl = screen.getByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`);
-    fireEvent.click(within(firstFlagEl).getByText("定位原文与双轨卡 →"));
-    await waitFor(() => {
-      expect(screen.getByTestId("prewarmed-gold-card")).toBeInTheDocument();
-    });
-    expect(screen.getByLabelText("轨道 A 待解剖文本")).toHaveValue(
-      SEED_COMMUTE_FLAGS[0].selected_text!
+    // Open flags list on Reading Home and select first flag with selected_text + prewarmed cards
+    fireEvent.click(screen.getByTestId("toggle-inbox-pill"));
+    const firstFlagEl = screen.getByTestId(
+      `inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`
     );
+    fireEvent.click(within(firstFlagEl).getByRole("button", { name: "查看原文" }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("待解析句子")).toHaveValue(
+        SEED_COMMUTE_FLAGS[0].selected_text!
+      );
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "延伸思考" }));
+    expect(screen.getByTestId("prewarmed-gold-card")).toBeInTheDocument();
 
     // Probe 2A: Clicking a flag with selected_text: null clears selectedText
+    fireEvent.click(screen.getByRole("tab", { name: /本篇标记/ }));
     const nullFlagEl = screen.getByTestId(`inbox-flag-${nullFlagId}`);
-    fireEvent.click(within(nullFlagEl).getByText("定位原文与双轨卡 →"));
+    fireEvent.click(within(nullFlagEl).getByRole("button", { name: "查看原文" }));
+    fireEvent.click(screen.getByRole("tab", { name: "语言解析" }));
     await waitFor(() => {
-      expect(screen.getByLabelText("轨道 A 待解剖文本")).toHaveValue("");
+      expect(screen.getByLabelText("待解析句子")).toHaveValue("");
     });
 
     // Re-select first flag so prewarmed cards show again
-    fireEvent.click(within(firstFlagEl).getByText("定位原文与双轨卡 →"));
+    fireEvent.click(screen.getByRole("tab", { name: /本篇标记/ }));
+    fireEvent.click(
+      within(
+        screen.getByTestId(`inbox-flag-${SEED_COMMUTE_FLAGS[0].id}`)
+      ).getByRole("button", { name: "查看原文" })
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "延伸思考" }));
     await waitFor(() => {
       expect(screen.getByTestId("prewarmed-gold-card")).toBeInTheDocument();
     });
 
-    // Probe 2B: Clicking "深挖此句" clears activeFlagId & stale prewarmed cards
-    fireEvent.click(screen.getAllByRole("button", { name: "深挖此句" })[1]);
+    // Probe 2B: Clicking sentence 精讲 clears activeFlagId & stale prewarmed cards
+    const s2Span = document.querySelector('[data-sentence-id="s2"]');
+    expect(s2Span).not.toBeNull();
+    fireEvent.click(s2Span!);
+    fireEvent.click(
+      within(screen.getByTestId("sentence-action-bar")).getByRole("button", {
+        name: "精讲",
+      })
+    );
+    expect(screen.getByLabelText("待解析句子")).not.toHaveValue("");
+    fireEvent.click(screen.getByRole("tab", { name: "延伸思考" }));
     expect(screen.queryByTestId("prewarmed-gold-card")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("轨道 A 待解剖文本")).not.toHaveValue("");
 
-    // Probe 2C: Switching article via dropdown clears selectedText
-    fireEvent.change(screen.getByLabelText("切换研学文章"), {
+    // Probe 2C: Switching article via reader switcher clears selectedText
+    fireEvent.click(screen.getByRole("tab", { name: "语言解析" }));
+    fireEvent.change(screen.getByLabelText("切换文章"), {
       target: { value: SEED_ARTICLE_AI_ID },
     });
     await waitFor(() => {
       expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_AI_ID);
     });
-    expect(screen.getByLabelText("轨道 A 待解剖文本")).toHaveValue("");
+    expect(screen.getByLabelText("待解析句子")).toHaveValue("");
   });
 
   it("preserves PurifyModal user edits across store dossier updates, renders custom Track B details, and handles empty store + duplicate expressions cleanly", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    // 1. Custom Track B thread renders causal_points, steelman_counter, assumptions + PurifyModal does not reset on dossiers update
-    const wb = render(<WorkbenchView />);
-    fireEvent.change(screen.getByLabelText("自定义领域批判追问"), {
+    // 1. Custom Track B thread renders causal_points, 反方观点, 背后前提 + PurifyModal does not reset on dossiers update
+    const wb = render(<WorkbenchView initialView="reader" />);
+    fireEvent.click(screen.getByRole("button", { name: "精讲助手" }));
+    fireEvent.click(screen.getByRole("tab", { name: "延伸思考" }));
+
+    fireEvent.change(screen.getByLabelText("输入延伸问题"), {
       target: { value: "央行流动性工具能否覆盖非银机构？" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "发问" }));
+    fireEvent.click(screen.getByRole("button", { name: "提问" }));
 
     const customThread = await screen.findByTestId("track-b-subthread-custom");
-    expect(customThread).toHaveTextContent("Steelman 反方");
-    expect(customThread).toHaveTextContent("隐含假设");
+    expect(customThread).toHaveTextContent("反方观点");
+    expect(customThread).toHaveTextContent("背后前提");
 
     // Open PurifyModal, edit coreClaim, and mutate dossiers in store while open
-    fireEvent.click(screen.getByRole("button", { name: /一键提纯入库/ }));
-    const dialog = screen.getByRole("dialog", { name: "一键提纯入库 Dossier" });
-    const claimInput = within(dialog).getByLabelText("核心因果断言");
+    fireEvent.click(
+      within(screen.getByTestId("study-drawer")).getByRole("button", {
+        name: "保存为笔记",
+      })
+    );
+    const dialog = screen.getByRole("dialog", { name: "保存为笔记卡片" });
+    const claimInput = within(dialog).getByLabelText("核心观点");
     fireEvent.change(claimInput, { target: { value: "用户未提交的草稿修改" } });
 
     act(() => {
@@ -718,7 +855,7 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
       }));
     });
     const dv = render(<DossiersView />);
-    fireEvent.click(screen.getByRole("tab", { name: "正反方立场碰撞墙" }));
+    fireEvent.click(screen.getByRole("tab", { name: "正反对比" }));
     dv.unmount();
     expect(errorSpy).not.toHaveBeenCalled();
 
@@ -733,11 +870,11 @@ describe("M4.3 Desktop 3-Column Workbench & Knowledge Dossiers (F18, F19)", () =
       thesisCards: [],
     });
     const emptyWb = render(<WorkbenchView />);
-    expect(emptyWb.container.textContent).toContain("暂无活跃学习包");
+    expect(emptyWb.container.textContent).toContain("暂无待读文章");
     emptyWb.unmount();
 
     const emptyDv = render(<DossiersView />);
-    expect(emptyDv.container.textContent).toContain("该领域下暂无母题卷宗");
+    expect(emptyDv.container.textContent).toContain("该分类暂无笔记");
     emptyDv.unmount();
   });
 });
