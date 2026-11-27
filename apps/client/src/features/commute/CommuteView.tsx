@@ -11,6 +11,7 @@ export interface CommuteViewProps {
   embeddedMode?: "read" | "standalone";
   onReaderModeChange?: (inReader: boolean) => void;
   onOpenImport?: () => void;
+  onNavigateNotes?: () => void;
 }
 
 const STANDALONE_TABS: Array<{
@@ -28,6 +29,7 @@ export function CommuteView({
   embeddedMode = "standalone",
   onReaderModeChange,
   onOpenImport,
+  onNavigateNotes,
 }: CommuteViewProps = {}) {
   const commuteSubView = useAppStore((s) => s.commuteSubView);
   const setCommuteSubView = useAppStore((s) => s.setCommuteSubView);
@@ -47,6 +49,13 @@ export function CommuteView({
         ? "reader"
         : "feed"
       : commuteSubView;
+
+  // Keep floating player open after starting playback (so pausing doesn't abruptly hide controls)
+  useEffect(() => {
+    if (audioState.isPlaying || isRecordingMemo) {
+      setAudioDockOpen(true);
+    }
+  }, [audioState.isPlaying, isRecordingMemo]);
 
   // Inform App shell when entering/exiting full-screen reader
   useEffect(() => {
@@ -77,12 +86,11 @@ export function CommuteView({
     return () => ro.disconnect();
   }, [embeddedMode, effectiveView]);
 
-  // Show floating 56px audio mini-player ONLY when audio is playing, user opened it in reader, or memo is recording
+  // Show floating 56px audio mini-player ONLY when audio is active/opened or recording
   // Never obstructs the feed at rest, nor the review/fluency tabs
   const showFloatingPlayer =
-    (effectiveView === "reader" &&
-      (audioDockOpen || audioState.isPlaying || isRecordingMemo)) ||
-    (effectiveView === "feed" && (audioState.isPlaying || isRecordingMemo));
+    (effectiveView === "reader" || effectiveView === "feed") &&
+    (audioDockOpen || audioState.isPlaying || isRecordingMemo);
 
   const bottomOffsetClass =
     embeddedMode === "read" && effectiveView === "feed"
@@ -141,6 +149,7 @@ export function CommuteView({
             audioDockOpen={audioDockOpen}
             onToggleAudioDock={() => setAudioDockOpen((v) => !v)}
             onOpenAudioDock={() => setAudioDockOpen(true)}
+            onNavigateNotes={onNavigateNotes}
           />
         )}
         {effectiveView === "fast_deck" && (
@@ -162,7 +171,16 @@ export function CommuteView({
         bottomOffsetClass={bottomOffsetClass}
         onOpenReader={
           effectiveView === "feed"
-            ? () => setCommuteSubView("reader")
+            ? () => {
+                const state = useAppStore.getState();
+                if (
+                  state.audioState.articleId &&
+                  state.audioState.articleId !== state.activeArticleId
+                ) {
+                  void state.selectArticle(state.audioState.articleId);
+                }
+                setCommuteSubView("reader");
+              }
             : undefined
         }
         onClose={() => setAudioDockOpen(false)}

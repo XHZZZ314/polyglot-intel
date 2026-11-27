@@ -12,6 +12,7 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Sparkles,
@@ -68,6 +69,8 @@ const LANG_FILTER_OPTIONS: Array<{ value: LangFilter; label: string }> = [
   { value: "de", label: "德语" },
 ];
 
+const SPEED_CYCLE = [0.75, 1.0, 1.25, 1.5] as const;
+
 const READ_STATUS_BADGE: Partial<Record<ReadStatus, string>> = {
   in_progress: "在读",
   completed: "已读",
@@ -92,11 +95,21 @@ export function WorkbenchView({
   const bundlesById = useAppStore((s) => s.bundlesById);
   const selectArticle = useAppStore((s) => s.selectArticle);
   const setArticleReadStatus = useAppStore((s) => s.setArticleReadStatus);
+  const toggleArticleReadStatus = useAppStore((s) => s.toggleArticleReadStatus);
+  const toggleArticleFluencyLoop = useAppStore(
+    (s) => s.toggleArticleFluencyLoop
+  );
+  const pullLiveNews = useAppStore((s) => s.pullLiveNews);
 
   const commuteFlags = useAppStore((s) => s.commuteFlags);
+  const localVoiceMemos = useAppStore((s) => s.localVoiceMemos);
+  const playVoiceMemo = useAppStore((s) => s.playVoiceMemo);
   const flagMoment = useAppStore((s) => s.flagMoment);
   const resolveFlag = useAppStore((s) => s.resolveFlag);
   const recordLookup = useAppStore((s) => s.recordLookup);
+  const lookupAnyWord = useAppStore((s) => s.lookupAnyWord);
+  const addWordToLexicalLedger = useAppStore((s) => s.addWordToLexicalLedger);
+  const translateSentence = useAppStore((s) => s.translateSentence);
   const slashMastered = useAppStore((s) => s.slashMastered);
   const answerMcq = useAppStore((s) => s.answerMcq);
 
@@ -109,8 +122,14 @@ export function WorkbenchView({
   const dossiers = useAppStore((s) => s.dossiers);
   const purifyToDossier = useAppStore((s) => s.purifyToDossier);
   const setDesktopTab = useAppStore((s) => s.setDesktopTab);
+  const isOfflineSimulated = useAppStore((s) => s.isOfflineSimulated);
 
   const audioState = useAppStore((s) => s.audioState);
+  const playbackRate = useAppStore((s) => s.playbackRate);
+  const setPlaybackRate = useAppStore((s) => s.setPlaybackRate);
+  const speakText = useAppStore((s) => s.speakText);
+  const ttsNotice = useAppStore((s) => s.ttsNotice);
+  const clearTtsNotice = useAppStore((s) => s.clearTtsNotice);
   const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
   const pauseAudio = useAppStore((s) => s.pauseAudio);
   const resumeAudio = useAppStore((s) => s.resumeAudio);
@@ -158,10 +177,14 @@ export function WorkbenchView({
   const [isPurifyOpen, setIsPurifyOpen] = useState(false);
   const [localImportOpen, setLocalImportOpen] = useState(false);
   const [audioToast, setAudioToast] = useState<string | null>(null);
+  const [miniPlayerDismissed, setMiniPlayerDismissed] = useState(false);
+  const [isPullingNews, setIsPullingNews] = useState(false);
+  const [feedNotice, setFeedNotice] = useState<string | null>(null);
 
   const revealedRef = useRef<Record<string, boolean>>({});
   const lastAppliedAnchorKeyRef = useRef<string | null>(null);
   const prevArticlesLenRef = useRef<number>(articles.length);
+  const suppressAutoReaderRef = useRef(false);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
 
   // Consume initialAnchor prop (once per anchor change) or pending Dossier jump-back anchor
@@ -196,14 +219,24 @@ export function WorkbenchView({
     }
   }, [initialAnchor, selectArticle]);
 
-  // Auto-switch to reader when a new article is imported
+  // Auto-switch to reader when a new article is manually imported (not during RSS feed refresh)
   useEffect(() => {
-    if (articles.length > prevArticlesLenRef.current) {
+    if (
+      articles.length > prevArticlesLenRef.current &&
+      !suppressAutoReaderRef.current
+    ) {
       setViewMode("reader");
       setShowInboxOnFeed(false);
     }
     prevArticlesLenRef.current = articles.length;
   }, [articles.length]);
+
+  // Re-open floating audio mini-player whenever playback starts
+  useEffect(() => {
+    if (audioState.isPlaying) {
+      setMiniPlayerDismissed(false);
+    }
+  }, [audioState.isPlaying, audioState.articleId]);
 
   // Reset PDF toggle when switching to an article without local PDF
   useEffect(() => {
@@ -398,18 +431,58 @@ export function WorkbenchView({
     showQuickToast("已标记当前段落");
   };
 
+  const handlePullLiveNews = async () => {
+    setIsPullingNews(true);
+    setFeedNotice(null);
+    suppressAutoReaderRef.current = true;
+    try {
+      const res = await pullLiveNews(langFilter);
+      setFeedNotice(
+        res.message ||
+          (res.addedCount > 0
+            ? `已拉取 ${res.addedCount} 篇最新外刊`
+            : "当前已是最新内容")
+      );
+    } catch (err) {
+      setFeedNotice(
+        err instanceof Error ? err.message : "拉取外刊失败，请检查网络连接。"
+      );
+    } finally {
+      setIsPullingNews(false);
+      setTimeout(() => {
+        suppressAutoReaderRef.current = false;
+      }, 0);
+    }
+  };
+
+  const handleCyclePlaybackRate = async () => {
+    const idx = SPEED_CYCLE.findIndex((r) => Math.abs(r - playbackRate) < 0.05);
+    const nextRate = SPEED_CYCLE[(idx + 1) % SPEED_CYCLE.length];
+    await setPlaybackRate(nextRate);
+    showQuickToast(`播放倍速 ${nextRate === 1 ? "1x" : `${nextRate}x`}`);
+  };
+
   const handleMiniPlayerVoiceMemo = async () => {
     const aid = audioState.articleId ?? activeBundle?.articleId ?? activeArticleId;
     if (!aid) return;
-    if (!isRecordingMemo) {
-      await startVoiceMemo();
-    } else {
-      await stopVoiceMemoAndFlag({
-        articleId: aid,
-        paragraphId: audioState.paragraphId ?? "p1",
-        trackHint: "both",
-      });
-      showQuickToast("语音笔记已保存");
+    try {
+      if (!isRecordingMemo) {
+        const started = await startVoiceMemo();
+        if (!started) {
+          showQuickToast("无法启动录音，请检查麦克风权限");
+        }
+      } else {
+        await stopVoiceMemoAndFlag({
+          articleId: aid,
+          paragraphId: audioState.paragraphId ?? "p1",
+          trackHint: "both",
+        });
+        showQuickToast("语音笔记已保存");
+      }
+    } catch (err) {
+      showQuickToast(
+        err instanceof Error ? err.message : "语音录制失败，请稍后重试"
+      );
     }
   };
 
@@ -484,17 +557,49 @@ export function WorkbenchView({
             <h1 className="text-[26px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
               阅读
             </h1>
-            {!onOpenImport && (
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleOpenImport}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-sm font-medium shadow-[var(--shadow-xs)] transition-colors"
+                data-testid="pull-live-news-btn"
+                disabled={isPullingNews}
+                onClick={() => void handlePullLiveNews()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] disabled:opacity-55 text-xs sm:text-sm font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               >
-                <Plus className="w-4 h-4" />
-                <span>导入文章</span>
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isPullingNews ? "animate-spin" : ""}`}
+                />
+                <span>{isPullingNews ? "拉取中..." : "拉取外刊"}</span>
               </button>
-            )}
+              {!onOpenImport && (
+                <button
+                  type="button"
+                  onClick={handleOpenImport}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-sm font-medium shadow-[var(--shadow-xs)] transition-colors cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>导入文章</span>
+                </button>
+              )}
+            </div>
           </header>
+
+          {feedNotice && (
+            <div
+              role="status"
+              data-testid="feed-pull-notice"
+              className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs text-[var(--text-secondary)] shadow-[var(--shadow-xs)]"
+            >
+              <span>{feedNotice}</span>
+              <button
+                type="button"
+                aria-label="关闭提示"
+                onClick={() => setFeedNotice(null)}
+                className="p-0.5 rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Language Filter Pills + 待整理 (N) Pill */}
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -557,6 +662,8 @@ export function WorkbenchView({
               activeFlagId={activeFlagId}
               onSelectFlag={handleSelectFlag}
               onResolveFlag={resolveFlag}
+              localVoiceMemos={localVoiceMemos}
+              onPlayVoiceMemo={playVoiceMemo}
             />
           ) : (
             <div className="space-y-6">
@@ -980,13 +1087,10 @@ export function WorkbenchView({
                         type="button"
                         role="menuitem"
                         onClick={() => {
-                          void setArticleReadStatus(
-                            activeArticle.id,
-                            "completed"
-                          );
+                          void toggleArticleReadStatus(activeArticle.id);
                           setMoreMenuOpen(false);
                         }}
-                        className="w-full px-3.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                        className="w-full px-3.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] flex items-center gap-2 cursor-pointer"
                       >
                         <Check className="w-3.5 h-3.5 text-[var(--success)]" />
                         <span>
@@ -1000,13 +1104,10 @@ export function WorkbenchView({
                         type="button"
                         role="menuitem"
                         onClick={() => {
-                          void setArticleReadStatus(
-                            activeArticle.id,
-                            "fluency_loop"
-                          );
+                          void toggleArticleFluencyLoop(activeArticle.id);
                           setMoreMenuOpen(false);
                         }}
-                        className="w-full px-3.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                        className="w-full px-3.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] flex items-center gap-2 cursor-pointer"
                       >
                         <Headphones className="w-3.5 h-3.5 text-[var(--accent)]" />
                         <span>
@@ -1089,6 +1190,10 @@ export function WorkbenchView({
                 onLookupTarget={(lang, lemma, surface, scope) =>
                   recordLookup(lang, lemma, surface, scope)
                 }
+                onSpeakText={speakText}
+                onLookupAnyWord={lookupAnyWord}
+                onAddWordToLedger={addWordToLexicalLedger}
+                onTranslateSentence={translateSentence}
                 showBilingual={showBilingual}
                 showSyntaxGlobal={showSyntaxGlobal}
                 showPdfView={showPdfView}
@@ -1104,6 +1209,7 @@ export function WorkbenchView({
                 onPlayParagraph={(pid, startSec) => {
                   const aid = activeBundle?.articleId ?? activeArticleId;
                   if (!aid) return;
+                  setMiniPlayerDismissed(false);
                   return playArticleParagraph(aid, pid, startSec);
                 }}
                 onFlagSentence={async ({
@@ -1129,7 +1235,18 @@ export function WorkbenchView({
                   if (!aid) return;
                   return setArticleReadStatus(aid, status);
                 }}
+                onToggleReadStatus={() => {
+                  const aid = activeBundle?.articleId ?? activeArticleId;
+                  if (!aid) return;
+                  return toggleArticleReadStatus(aid);
+                }}
+                onToggleFluencyLoop={() => {
+                  const aid = activeBundle?.articleId ?? activeArticleId;
+                  if (!aid) return;
+                  return toggleArticleFluencyLoop(aid);
+                }}
                 onOpenPurifyModal={() => setIsPurifyOpen(true)}
+                isOffline={isOfflineSimulated}
                 unlockedKana={unlockedKana}
                 unlockedPhonemes={unlockedPhonemes}
                 onToggleKana={toggleKana}
@@ -1168,13 +1285,50 @@ export function WorkbenchView({
         </div>
       )}
 
-      {/* Floating 56px Audio Mini-Player — ONLY visible when audio is actively playing */}
-      {audioState.isPlaying && audioState.articleId && (
+      {/* Dismissible TTS Notice Banner when mini-player is hidden */}
+      {ttsNotice && (!audioState.articleId || miniPlayerDismissed) && (
+        <div
+          role="status"
+          data-testid="tts-notice-banner"
+          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+110px)] -translate-x-1/2 z-40 w-[min(560px,calc(100%-2rem))] rounded-xl bg-[var(--bg-surface)] border border-[var(--highlight-border)] shadow-[var(--shadow-sm)] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[var(--highlight-ink)]"
+        >
+          <span>{ttsNotice}</span>
+          <button
+            type="button"
+            aria-label="关闭语音提示"
+            onClick={() => clearTtsNotice()}
+            className="p-1 rounded-lg hover:bg-[var(--bg-subtle)] shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Floating Audio Mini-Player — stays visible when PAUSED until dismissed via × */}
+      {audioState.articleId && !miniPlayerDismissed && (
         <div
           data-testid="floating-audio-player"
           aria-label="音频播放器"
-          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+110px)] -translate-x-1/2 z-40 w-[min(600px,calc(100%-2rem))] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-md)] overflow-hidden"
+          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+110px)] -translate-x-1/2 z-40 w-[min(640px,calc(100%-2rem))] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-md)] overflow-hidden"
         >
+          {ttsNotice && (
+            <div
+              role="status"
+              data-testid="tts-notice-banner"
+              className="px-3.5 py-1.5 bg-[var(--highlight-bg)]/60 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 text-[11px] text-[var(--highlight-ink)]"
+            >
+              <span className="truncate">{ttsNotice}</span>
+              <button
+                type="button"
+                aria-label="关闭语音提示"
+                onClick={() => clearTtsNotice()}
+                className="p-0.5 rounded hover:bg-[var(--bg-surface)]/70 shrink-0 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+
           {/* Scrubber along top edge */}
           <div className="relative h-1 w-full bg-[var(--bg-muted)]">
             <div
@@ -1200,17 +1354,23 @@ export function WorkbenchView({
                 onClick={() =>
                   void seekAudio(Math.max(0, audioState.positionSec - 10))
                 }
-                className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
+                className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" />
               </button>
               <button
                 type="button"
-                aria-label="暂停"
-                onClick={() => void pauseAudio()}
-                className="w-8 h-8 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white flex items-center justify-center transition-colors"
+                aria-label={audioState.isPlaying ? "暂停" : "继续播放"}
+                onClick={() =>
+                  void (audioState.isPlaying ? pauseAudio() : resumeAudio())
+                }
+                className="w-8 h-8 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white flex items-center justify-center transition-colors cursor-pointer"
               >
-                <Pause className="w-4 h-4" />
+                {audioState.isPlaying ? (
+                  <Pause className="w-4 h-4" />
+                ) : (
+                  <Play className="w-4 h-4 ml-0.5" />
+                )}
               </button>
               <button
                 type="button"
@@ -1223,7 +1383,7 @@ export function WorkbenchView({
                     )
                   )
                 }
-                className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
+                className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
               >
                 <RotateCw className="w-4 h-4" />
               </button>
@@ -1231,7 +1391,9 @@ export function WorkbenchView({
 
             <div className="min-w-0 flex-1 flex items-center gap-2">
               <span className="text-xs font-medium text-[var(--text-primary)] truncate">
-                {audioToast ?? activeAudioArticle?.title ?? "正在朗读"}
+                {audioToast ??
+                  activeAudioArticle?.title ??
+                  (audioState.isPlaying ? "正在朗读" : "已暂停")}
               </span>
               <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums shrink-0">
                 {formatTimeSec(audioState.positionSec)} /{" "}
@@ -1242,9 +1404,18 @@ export function WorkbenchView({
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
+                data-testid="mini-player-speed-btn"
+                aria-label="调整播放语速"
+                onClick={() => void handleCyclePlaybackRate()}
+                className="px-2 py-1 rounded-lg text-[11px] font-medium tabular-nums text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+              >
+                {playbackRate === 1 ? "1x" : `${playbackRate}x`}
+              </button>
+              <button
+                type="button"
                 aria-label="标记当前段落"
                 onClick={() => void handleMiniPlayerFlag()}
-                className="p-1.5 rounded-lg text-[var(--highlight-ink)] hover:bg-[var(--highlight-bg)] transition-colors"
+                className="p-1.5 rounded-lg text-[var(--highlight-ink)] hover:bg-[var(--highlight-bg)] transition-colors cursor-pointer"
               >
                 <Flag className="w-4 h-4" />
               </button>
@@ -1252,7 +1423,7 @@ export function WorkbenchView({
                 type="button"
                 aria-label={isRecordingMemo ? "结束语音笔记" : "语音笔记"}
                 onClick={() => void handleMiniPlayerVoiceMemo()}
-                className={`p-1.5 rounded-lg transition-colors ${
+                className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
                   isRecordingMemo
                     ? "bg-[var(--danger-soft)] text-[var(--danger)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
@@ -1266,9 +1437,12 @@ export function WorkbenchView({
               </button>
               <button
                 type="button"
-                aria-label="停止播放"
-                onClick={() => void pauseAudio()}
-                className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
+                aria-label="关闭播放器"
+                onClick={() => {
+                  void pauseAudio();
+                  setMiniPlayerDismissed(true);
+                }}
+                className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>

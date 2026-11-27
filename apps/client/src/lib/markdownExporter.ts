@@ -1,3 +1,5 @@
+import { Capacitor } from "@capacitor/core";
+import { Directory, Encoding, Filesystem } from "@capacitor/filesystem";
 import type {
   DossierRow,
   ExportMarkdownResponse,
@@ -9,6 +11,7 @@ import { USER_ID } from "./supabase";
 
 export interface ExportMarkdownResult extends ExportMarkdownResponse {
   mode: "server" | "offline_download";
+  nativeSavedPath?: string;
 }
 
 const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
@@ -197,6 +200,92 @@ export function downloadMarkdownFile(filename: string, markdown: string): boolea
   }
 }
 
+export async function copyMarkdownToClipboard(
+  markdown: string
+): Promise<boolean> {
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === "function"
+  ) {
+    try {
+      await navigator.clipboard.writeText(markdown);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+
+  if (typeof document !== "undefined" && document.body) {
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = markdown;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.top = "-9999px";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand("copy");
+      document.body.removeChild(textarea);
+      return Boolean(copied);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function shareMarkdownContent(
+  title: string,
+  markdown: string
+): Promise<boolean> {
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.share === "function"
+  ) {
+    try {
+      await navigator.share({ title, text: markdown });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function writeNativeMarkdownFile(
+  fileName: string,
+  markdown: string
+): Promise<string | undefined> {
+  if (!Capacitor.isNativePlatform()) return undefined;
+  try {
+    const docsPath = `PolyglotIntel/${fileName}`;
+    await Filesystem.writeFile({
+      path: docsPath,
+      data: markdown,
+      directory: Directory.Documents,
+      encoding: Encoding.UTF8,
+      recursive: true,
+    });
+    return `Documents/${docsPath}`;
+  } catch {
+    try {
+      const dataPath = `vault_export/${fileName}`;
+      await Filesystem.writeFile({
+        path: dataPath,
+        data: markdown,
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+        recursive: true,
+      });
+      return `AppData/${dataPath}`;
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 export async function exportDossierMarkdown(
   dossier: DossierRow,
   thesisCards: ThesisCardRow[],
@@ -232,12 +321,16 @@ export async function exportDossierMarkdown(
   );
   const safeSlug = sanitizeDossierSlug(dossier.slug);
   const fileName = `${safeSlug}.md`;
-  downloadMarkdownFile(fileName, markdown);
+  const nativeSavedPath = await writeNativeMarkdownFile(fileName, markdown);
+  if (!Capacitor.isNativePlatform()) {
+    downloadMarkdownFile(fileName, markdown);
+  }
 
   return {
     file_path: `vault_export/${fileName}`,
     markdown,
     exported_md_at: new Date().toISOString(),
     mode: "offline_download",
+    nativeSavedPath,
   };
 }

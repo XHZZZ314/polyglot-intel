@@ -21,6 +21,7 @@ import {
 } from "@/lib/seedData";
 import { useAppStore } from "@/store/useAppStore";
 import { WorkbenchView } from "@/features/workbench";
+import { IngestionPanel } from "@/features/workbench/IngestionPanel";
 import { sanitizeSvgFormula } from "@/features/workbench/types";
 import { DossiersView } from "@/features/dossiers";
 
@@ -876,5 +877,222 @@ describe("M4.3 Desktop Reading Workbench & Knowledge Dossiers (F18, F19)", () =>
     const emptyDv = render(<DossiersView />);
     expect(emptyDv.container.textContent).toContain("该分类暂无笔记");
     emptyDv.unmount();
+  });
+
+  it("allows pasting multi-paragraph content without a URL and offers 1-tap paste fallback on URL failure", async () => {
+    // 1. Paste content without URL in WorkbenchView modal
+    const wb = render(<WorkbenchView />);
+    const initialCount = useAppStore.getState().articles.length;
+
+    fireEvent.click(screen.getByRole("button", { name: "导入文章" }));
+    const modal = screen.getByRole("dialog", { name: "导入文章" });
+    fireEvent.click(within(modal).getByRole("tab", { name: "粘贴正文" }));
+    fireEvent.change(within(modal).getByLabelText("粘贴正文内容"), {
+      target: {
+        value:
+          "Liquidity conditions tightened sharply across repo desks.\n\nDealers trimmed balance sheet exposure ahead of quarter-end.",
+      },
+    });
+    fireEvent.click(within(modal).getByRole("button", { name: "导入正文" }));
+
+    await waitFor(() => {
+      expect(useAppStore.getState().articles.length).toBe(initialCount + 1);
+    });
+    expect(useAppStore.getState().activeBundle?.paragraphs.length).toBe(2);
+    wb.unmount();
+
+    // 2. Standalone IngestionPanel URL failure -> 1-tap 改为粘贴正文 pre-fills URL
+    const failingUrl = vi
+      .fn()
+      .mockRejectedValue(new Error("目标网页存在付费墙，无法自动抓取。"));
+    const noopBookmarklet = vi.fn();
+    const noopPdf = vi.fn();
+    render(
+      <IngestionPanel
+        onIngestUrl={failingUrl}
+        onIngestBookmarklet={noopBookmarklet}
+        onIngestPdf={noopPdf}
+      />
+    );
+    fireEvent.change(screen.getByLabelText("文章链接"), {
+      target: { value: "https://www.ft.com/content/paywalled-demo" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "导入并阅读" }));
+
+    const fallbackBtn = await screen.findByTestId("fallback-to-paste-btn");
+    fireEvent.click(fallbackBtn);
+    expect(screen.getByLabelText("原文链接")).toHaveValue(
+      "https://www.ft.com/content/paywalled-demo"
+    );
+  });
+
+  it("supports desktop any-word lookup, add-to-ledger, offline figure SVG, Satzklammer SVG, relay audio, and non-link local-pdf badge", async () => {
+    render(<WorkbenchView initialView="reader" />);
+
+    // 1. Click a non-target word in Finance sentence s1 -> Word Popover + add to ledger
+    const ledgerBefore = useAppStore.getState().lexicalLedger.length;
+    const anyWordBtn = screen.getByTestId("any-word-p1-s1-Treasury");
+    fireEvent.click(anyWordBtn);
+
+    const addBtn = await screen.findByTestId("add-to-ledger-btn");
+    expect(screen.getByTestId("popover-speak-word-btn")).toBeInTheDocument();
+    fireEvent.click(addBtn);
+
+    await waitFor(() => {
+      expect(useAppStore.getState().lexicalLedger.length).toBeGreaterThanOrEqual(
+        ledgerBefore + 1
+      );
+    });
+
+    // 2. AI article renders offline figure SVG fallback cleanly
+    fireEvent.change(screen.getByLabelText("切换文章"), {
+      target: { value: SEED_ARTICLE_AI_ID },
+    });
+    const figSvg = await screen.findByTestId("svg-figure-fig_sparse_router");
+    expect(figSvg.querySelector("svg")).not.toBeNull();
+
+    // 3. German article with 句法 active renders Satzklammer SVG & compound splits
+    fireEvent.change(screen.getByLabelText("切换文章"), {
+      target: { value: SEED_ARTICLE_DE_ID },
+    });
+    await waitFor(() => {
+      expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_DE_ID);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "阅读设置" }));
+    fireEvent.click(screen.getByRole("switch"));
+    expect(
+      await screen.findByTestId("desktop-morphology-p1")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("desktop-satzklammer-svg-p1")
+    ).toBeInTheDocument();
+
+    // 4. Finance article exposes 朗读 buttons on both JA & DE relay cards
+    fireEvent.change(screen.getByLabelText("切换文章"), {
+      target: { value: SEED_ARTICLE_FINANCE_ID },
+    });
+    await waitFor(() => {
+      expect(useAppStore.getState().activeArticleId).toBe(
+        SEED_ARTICLE_FINANCE_ID
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: /相关外语报道/ }));
+    const relayJaBtn = screen.getByTestId("play-relay-ja-btn");
+    const relayDeBtn = screen.getByTestId("play-relay-de-btn");
+    expect(relayJaBtn).toBeInTheDocument();
+    expect(relayDeBtn).toBeInTheDocument();
+    fireEvent.click(relayJaBtn);
+    await waitFor(() => {
+      expect(useAppStore.getState().audioState.paragraphId).toBe("p_ja_atomic");
+    });
+
+    // 5. Local PDF article shows non-link 本地 PDF badge (zero <a href="local-pdf://">)
+    const pdfFile = new File(["%PDF-1.4 mock"], "local-note.pdf", {
+      type: "application/pdf",
+    });
+    await act(async () => {
+      await useAppStore
+        .getState()
+        .ingestPdf(pdfFile, { domain: "ai", title: "Local Note PDF" });
+    });
+    expect(await screen.findByTestId("local-pdf-badge")).toHaveTextContent(
+      "本地 PDF"
+    );
+    expect(
+      document.querySelector('a[href^="local-pdf://"]')
+    ).toBeNull();
+  });
+
+  it("keeps floating mini-player visible when paused with speed toggle, plays voice memos in DeepDiveInbox, and creates/copies notes in DossiersView", async () => {
+    const playMemoSpy = vi
+      .spyOn(useAppStore.getState(), "playVoiceMemo")
+      .mockResolvedValue(true);
+
+    // Seed a local voice memo for the first commute flag
+    act(() => {
+      useAppStore.setState({
+        localVoiceMemos: {
+          [SEED_COMMUTE_FLAGS[0].id]: {
+            flagId: SEED_COMMUTE_FLAGS[0].id,
+            articleId: SEED_ARTICLE_FINANCE_ID,
+            mimeType: "audio/webm",
+            base64Data: "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=",
+            durationSec: 4,
+            createdAt: new Date().toISOString(),
+          },
+        },
+      });
+    });
+
+    const wb = render(<WorkbenchView />);
+    expect(screen.getByTestId("pull-live-news-btn")).toBeInTheDocument();
+
+    // DeepDiveInbox displays ▶ 播放语音 button for recorded memo
+    fireEvent.click(screen.getByTestId("toggle-inbox-pill"));
+    const memoPlayBtn = screen.getByTestId(
+      `play-voice-memo-${SEED_COMMUTE_FLAGS[0].id}`
+    );
+    fireEvent.click(memoPlayBtn);
+    expect(playMemoSpy).toHaveBeenCalledWith(SEED_COMMUTE_FLAGS[0].id);
+
+    // Start playback -> mini-player appears -> Pause keeps it visible -> Speed cycles -> Close hides it
+    await act(async () => {
+      await useAppStore
+        .getState()
+        .playArticleParagraph(SEED_ARTICLE_FINANCE_ID, "p1", 0);
+    });
+    const player = await screen.findByTestId("floating-audio-player");
+    expect(player).toBeInTheDocument();
+
+    fireEvent.click(within(player).getByRole("button", { name: "暂停" }));
+    await waitFor(() => {
+      expect(useAppStore.getState().audioState.isPlaying).toBe(false);
+    });
+    // Still visible after pause with 继续播放 control
+    expect(screen.getByTestId("floating-audio-player")).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("floating-audio-player")).getByRole("button", {
+        name: "继续播放",
+      })
+    ).toBeInTheDocument();
+
+    // Cycle playback speed 1x -> 1.25x
+    fireEvent.click(screen.getByTestId("mini-player-speed-btn"));
+    await waitFor(() => {
+      expect(useAppStore.getState().playbackRate).toBe(1.25);
+    });
+
+    // Dismiss via × button
+    fireEvent.click(screen.getByRole("button", { name: "关闭播放器" }));
+    expect(
+      screen.queryByTestId("floating-audio-player")
+    ).not.toBeInTheDocument();
+    wb.unmount();
+
+    // DossiersView: + 新建笔记 opens PurifyModal & 复制 Markdown copies cleanly
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    const beforeCards = useAppStore.getState().thesisCards.length;
+    render(<DossiersView />);
+
+    fireEvent.click(screen.getByTestId("copy-markdown-btn"));
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByTestId("create-note-btn"));
+    const noteDialog = screen.getByRole("dialog", { name: "保存为笔记卡片" });
+    fireEvent.change(within(noteDialog).getByLabelText("核心观点"), {
+      target: { value: "直接在专题笔记页创建的新卡片。" },
+    });
+    fireEvent.click(within(noteDialog).getByRole("button", { name: "保存笔记" }));
+
+    await waitFor(() => {
+      expect(useAppStore.getState().thesisCards.length).toBe(beforeCards + 1);
+    });
   });
 });

@@ -91,9 +91,14 @@ export function InlinePeekCapsule({
       ? FileText
       : ImageIcon;
 
+  const sanitizedSvg = asset.svgFormula
+    ? sanitizeSvgFormula(asset.svgFormula)
+    : "";
+
   let resolvedImageSrc: string | null = cachedObjectUrl;
   if (
     !resolvedImageSrc &&
+    !sanitizedSvg &&
     asset.r2ImageKey &&
     !isOfflineSimulated &&
     cacheChecked
@@ -105,9 +110,9 @@ export function InlinePeekCapsule({
     }
   }
 
-  const sanitizedSvg = asset.svgFormula
-    ? sanitizeSvgFormula(asset.svgFormula)
-    : "";
+  const shouldShowImageBlock = Boolean(
+    asset.r2ImageKey && (!sanitizedSvg || cachedObjectUrl)
+  );
 
   return (
     <div
@@ -141,7 +146,7 @@ export function InlinePeekCapsule({
 
       {expanded && (
         <div className="px-4 pb-4 pt-3 border-t border-[var(--border-subtle)] space-y-3">
-          {sanitizedSvg && (
+          {sanitizedSvg && !cachedObjectUrl && (
             <div
               className="rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] p-3 overflow-x-auto text-[var(--text-primary)]"
               data-testid={`inline-svg-${asset.assetId}`}
@@ -150,7 +155,7 @@ export function InlinePeekCapsule({
             />
           )}
 
-          {asset.r2ImageKey && (
+          {shouldShowImageBlock && (
             <div className="rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] p-2.5">
               {resolvedImageSrc && !imageError ? (
                 <img

@@ -3,12 +3,15 @@ import {
   BarChart2,
   BookMarked,
   BookOpen,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   CloudOff,
   Layers,
   Moon,
   Plus,
   RefreshCw,
+  Server,
   Sun,
   UploadCloud,
   X,
@@ -17,6 +20,14 @@ import { CommuteView, ReviewHub } from "@/features/commute";
 import { DashboardView } from "@/features/dashboard";
 import { DossiersView } from "@/features/dossiers";
 import { IngestionModal, WorkbenchView } from "@/features/workbench";
+import { writePendingWorkbenchAnchor } from "@/features/workbench/types";
+import {
+  testWorkerConnection,
+  useAppSettings,
+  type AiProviderKind,
+  type WorkerConnectionTestResult,
+} from "@/lib/appSettings";
+import { isSupabaseConfigured } from "@/lib/supabase";
 import { useReadingPrefs } from "@/lib/theme";
 import {
   useAppStore,
@@ -84,6 +95,14 @@ export default function App() {
   const initializeApp = useAppStore((s) => s.initializeApp);
 
   const { prefs, setTheme, toggleTheme } = useReadingPrefs();
+  const {
+    settings: appSettings,
+    updateSettings: updateAppSettings,
+    resetSettings: resetAppSettings,
+    workerConfigured,
+    aiConfigured,
+  } = useAppSettings();
+  const supabaseReady = isSupabaseConfigured();
 
   const [activeTab, setActiveTab] = useState<AppTab>(() =>
     desktopTabToAppTab(desktopTab)
@@ -91,6 +110,7 @@ export default function App() {
   const [mobileInReader, setMobileInReader] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
+  const [connectionPanelOpen, setConnectionPanelOpen] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
     detectNarrowViewport()
   );
@@ -98,12 +118,33 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
 
+  // Draft inputs for Connection & AI Settings
+  const [draftWorkerUrl, setDraftWorkerUrl] = useState(appSettings.workerUrl);
+  const [draftAiProvider, setDraftAiProvider] = useState<AiProviderKind>(
+    appSettings.aiProvider
+  );
+  const [draftAiBaseUrl, setDraftAiBaseUrl] = useState(appSettings.aiBaseUrl);
+  const [draftAiApiKey, setDraftAiApiKey] = useState(appSettings.aiApiKey);
+  const [draftAiModel, setDraftAiModel] = useState(appSettings.aiModel);
+  const [isTestingWorker, setIsTestingWorker] = useState(false);
+  const [workerTestResult, setWorkerTestResult] =
+    useState<WorkerConnectionTestResult | null>(null);
+  const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
+
   const prevDesktopTabRef = useRef<DesktopTab>(desktopTab);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     void initializeApp();
   }, [initializeApp]);
+
+  useEffect(() => {
+    setDraftWorkerUrl(appSettings.workerUrl);
+    setDraftAiProvider(appSettings.aiProvider);
+    setDraftAiBaseUrl(appSettings.aiBaseUrl);
+    setDraftAiApiKey(appSettings.aiApiKey);
+    setDraftAiModel(appSettings.aiModel);
+  }, [appSettings]);
 
   // Keep unified tab in sync if a child feature calls store.setDesktopTab directly
   useEffect(() => {
@@ -205,11 +246,15 @@ export default function App() {
     setSyncFeedback(null);
     try {
       const res = await flushOutbox();
-      setSyncFeedback(
-        res.remainingCount === 0
-          ? `已同步 ${res.flushedCount} 条记录`
-          : `仍有 ${res.remainingCount} 条待联网同步`
-      );
+      if (res.remainingCount === 0) {
+        setSyncFeedback(`已同步 ${res.flushedCount} 条记录`);
+      } else if (!workerConfigured && !supabaseReady) {
+        setSyncFeedback(
+          `当前为本地独立模式，${res.remainingCount} 条记录已安全保存在本机`
+        );
+      } else {
+        setSyncFeedback(`仍有 ${res.remainingCount} 条待联网同步`);
+      }
     } finally {
       setIsFlushing(false);
     }
@@ -224,23 +269,94 @@ export default function App() {
         setSyncFeedback("离线内容已更新");
       } else {
         await refreshArticles();
-        setSyncFeedback("文章列表已刷新");
+        setSyncFeedback(
+          workerConfigured ? "文章列表与离线缓存已刷新" : "离线内容已更新到本地缓存"
+        );
       }
     } finally {
       setIsSyncing(false);
     }
   };
 
-  const handleJumpToArticle = () => {
+  const handleSaveConnectionSettings = () => {
+    updateAppSettings({
+      workerUrl: draftWorkerUrl,
+      aiProvider: draftAiProvider,
+      aiBaseUrl: draftAiBaseUrl,
+      aiApiKey: draftAiApiKey,
+      aiModel: draftAiModel,
+    });
+    setWorkerTestResult(null);
+    setSettingsSavedMsg("连接与 AI 设置已保存在本机");
+    setTimeout(() => {
+      setSettingsSavedMsg((curr) =>
+        curr === "连接与 AI 设置已保存在本机" ? null : curr
+      );
+    }, 2400);
+  };
+
+  const handleResetConnectionSettings = () => {
+    resetAppSettings();
+    setWorkerTestResult(null);
+    setSettingsSavedMsg("已恢复为默认独立模式");
+    setTimeout(() => {
+      setSettingsSavedMsg((curr) =>
+        curr === "已恢复为默认独立模式" ? null : curr
+      );
+    }, 2400);
+  };
+
+  const handleTestWorker = async () => {
+    setIsTestingWorker(true);
+    setWorkerTestResult(null);
+    try {
+      const result = await testWorkerConnection(
+        draftWorkerUrl.trim() || undefined
+      );
+      setWorkerTestResult(result);
+    } finally {
+      setIsTestingWorker(false);
+    }
+  };
+
+  const handleJumpToArticle = useCallback(() => {
     handleSelectTab("read");
     if (effectiveMode === "mobile") {
       setCommuteSubView("reader");
       setMobileInReader(true);
     }
-  };
+  }, [effectiveMode, handleSelectTab, setCommuteSubView]);
+
+  const handleOpenArticleFromReview = useCallback(
+    (articleId: string) => {
+      const state = useAppStore.getState();
+      const targetId = articleId || state.activeArticleId;
+      if (targetId && targetId !== state.activeArticleId) {
+        void state.selectArticle(targetId);
+      }
+      if (effectiveMode === "desktop" && targetId) {
+        writePendingWorkbenchAnchor({ articleId: targetId, paragraphId: "p1" });
+      }
+      handleSelectTab("read");
+      if (effectiveMode === "mobile") {
+        setCommuteSubView("reader");
+        setMobileInReader(true);
+      }
+    },
+    [effectiveMode, handleSelectTab, setCommuteSubView]
+  );
+
+  const handleNavigateNotesFromReader = useCallback(() => {
+    setMobileInReader(false);
+    handleSelectTab("notes");
+  }, [handleSelectTab]);
 
   const handleImported = () => {
     setImportOpen(false);
+    const targetId = useAppStore.getState().activeArticleId;
+    if (effectiveMode === "desktop" && targetId) {
+      writePendingWorkbenchAnchor({ articleId: targetId, paragraphId: "p1" });
+    }
     handleSelectTab("read");
     if (effectiveMode === "mobile") {
       setCommuteSubView("reader");
@@ -256,6 +372,12 @@ export default function App() {
 
   const hasSyncAttention = isOfflineSimulated || pendingOutboxCount > 0;
 
+  const connectionStatusLabel = workerConfigured
+    ? "已配置个人服务"
+    : supabaseReady
+    ? "独立模式 · 云端同步就绪"
+    : "本地独立模式";
+
   const renderSyncPopover = () => {
     if (!syncPopoverOpen) return null;
 
@@ -265,7 +387,7 @@ export default function App() {
         role="dialog"
         aria-label="同步与界面设置"
         data-testid="sync-settings-popover"
-        className={`fixed z-50 w-72 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-[var(--text-primary)] shadow-[var(--shadow-md)] space-y-3.5 ${
+        className={`fixed z-50 w-80 max-w-[calc(100vw-1.5rem)] max-h-[82vh] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-[var(--text-primary)] shadow-[var(--shadow-md)] space-y-3.5 ${
           effectiveMode === "desktop"
             ? "bottom-16 left-4"
             : "top-14 right-3"
@@ -277,7 +399,7 @@ export default function App() {
             type="button"
             aria-label="关闭设置面板"
             onClick={() => setSyncPopoverOpen(false)}
-            className="rounded-lg p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors"
+            className="rounded-lg p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -298,7 +420,7 @@ export default function App() {
             data-testid="offline-toggle"
             aria-pressed={isOfflineSimulated}
             onClick={() => setOfflineSimulated(!isOfflineSimulated)}
-            className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors ${
+            className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer ${
               isOfflineSimulated
                 ? "bg-[var(--highlight-bg)] border-[var(--highlight-border)] text-[var(--highlight-ink)]"
                 : "bg-[var(--bg-subtle)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -321,7 +443,7 @@ export default function App() {
             data-testid="flush-outbox-btn"
             disabled={isOfflineSimulated || pendingOutboxCount === 0 || isFlushing}
             onClick={() => void handleFlushOutbox()}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] text-[var(--text-primary)] disabled:opacity-45 transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] text-[var(--text-primary)] disabled:opacity-45 transition-colors cursor-pointer"
           >
             <UploadCloud className="w-3.5 h-3.5" />
             立即同步
@@ -342,7 +464,7 @@ export default function App() {
             data-testid="sync-magazine-btn"
             disabled={isSyncing}
             onClick={() => void handleSyncOffline()}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--accent-soft)] hover:bg-[var(--accent-border)]/40 text-[var(--accent)] disabled:opacity-50 transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--accent-soft)] hover:bg-[var(--accent-border)]/40 text-[var(--accent)] disabled:opacity-50 transition-colors cursor-pointer"
           >
             <RefreshCw
               className={`w-3.5 h-3.5 ${isSyncing ? "animate-spin" : ""}`}
@@ -357,6 +479,165 @@ export default function App() {
           </p>
         )}
 
+        {/* Collapsible Connection & AI Settings */}
+        <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2.5">
+          <button
+            type="button"
+            data-testid="connection-settings-toggle"
+            aria-expanded={connectionPanelOpen}
+            onClick={() => setConnectionPanelOpen((open) => !open)}
+            className="w-full flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <Server className="w-3.5 h-3.5 text-[var(--text-tertiary)]" />
+              <span>连接与 AI 设置</span>
+            </span>
+            <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-tertiary)]">
+              <span>{aiConfigured ? "已配 AI" : "可选"}</span>
+              {connectionPanelOpen ? (
+                <ChevronDown className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" />
+              )}
+            </span>
+          </button>
+
+          {connectionPanelOpen && (
+            <div
+              data-testid="connection-settings-body"
+              className="rounded-xl bg-[var(--bg-subtle)]/75 border border-[var(--border-subtle)] p-3 space-y-3 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--text-tertiary)]">运行状态</span>
+                <span
+                  data-testid="connection-mode-badge"
+                  className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)]"
+                >
+                  {connectionStatusLabel}
+                </span>
+              </div>
+
+              {/* Optional Custom Worker URL */}
+              <div className="space-y-1.5">
+                <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                  个人服务地址（可选，留空独立运行）
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="url"
+                    aria-label="自定义服务地址"
+                    value={draftWorkerUrl}
+                    onChange={(e) => setDraftWorkerUrl(e.target.value)}
+                    placeholder="https://worker.example.com"
+                    className="flex-1 min-w-0 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    data-testid="test-worker-btn"
+                    disabled={isTestingWorker}
+                    onClick={() => void handleTestWorker()}
+                    className="shrink-0 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--bg-muted)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    {isTestingWorker ? "测试中" : "测试连接"}
+                  </button>
+                </div>
+                {workerTestResult && (
+                  <p
+                    data-testid="worker-test-result"
+                    className={`text-[11px] rounded-lg px-2 py-1 ${
+                      workerTestResult.ok
+                        ? "bg-[var(--success-soft)] text-[var(--success)]"
+                        : "bg-[var(--highlight-bg)] text-[var(--highlight-ink)]"
+                    }`}
+                  >
+                    {workerTestResult.message}
+                  </p>
+                )}
+              </div>
+
+              {/* Optional Direct AI Provider (BYOK stored locally only) */}
+              <div className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
+                <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                  精讲 AI 引擎（密钥仅存本机）
+                </label>
+                <select
+                  aria-label="AI 解析引擎"
+                  value={draftAiProvider}
+                  onChange={(e) =>
+                    setDraftAiProvider(e.target.value as AiProviderKind)
+                  }
+                  className="w-full rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                >
+                  <option value="none">不使用（本地离线解析）</option>
+                  <option value="gemini">Gemini</option>
+                  <option value="openai">OpenAI 兼容接口</option>
+                </select>
+
+                {draftAiProvider !== "none" && (
+                  <div className="space-y-2">
+                    <input
+                      type="password"
+                      aria-label="AI 密钥"
+                      value={draftAiApiKey}
+                      onChange={(e) => setDraftAiApiKey(e.target.value)}
+                      placeholder="输入 API Key（仅保存在本机）"
+                      className="w-full rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <input
+                      type="url"
+                      aria-label="AI 接口地址"
+                      value={draftAiBaseUrl}
+                      onChange={(e) => setDraftAiBaseUrl(e.target.value)}
+                      placeholder={
+                        draftAiProvider === "gemini"
+                          ? "接口地址（可选，默认官方地址）"
+                          : "接口地址（如 https://api.openai.com/v1）"
+                      }
+                      className="w-full rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      aria-label="AI 模型名称"
+                      value={draftAiModel}
+                      onChange={(e) => setDraftAiModel(e.target.value)}
+                      placeholder={
+                        draftAiProvider === "gemini"
+                          ? "模型（可选，默认 gemini-2.5-flash）"
+                          : "模型（可选，默认 gpt-4o-mini）"
+                      }
+                      className="w-full rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleResetConnectionSettings}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] transition-colors cursor-pointer"
+                >
+                  恢复默认
+                </button>
+                <button
+                  type="button"
+                  data-testid="save-app-settings-btn"
+                  onClick={handleSaveConnectionSettings}
+                  className="px-3 py-1 rounded-lg bg-[var(--accent-solid)] hover:bg-[var(--accent-solid-hover)] text-white text-[11px] font-medium transition-colors cursor-pointer"
+                >
+                  保存设置
+                </button>
+              </div>
+
+              {settingsSavedMsg && (
+                <p className="text-[11px] text-[var(--success)] bg-[var(--success-soft)] rounded-lg px-2 py-1">
+                  {settingsSavedMsg}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* Reading Theme */}
         <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
           <span className="text-xs text-[var(--text-secondary)]">阅读主题</span>
@@ -365,7 +646,7 @@ export default function App() {
               type="button"
               onClick={() => setTheme("light")}
               aria-pressed={prefs.theme === "light"}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                 prefs.theme === "light"
                   ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
                   : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
@@ -377,7 +658,7 @@ export default function App() {
               type="button"
               onClick={() => setTheme("dark")}
               aria-pressed={prefs.theme === "dark"}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                 prefs.theme === "dark"
                   ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
                   : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
@@ -405,7 +686,7 @@ export default function App() {
                   data-testid={`view-mode-${mode.id}`}
                   aria-pressed={active}
                   onClick={() => setViewModeOverride(mode.id)}
-                  className={`px-2 py-1 rounded-md text-xs font-medium transition-colors ${
+                  className={`px-2 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
                     active
                       ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
                       : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
@@ -429,6 +710,7 @@ export default function App() {
             embeddedMode="read"
             onReaderModeChange={setMobileInReader}
             onOpenImport={() => setImportOpen(true)}
+            onNavigateNotes={handleNavigateNotesFromReader}
           />
         );
       }
@@ -441,7 +723,7 @@ export default function App() {
     }
 
     if (activeTab === "review") {
-      return <ReviewHub />;
+      return <ReviewHub onOpenArticle={handleOpenArticleFromReview} />;
     }
 
     if (activeTab === "notes") {
@@ -550,7 +832,9 @@ export default function App() {
               <button
                 type="button"
                 data-testid="theme-toggle-btn"
-                aria-label={prefs.theme === "light" ? "切换深色主题" : "切换浅色主题"}
+                aria-label={
+                  prefs.theme === "light" ? "切换深色主题" : "切换浅色主题"
+                }
                 onClick={toggleTheme}
                 className="p-2 rounded-xl text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               >
@@ -589,7 +873,7 @@ export default function App() {
                     data-testid="open-import-btn"
                     aria-label="导入文章"
                     onClick={() => setImportOpen(true)}
-                    className="w-9 h-9 rounded-full inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors"
+                    className="w-9 h-9 rounded-full inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                   >
                     <Plus className="w-5 h-5" />
                   </button>
@@ -601,7 +885,7 @@ export default function App() {
                   aria-expanded={syncPopoverOpen}
                   aria-label="同步与设置"
                   onClick={() => setSyncPopoverOpen((v) => !v)}
-                  className="relative w-9 h-9 rounded-full inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors"
+                  className="relative w-9 h-9 rounded-full inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   {isOfflineSimulated ? (
                     <CloudOff className="w-[18px] h-[18px] text-[var(--highlight-ink)]" />
@@ -642,7 +926,7 @@ export default function App() {
                       data-testid={`nav-tab-${id}`}
                       aria-current={active ? "page" : undefined}
                       onClick={() => handleSelectTab(id)}
-                      className={`flex flex-col items-center justify-center gap-0.5 text-[11px] transition-colors ${
+                      className={`flex flex-col items-center justify-center gap-0.5 text-[11px] transition-colors cursor-pointer ${
                         active
                           ? "text-[var(--accent)] font-semibold"
                           : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)] font-medium"

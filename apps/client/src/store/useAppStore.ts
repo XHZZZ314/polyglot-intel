@@ -18,6 +18,7 @@ import {
   type ScaffoldTier,
   type StudyArticleRow,
   type StudyBundle,
+  type StudySentence,
   type StudyTarget,
   type ThesisCardRow,
   type TrackARequest,
@@ -25,15 +26,42 @@ import {
   type TrackBRequest,
   type TrackBResponse,
   type TrackHint,
+  type TtsLang,
   type TtsPreviewRequest,
   type TtsPreviewResponse,
+  type TtsSegment,
 } from "@polyglot-intel/contracts";
 import * as api from "@/lib/api";
+import { isWorkerReachableConfigured } from "@/lib/appSettings";
+import {
+  extractTextFromPdf,
+  fetchAndExtractWebArticle,
+  lookupWordDefinition,
+  parseLocalArticleToBundle,
+  pullLiveRssArticles,
+  translateTextOnline,
+  type WordLookupResult,
+} from "@/lib/localArticleParser";
+import {
+  clearPersistedLocalState,
+  loadLocalVoiceMemo,
+  loadPersistedLocalState,
+  saveLocalVoiceMemo,
+  savePersistedLocalState,
+  type LocalVoiceMemoRecord,
+} from "@/lib/localPersistence";
+import {
+  analyzeTrackACascade,
+  analyzeTrackBCascade,
+} from "@/lib/localStudyAnalyzer";
 import {
   exportDossierMarkdown as exportDossierMarkdownLib,
   type ExportMarkdownResult,
 } from "@/lib/markdownExporter";
-import { nativeAudioBridge } from "@/lib/nativeAudioBridge";
+import {
+  FALLBACK_OPUS_MEMO_BASE64,
+  nativeAudioBridge,
+} from "@/lib/nativeAudioBridge";
 import {
   deterministicFlagId,
   enqueueOutboxEvent,
@@ -49,8 +77,10 @@ import {
   syncMagazine,
   updateLocalArticleMeta,
   type FlushOutboxResult,
+  type FlushOutboxSender,
   type MagazineTelemetry,
   type PendingStatusPatch,
+  type StatusPatchSender,
 } from "@/lib/offlineMagazine";
 import {
   SEED_ARTICLES,
@@ -60,13 +90,23 @@ import {
   SEED_DOSSIERS,
   SEED_LEXICAL_LEDGER,
   SEED_THESIS_CARDS,
-  computeTransferAudit,
+  computeDynamicDashboardMetrics,
 } from "@/lib/seedData";
 import {
   fetchActiveMagazineFromSupabase,
   fetchCommuteFlagsFromSupabase,
   fetchDossiersFromSupabase,
   fetchLexicalLedgerFromSupabase,
+  fetchUserKanaPhonicsFromSupabase,
+  isSupabaseConfigured,
+  syncKanaPhonicsToSupabase,
+  updateArticleStatusInSupabase,
+  updateCommuteFlagStatusInSupabase,
+  upsertArticleToSupabase,
+  upsertCommuteFlagToSupabase,
+  upsertDossierToSupabase,
+  upsertLexicalRowToSupabase,
+  upsertThesisCardToSupabase,
   USER_ID,
 } from "@/lib/supabase";
 
@@ -91,6 +131,17 @@ export interface TrackBThreadItem {
   response: TrackBResponse;
 }
 
+export interface IngestArticleResult {
+  article: StudyArticleRow;
+  bundle: StudyBundle;
+  fetchWarning?: string;
+  pageCount?: number;
+}
+
+export interface IngestPdfOptions extends IngestPdfMeta {
+  lang?: CoreLang | "auto";
+}
+
 export interface AppState {
   // Articles & active bundle
   articles: StudyArticleRow[];
@@ -99,21 +150,24 @@ export interface AppState {
   activeBundle: StudyBundle | null;
   selectArticle: (id: string) => Promise<void>;
   refreshArticles: () => Promise<void>;
-  ingestUrl: (req: IngestUrlRequest) => Promise<{
-    article: StudyArticleRow;
-    bundle: StudyBundle;
-  }>;
-  ingestBookmarklet: (req: IngestBookmarkletRequest) => Promise<{
-    article: StudyArticleRow;
-    bundle: StudyBundle;
-  }>;
+  ingestUrl: (req: IngestUrlRequest) => Promise<IngestArticleResult>;
+  ingestBookmarklet: (
+    req: IngestBookmarkletRequest
+  ) => Promise<IngestArticleResult>;
   ingestPdf: (
     file: File | Blob,
-    meta?: IngestPdfMeta
-  ) => Promise<{ article: StudyArticleRow; bundle: StudyBundle }>;
+    meta?: IngestPdfOptions
+  ) => Promise<IngestArticleResult>;
+  pullLiveNews: (
+    langFilter?: CoreLang | "all"
+  ) => Promise<{ addedCount: number; message: string }>;
 
-  // Audio & NativeBridge
+  // Audio, TTS & NativeBridge
   audioState: AudioPlaybackState;
+  playbackRate: number;
+  ttsNotice: string | null;
+  clearTtsNotice: () => void;
+  localVoiceMemos: Record<string, LocalVoiceMemoRecord>;
   playArticleParagraph: (
     articleId: string,
     pid: string,
@@ -122,6 +176,11 @@ export interface AppState {
   pauseAudio: () => Promise<void>;
   resumeAudio: () => Promise<void>;
   seekAudio: (sec: number) => Promise<void>;
+  setPlaybackRate: (rate: number) => Promise<void>;
+  speakText: (text: string, lang: TtsLang, rate?: number) => Promise<void>;
+  stopSpeech: () => Promise<void>;
+  playVoiceMemo: (flagId: string) => Promise<boolean>;
+  stopVoiceMemoPlayback: () => void;
   isRecordingMemo: boolean;
   startVoiceMemo: (flagId?: string) => Promise<boolean>;
   stopVoiceMemoAndFlag: (params: {
@@ -132,11 +191,24 @@ export interface AppState {
     trackHint?: TrackHint;
   }) => Promise<CommuteFlagRow>;
 
-  // FSRS & Outbox
+  // Dictionary, Translation, FSRS & Outbox
   lexicalLedger: LexicalLedgerRow[];
   outbox: OutboxEvent[];
   pendingOutboxCount: number;
   lookedUpKeysInPass: Record<string, boolean>;
+  lookupAnyWord: (rawWord: string, lang: CoreLang) => Promise<WordLookupResult>;
+  addWordToLexicalLedger: (params: {
+    lang: CoreLang;
+    lemma: string;
+    surfaceForm?: string;
+    meaningZh?: string;
+    phonetic?: string;
+  }) => Promise<void>;
+  translateSentence: (
+    articleId: string,
+    paragraphId: string,
+    sentenceId: string
+  ) => Promise<string | null>;
   recordLookup: (
     lang: CoreLang,
     lemma: string,
@@ -220,6 +292,8 @@ export interface AppState {
     articleId: string,
     readStatus: ReadStatus
   ) => Promise<void>;
+  toggleArticleReadStatus: (articleId: string) => Promise<void>;
+  toggleArticleFluencyLoop: (articleId: string) => Promise<void>;
   syncOfflineMagazine: () => Promise<void>;
   initializeApp: () => Promise<void>;
   resetStoreForTesting: () => void;
@@ -246,6 +320,35 @@ function makeUuid(): string {
   return `${hex()}${hex()}-${hex()}-4${hex().slice(1)}-8${hex().slice(1)}-${hex()}${hex()}${hex()}`;
 }
 
+function clampRate(rate: number): number {
+  if (!Number.isFinite(rate)) return 1.0;
+  return Math.min(2.0, Math.max(0.5, Number(rate.toFixed(2))));
+}
+
+function formatTtsLangLabel(lang?: TtsLang): string {
+  switch (lang) {
+    case "ja":
+      return "日语";
+    case "de":
+      return "德语";
+    case "zh":
+      return "中文";
+    case "en":
+    default:
+      return "英语";
+  }
+}
+
+function isPlaceholderTranslation(text: string | null | undefined): boolean {
+  const trimmed = (text ?? "").trim();
+  if (!trimmed) return true;
+  return (
+    trimmed.startsWith("点击句子下方「译文」") ||
+    trimmed.startsWith("关键词参考：") ||
+    trimmed.startsWith("已保存链接")
+  );
+}
+
 function createDefaultTelemetry(): MagazineTelemetry {
   return {
     totalBytes: 0,
@@ -269,6 +372,130 @@ function cloneSeedBundles(): Record<string, StudyBundle> {
     string,
     StudyBundle
   >;
+}
+
+function buildDynamicMetricsFromSlice(slice: {
+  articles: StudyArticleRow[];
+  lexicalLedger: LexicalLedgerRow[];
+  dossiers: DossierRow[];
+  thesisCards: ThesisCardRow[];
+  unlockedKana: string[];
+  unlockedPhonemes: string[];
+}): DashboardMetricsResponse {
+  return computeDynamicDashboardMetrics({
+    articles: slice.articles,
+    lexicalLedger: slice.lexicalLedger,
+    dossiers: slice.dossiers,
+    thesisCards: slice.thesisCards,
+    unlockedKana: slice.unlockedKana,
+    unlockedPhonemes: slice.unlockedPhonemes,
+  });
+}
+
+function buildTtsPlaybackPlan(
+  bundle: StudyBundle | undefined,
+  article: StudyArticleRow | undefined,
+  pid: string,
+  explicitStartSec?: number
+): {
+  segments: TtsSegment[];
+  lang: TtsLang;
+  startSec: number;
+  durationSec: number;
+  forceDirectTts: boolean;
+} {
+  if (pid === "p_ja_atomic" && bundle?.triLingualRelayAttach?.jaAtomic) {
+    const ja = bundle.triLingualRelayAttach.jaAtomic;
+    const startSec = explicitStartSec ?? ja.audioStartSec ?? 0;
+    const endSec = Math.max(startSec + 4, ja.audioEndSec ?? startSec + 6);
+    return {
+      segments: [
+        {
+          paragraphId: "p_ja_atomic",
+          sentenceId: "ja_atomic",
+          text: ja.headline,
+          lang: "ja",
+          startSec,
+          endSec,
+        },
+      ],
+      lang: "ja",
+      startSec,
+      durationSec: endSec,
+      forceDirectTts: true,
+    };
+  }
+
+  if (pid === "p_de_atomic" && bundle?.triLingualRelayAttach?.deAtomic) {
+    const de = bundle.triLingualRelayAttach.deAtomic;
+    const startSec = explicitStartSec ?? de.audioStartSec ?? 0;
+    const endSec = Math.max(startSec + 4, de.audioEndSec ?? startSec + 6);
+    return {
+      segments: [
+        {
+          paragraphId: "p_de_atomic",
+          sentenceId: "de_atomic",
+          text: de.headline,
+          lang: "de",
+          startSec,
+          endSec,
+        },
+      ],
+      lang: "de",
+      startSec,
+      durationSec: endSec,
+      forceDirectTts: true,
+    };
+  }
+
+  const rawLang = bundle?.lang ?? article?.lang ?? "en";
+  const coreLang: TtsLang =
+    rawLang === "ja" || rawLang === "de" ? rawLang : "en";
+
+  const segments: TtsSegment[] = [];
+  let maxEndSec = 0;
+
+  for (const para of bundle?.paragraphs ?? []) {
+    maxEndSec = Math.max(maxEndSec, para.audioEndSec ?? 0);
+    for (const sent of para.sentences) {
+      const startSec = Number.isFinite(sent.audioStartSec)
+        ? sent.audioStartSec
+        : para.audioStartSec;
+      const endSec = Math.max(
+        startSec + 1,
+        Number.isFinite(sent.audioEndSec) ? sent.audioEndSec : para.audioEndSec
+      );
+      maxEndSec = Math.max(maxEndSec, endSec);
+      const trimmed = sent.rawText.trim();
+      if (trimmed) {
+        segments.push({
+          paragraphId: para.pid,
+          sentenceId: sent.sid,
+          text: trimmed,
+          lang: coreLang,
+          startSec,
+          endSec,
+        });
+      }
+    }
+  }
+
+  const para = bundle?.paragraphs.find((p) => p.pid === pid);
+  const startSec = explicitStartSec ?? para?.audioStartSec ?? 0;
+  const durationSec = Math.max(
+    1,
+    bundle?.audioTrack?.durationSec ??
+      article?.audio_duration_sec ??
+      (maxEndSec > 0 ? maxEndSec : 45)
+  );
+
+  return {
+    segments,
+    lang: coreLang,
+    startSec,
+    durationSec,
+    forceDirectTts: false,
+  };
 }
 
 function updateBundleTargetsForLemma(
@@ -321,8 +548,14 @@ function applyOptimisticLexicalUpdate(
     forceTier3Mastered?: boolean;
     surfaceForm?: string;
     isLapse?: boolean;
+    meaningZh?: string;
+    phonetic?: string;
   }
-): { nextLedger: LexicalLedgerRow[]; newTier: ScaffoldTier } {
+): {
+  nextLedger: LexicalLedgerRow[];
+  updatedRow: LexicalLedgerRow;
+  newTier: ScaffoldTier;
+} {
   const nowIso = new Date().toISOString();
   const normalizedLemma = lemma.trim().toLowerCase();
   const existingIdx = ledger.findIndex(
@@ -340,8 +573,8 @@ function applyOptimisticLexicalUpdate(
           lemma: lemma.trim(),
           surface_forms: opts.surfaceForm ? [opts.surfaceForm] : [lemma.trim()],
           pos_or_kind: "vocab",
-          zh_core_gloss: lemma.trim(),
-          spoken_counterpart: null,
+          zh_core_gloss: opts.meaningZh?.trim() || lemma.trim(),
+          spoken_counterpart: opts.phonetic?.trim() || null,
           false_friend_note: null,
           scaffold_tier: 0,
           fsrs_state: 1,
@@ -392,6 +625,13 @@ function applyOptimisticLexicalUpdate(
   const nextReviewMs = Date.now() + newStability * 24 * 60 * 60 * 1000;
   const updated: LexicalLedgerRow = {
     ...base,
+    zh_core_gloss:
+      opts.meaningZh?.trim() &&
+      (!base.zh_core_gloss || base.zh_core_gloss === base.lemma)
+        ? opts.meaningZh.trim()
+        : base.zh_core_gloss,
+    spoken_counterpart:
+      base.spoken_counterpart ?? opts.phonetic?.trim() ?? null,
     surface_forms: nextSurfaceForms,
     scaffold_tier: newTier,
     fsrs_state: newState,
@@ -408,7 +648,7 @@ function applyOptimisticLexicalUpdate(
       ? ledger.map((row, idx) => (idx === existingIdx ? updated : row))
       : [...ledger, updated];
 
-  return { nextLedger, newTier };
+  return { nextLedger, updatedRow: updated, newTier };
 }
 
 function resolveParagraphIdAtSec(
@@ -423,11 +663,39 @@ function resolveParagraphIdAtSec(
   return match?.pid ?? bundle.paragraphs[0]?.pid ?? fallbackPid;
 }
 
+function findSentenceInBundle(
+  bundle: StudyBundle | null | undefined,
+  sentenceId?: string | null,
+  selectedText?: string | null
+): StudySentence | null {
+  if (!bundle) return null;
+  if (sentenceId) {
+    for (const para of bundle.paragraphs) {
+      const hit = para.sentences.find((s) => s.sid === sentenceId);
+      if (hit) return hit;
+    }
+  }
+  const needle = (selectedText ?? "").trim().toLowerCase();
+  if (!needle) return null;
+  for (const para of bundle.paragraphs) {
+    const hit = para.sentences.find(
+      (s) =>
+        s.rawText.toLowerCase().includes(needle) ||
+        needle.includes(s.rawText.toLowerCase())
+    );
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function applyPendingArticlePatches(
   articles: StudyArticleRow[],
   patches: PendingStatusPatch[]
 ): StudyArticleRow[] {
-  const byId = new Map<string, Extract<PendingStatusPatch, { kind: "article_status" }>>();
+  const byId = new Map<
+    string,
+    Extract<PendingStatusPatch, { kind: "article_status" }>
+  >();
   for (const p of patches) {
     if (p.kind === "article_status") {
       byId.set(p.targetId, p);
@@ -438,7 +706,9 @@ function applyPendingArticlePatches(
     const patch = byId.get(art.id);
     if (!patch) return art;
     const isPinned =
-      patch.payload.is_pinned !== undefined ? patch.payload.is_pinned : art.is_pinned;
+      patch.payload.is_pinned !== undefined
+        ? patch.payload.is_pinned
+        : art.is_pinned;
     return {
       ...art,
       read_status: patch.payload.read_status ?? art.read_status,
@@ -452,7 +722,10 @@ function applyPendingFlagPatches(
   flags: CommuteFlagRow[],
   patches: PendingStatusPatch[]
 ): CommuteFlagRow[] {
-  const byId = new Map<string, Extract<PendingStatusPatch, { kind: "flag_status" }>>();
+  const byId = new Map<
+    string,
+    Extract<PendingStatusPatch, { kind: "flag_status" }>
+  >();
   for (const p of patches) {
     if (p.kind === "flag_status") {
       byId.set(p.targetId, p);
@@ -469,8 +742,105 @@ function applyPendingFlagPatches(
   });
 }
 
+function mergeArticlesPreservingLocal(
+  primary: StudyArticleRow[],
+  secondary: StudyArticleRow[]
+): StudyArticleRow[] {
+  const seen = new Set<string>();
+  const out: StudyArticleRow[] = [];
+  for (const art of primary) {
+    if (!art?.id || seen.has(art.id)) continue;
+    seen.add(art.id);
+    out.push(art);
+  }
+  for (const art of secondary) {
+    if (!art?.id || seen.has(art.id)) continue;
+    seen.add(art.id);
+    out.push(art);
+  }
+  return out;
+}
+
+function mergeLexicalLedgers(
+  remote: LexicalLedgerRow[],
+  local: LexicalLedgerRow[]
+): LexicalLedgerRow[] {
+  const byKey = new Map<string, LexicalLedgerRow>();
+  for (const row of local) {
+    byKey.set(`${row.lang}:${row.lemma.trim().toLowerCase()}`, row);
+  }
+  for (const row of remote) {
+    const key = `${row.lang}:${row.lemma.trim().toLowerCase()}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, row);
+    } else {
+      const remoteTs = row.last_review_at ? Date.parse(row.last_review_at) : 0;
+      const localTs = existing.last_review_at
+        ? Date.parse(existing.last_review_at)
+        : 0;
+      if (remoteTs >= localTs || row.reps >= existing.reps) {
+        byKey.set(key, row);
+      }
+    }
+  }
+  return Array.from(byKey.values());
+}
+
+function mergeById<T extends { id: string }>(remote: T[], local: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of remote) {
+    if (!item?.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+  }
+  for (const item of local) {
+    if (!item?.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+  }
+  return out;
+}
+
+const SEED_ARTICLE_ID_SET = new Set<string>(SEED_ARTICLES.map((a) => a.id));
+
+const SEED_ASSET_KEY_SET = (() => {
+  const keys = new Set<string>();
+  for (const art of SEED_ARTICLES) {
+    if (art.r2_audio_key) keys.add(art.r2_audio_key);
+    if (art.r2_bundle_key) keys.add(art.r2_bundle_key);
+  }
+  for (const bundle of Object.values(SEED_BUNDLES_BY_ID)) {
+    if (bundle.audioTrack?.r2Key) keys.add(bundle.audioTrack.r2Key);
+    for (const para of bundle.paragraphs) {
+      for (const asset of para.inlineAssets) {
+        if (asset.r2ImageKey) keys.add(asset.r2ImageKey);
+      }
+    }
+  }
+  return keys;
+})();
+
+function isBuiltInSeedArticleId(articleId: string): boolean {
+  return SEED_ARTICLE_ID_SET.has(articleId);
+}
+
+function isBuiltInSeedAssetKey(r2Key: string): boolean {
+  if (SEED_ASSET_KEY_SET.has(r2Key)) return true;
+  for (const seedId of SEED_ARTICLE_ID_SET) {
+    if (r2Key.includes(`/articles/${seedId}/`) || r2Key.includes(seedId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 let bridgeCleanupFns: Array<() => Promise<void>> = [];
 let bridgeListenersInitialized = false;
+let loadedAudioArticleId: string | null = null;
+let storeResetEpoch = 0;
+let pendingClearStatePromise: Promise<void> | null = null;
 
 async function teardownBridgeListeners(): Promise<void> {
   const fns = bridgeCleanupFns;
@@ -484,6 +854,158 @@ async function teardownBridgeListeners(): Promise<void> {
 export const useAppStore = create<AppState>((set, get) => {
   const initialBundles = cloneSeedBundles();
   const initialArticleId = SEED_ARTICLES[0]?.id ?? null;
+
+  const persistCurrentState = async (): Promise<void> => {
+    const epoch = storeResetEpoch;
+    const state = get();
+    if (epoch !== storeResetEpoch) return;
+    await savePersistedLocalState({
+      articles: state.articles,
+      bundlesById: state.bundlesById,
+      lexicalLedger: state.lexicalLedger,
+      dossiers: state.dossiers,
+      thesisCards: state.thesisCards,
+      commuteFlags: state.commuteFlags,
+      unlockedKana: state.unlockedKana,
+      unlockedPhonemes: state.unlockedPhonemes,
+      trackAResults: state.trackAResults,
+      trackBThreads: state.trackBThreads,
+      localVoiceMemos: state.localVoiceMemos,
+    }).catch(() => undefined);
+  };
+
+  const buildSupabaseStatusPatchSender = (): StatusPatchSender => ({
+    updateArticleStatus: async (articleId, patch, userId = USER_ID) => {
+      const ok = await updateArticleStatusInSupabase(
+        articleId,
+        {
+          read_status: patch.read_status,
+          is_pinned: patch.is_pinned,
+        },
+        userId
+      );
+      if (!ok) {
+        throw new api.ApiError("Supabase article status update failed", 503, true);
+      }
+      const art = get().articles.find((a) => a.id === articleId);
+      if (!art) {
+        throw new api.ApiError("Article not found locally", 404, false);
+      }
+      return {
+        article: {
+          ...art,
+          read_status: patch.read_status ?? art.read_status,
+          is_pinned: patch.is_pinned ?? art.is_pinned,
+        },
+      };
+    },
+    updateCommuteFlagStatus: async (flagId, inboxStatus, userId = USER_ID) => {
+      const ok = await updateCommuteFlagStatusInSupabase(
+        flagId,
+        inboxStatus,
+        userId
+      );
+      if (!ok) {
+        throw new api.ApiError("Supabase flag status update failed", 503, true);
+      }
+      const existing = get().commuteFlags.find((f) => f.id === flagId);
+      const updatedFlag: CommuteFlagRow = existing
+        ? { ...existing, inbox_status: inboxStatus }
+        : {
+            id: flagId,
+            user_id: userId,
+            article_id: get().activeArticleId ?? SEED_ARTICLES[0].id,
+            paragraph_id: "p1",
+            sentence_id: null,
+            selected_text: null,
+            audio_sec: null,
+            track_hint: "both",
+            voice_memo_r2_key: null,
+            voice_memo_transcript: null,
+            prewarmed_blue_card: null,
+            prewarmed_gold_card: null,
+            inbox_status: inboxStatus,
+            created_at: new Date().toISOString(),
+          };
+      return { flag: updatedFlag };
+    },
+  });
+
+  const buildSupabaseOutboxSender = (): FlushOutboxSender => ({
+    ...buildSupabaseStatusPatchSender(),
+    postFsrsEvents: async (events, userId = USER_ID) => {
+      const state = get();
+      let applied = 0;
+      for (const evt of events) {
+        if (evt.kind === "thesis_review" && evt.thesis_card_id) {
+          const card = state.thesisCards.find(
+            (c) => c.id === evt.thesis_card_id
+          );
+          if (card) {
+            const ok = await upsertThesisCardToSupabase(card, userId);
+            if (!ok) {
+              throw new api.ApiError(
+                "Supabase thesis card sync failed",
+                503,
+                true
+              );
+            }
+          }
+          applied += 1;
+        } else if (evt.lang && evt.lemma) {
+          const row = state.lexicalLedger.find(
+            (l) =>
+              l.lang === evt.lang &&
+              l.lemma.trim().toLowerCase() === evt.lemma!.trim().toLowerCase()
+          );
+          if (row) {
+            const ok = await upsertLexicalRowToSupabase(row, userId);
+            if (!ok) {
+              throw new api.ApiError(
+                "Supabase lexical ledger sync failed",
+                503,
+                true
+              );
+            }
+          }
+          applied += 1;
+        } else {
+          applied += 1;
+        }
+      }
+      return { applied, skipped_duplicates: 0, updated_items: [] };
+    },
+    createCommuteFlag: async (req) => {
+      const uid = req.user_id ?? USER_ID;
+      const fid = req.event_id
+        ? deterministicFlagId(uid, req.event_id)
+        : makeUuid();
+      const existing = get().commuteFlags.find((f) => f.id === fid);
+      const flag: CommuteFlagRow = existing ?? {
+        id: fid,
+        user_id: uid,
+        article_id: req.article_id,
+        paragraph_id: req.paragraph_id,
+        sentence_id: req.sentence_id ?? null,
+        selected_text: req.selected_text ?? null,
+        audio_sec: req.audio_sec ?? null,
+        track_hint: req.track_hint ?? "both",
+        voice_memo_r2_key: null,
+        voice_memo_transcript: req.voice_memo_base64
+          ? "[语音备忘待转写]"
+          : null,
+        prewarmed_blue_card: null,
+        prewarmed_gold_card: null,
+        inbox_status: "pending",
+        created_at: new Date().toISOString(),
+      };
+      const ok = await upsertCommuteFlagToSupabase(flag, uid);
+      if (!ok) {
+        throw new api.ApiError("Supabase commute flag sync failed", 503, true);
+      }
+      return { flag };
+    },
+  });
 
   const ensureBridgeListeners = async (): Promise<void> => {
     if (bridgeListenersInitialized) return;
@@ -513,14 +1035,16 @@ export const useAppStore = create<AppState>((set, get) => {
       "onPlaybackProgress",
       (evt) => {
         const state = get();
-        const bundle = evt.articleId
-          ? state.bundlesById[evt.articleId]
-          : undefined;
-        const resolvedPid = resolveParagraphIdAtSec(
-          bundle,
-          evt.positionSec,
-          state.audioState.paragraphId ?? "p1"
-        );
+        const aid = evt.articleId || state.audioState.articleId || "";
+        const bundle = aid ? state.bundlesById[aid] : undefined;
+        const resolvedPid =
+          evt.paragraphId && evt.paragraphId.trim()
+            ? evt.paragraphId
+            : resolveParagraphIdAtSec(
+                bundle,
+                evt.positionSec,
+                state.audioState.paragraphId ?? "p1"
+              );
         set((prev) => ({
           audioState: {
             ...prev.audioState,
@@ -529,13 +1053,62 @@ export const useAppStore = create<AppState>((set, get) => {
             positionSec: evt.positionSec,
             isPlaying: evt.isPlaying,
             durationSec:
-              bundle?.audioTrack?.durationSec ?? prev.audioState.durationSec,
+              bundle?.audioTrack?.durationSec ??
+              prev.audioState.durationSec,
           },
         }));
       }
     );
 
-    bridgeCleanupFns = [doubleTapHandle.remove, progressHandle.remove];
+    const completeHandle = await nativeAudioBridge.addListener(
+      "onPlaybackComplete",
+      (evt) => {
+        const state = get();
+        set((prev) => ({
+          audioState: { ...prev.audioState, isPlaying: false },
+        }));
+
+        const loopArticles = state.articles.filter(
+          (a) =>
+            a.read_status === "fluency_loop" &&
+            a.funnel_stage !== "COLD_ARCHIVE"
+        );
+        const curIdx = loopArticles.findIndex((a) => a.id === evt.articleId);
+        if (curIdx >= 0 && loopArticles.length > 1) {
+          const nextArt = loopArticles[(curIdx + 1) % loopArticles.length];
+          if (nextArt) {
+            void get().playArticleParagraph(nextArt.id, "p1", 0);
+          }
+        }
+      }
+    );
+
+    const ttsStatusHandle = await nativeAudioBridge.addListener(
+      "onTtsStatus",
+      (evt) => {
+        if (evt.available) {
+          set({ ttsNotice: null });
+          return;
+        }
+        if (evt.reason === "missing_language_data") {
+          const label = formatTtsLangLabel(evt.lang);
+          set({
+            ttsNotice: `系统缺少${label}离线语音包，请在手机「系统设置 → 文字转语音」中下载${label}语音数据。`,
+          });
+        } else if (evt.reason === "init_failed") {
+          set({
+            ttsNotice: "系统语音朗读引擎初始化失败，请检查手机语音设置后重试。",
+          });
+        }
+      }
+    );
+
+    bridgeCleanupFns = [
+      doubleTapHandle.remove,
+      progressHandle.remove,
+      completeHandle.remove,
+      ttsStatusHandle.remove,
+    ];
   };
 
   const enqueueFsrsEvent = async (item: FsrsEventItem): Promise<void> => {
@@ -566,9 +1139,14 @@ export const useAppStore = create<AppState>((set, get) => {
       positionSec: 0,
       isPlaying: false,
       durationSec:
-        (initialArticleId && initialBundles[initialArticleId]?.audioTrack?.durationSec) ||
+        (initialArticleId &&
+          initialBundles[initialArticleId]?.audioTrack?.durationSec) ||
         0,
     },
+    playbackRate: 1.0,
+    ttsNotice: null,
+    clearTtsNotice: () => set({ ttsNotice: null }),
+    localVoiceMemos: {},
     isRecordingMemo: false,
 
     lexicalLedger: [...SEED_LEXICAL_LEDGER],
@@ -599,7 +1177,11 @@ export const useAppStore = create<AppState>((set, get) => {
       const state = get();
       let bundle: StudyBundle | null = state.bundlesById[id] ?? null;
 
-      if (!bundle && !state.isOfflineSimulated) {
+      if (
+        !bundle &&
+        !state.isOfflineSimulated &&
+        isWorkerReachableConfigured()
+      ) {
         try {
           bundle = await api.fetchArticleBundle(id, USER_ID);
         } catch {
@@ -624,225 +1206,515 @@ export const useAppStore = create<AppState>((set, get) => {
     refreshArticles: async () => {
       if (get().isOfflineSimulated) return;
 
-      await flushPendingStatusPatches(
-        {
-          updateArticleStatus: api.updateArticleStatus,
-          updateCommuteFlagStatus: api.updateCommuteFlagStatus,
-        },
-        USER_ID
-      );
+      if (isWorkerReachableConfigured()) {
+        await flushPendingStatusPatches(
+          {
+            updateArticleStatus: api.updateArticleStatus,
+            updateCommuteFlagStatus: api.updateCommuteFlagStatus,
+          },
+          USER_ID
+        );
+      } else if (isSupabaseConfigured()) {
+        await flushPendingStatusPatches(
+          buildSupabaseStatusPatchSender(),
+          USER_ID
+        );
+      }
 
       let remoteArticles: StudyArticleRow[] | null = null;
-      try {
-        const res = await api.fetchArticles({ userId: USER_ID });
-        remoteArticles = res.articles;
-      } catch {
+      if (isWorkerReachableConfigured()) {
+        try {
+          const res = await api.fetchArticles({ userId: USER_ID });
+          remoteArticles = res.articles;
+        } catch {
+          remoteArticles = await fetchActiveMagazineFromSupabase(USER_ID);
+        }
+      } else {
         remoteArticles = await fetchActiveMagazineFromSupabase(USER_ID);
       }
 
-      if (!remoteArticles || remoteArticles.length === 0) return;
+      if (remoteArticles && remoteArticles.length > 0) {
+        const remainingPatches = await listPendingStatusPatches(
+          undefined,
+          USER_ID
+        );
+        const mergedWithLocal = mergeArticlesPreservingLocal(
+          remoteArticles,
+          get().articles
+        );
+        const mergedArticles = applyPendingArticlePatches(
+          mergedWithLocal,
+          remainingPatches
+        );
 
-      const remainingPatches = await listPendingStatusPatches(undefined, USER_ID);
-      const mergedArticles = applyPendingArticlePatches(
-        remoteArticles,
-        remainingPatches
-      );
-
-      const currentBundles = { ...get().bundlesById };
-      for (const art of mergedArticles) {
-        if (!currentBundles[art.id]) {
-          try {
-            currentBundles[art.id] = await api.fetchArticleBundle(
-              art.id,
-              USER_ID
-            );
-          } catch {
-            // Skip unreachable individual bundle
+        const currentBundles = { ...get().bundlesById };
+        if (isWorkerReachableConfigured()) {
+          for (const art of mergedArticles) {
+            if (!currentBundles[art.id]) {
+              try {
+                currentBundles[art.id] = await api.fetchArticleBundle(
+                  art.id,
+                  USER_ID
+                );
+              } catch {
+                // Skip unreachable individual bundle
+              }
+            }
           }
         }
-      }
 
-      const activeId = get().activeArticleId ?? mergedArticles[0]?.id ?? null;
-      set({
-        articles: mergedArticles,
-        bundlesById: currentBundles,
-        activeArticleId: activeId,
-        activeBundle: activeId ? currentBundles[activeId] ?? null : null,
-      });
+        const activeId = get().activeArticleId ?? mergedArticles[0]?.id ?? null;
+        set((prev) => ({
+          articles: mergedArticles,
+          bundlesById: currentBundles,
+          activeArticleId: activeId,
+          activeBundle: activeId ? currentBundles[activeId] ?? null : null,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            articles: mergedArticles,
+          }),
+        }));
+        await persistCurrentState();
+      }
 
       await get().syncOfflineMagazine();
     },
 
-    ingestUrl: async (req: IngestUrlRequest) => {
-      try {
-        const res = await api.ingestUrl(req);
+    ingestUrl: async (req: IngestUrlRequest): Promise<IngestArticleResult> => {
+      const state = get();
+      if (!state.isOfflineSimulated && isWorkerReachableConfigured()) {
+        try {
+          const res = await api.ingestUrl(req);
+          set((prev) => {
+            const nextArticles = [
+              res.article,
+              ...prev.articles.filter((a) => a.id !== res.article.id),
+            ];
+            const nextBundles = {
+              ...prev.bundlesById,
+              [res.article.id]: res.bundle,
+            };
+            return {
+              articles: nextArticles,
+              bundlesById: nextBundles,
+              activeArticleId: res.article.id,
+              activeBundle: res.bundle,
+              dashboardMetrics: buildDynamicMetricsFromSlice({
+                ...prev,
+                articles: nextArticles,
+              }),
+            };
+          });
+          await persistCurrentState();
+          void upsertArticleToSupabase(res.article, USER_ID);
+          return res;
+        } catch {
+          // Fall through to client-side direct extractor
+        }
+      }
+
+      if (!state.isOfflineSimulated) {
+        const extracted = await fetchAndExtractWebArticle(req.url);
+        if (extracted.ok && extracted.text.trim().length > 0) {
+          const parsed = parseLocalArticleToBundle({
+            userId: req.user_id ?? USER_ID,
+            title: req.title?.trim() || extracted.title,
+            rawText: extracted.text,
+            originalUrl: req.url,
+            publisher: extracted.sourceName,
+            lang: req.lang ?? extracted.lang,
+            domain: req.domain ?? extracted.domain,
+            ingestOrigin: "manual_url",
+            isPinned: req.is_pinned ?? true,
+            lexicalLedger: get().lexicalLedger,
+          });
+
+          set((prev) => {
+            const nextArticles = [
+              parsed.article,
+              ...prev.articles.filter((a) => a.id !== parsed.article.id),
+            ];
+            const nextBundles = {
+              ...prev.bundlesById,
+              [parsed.article.id]: parsed.bundle,
+            };
+            return {
+              articles: nextArticles,
+              bundlesById: nextBundles,
+              activeArticleId: parsed.article.id,
+              activeBundle: parsed.bundle,
+              dashboardMetrics: buildDynamicMetricsFromSlice({
+                ...prev,
+                articles: nextArticles,
+              }),
+            };
+          });
+          await persistCurrentState();
+          void upsertArticleToSupabase(parsed.article, USER_ID);
+          return parsed;
+        }
+
+        const warning =
+          extracted.error ||
+          "该网页受付费墙或访问限制，暂无法直接抓取正文，建议使用「粘贴正文」导入全文。";
+        const fallbackParsed = parseLocalArticleToBundle({
+          userId: req.user_id ?? USER_ID,
+          title: req.title?.trim() || extracted.title || `已保存链接：${req.url}`,
+          rawText: warning,
+          originalUrl: req.url,
+          publisher: extracted.sourceName || "手动导入",
+          lang: req.lang ?? extracted.lang ?? "en",
+          domain: req.domain ?? extracted.domain ?? "finance",
+          ingestOrigin: "manual_url",
+          isPinned: req.is_pinned ?? true,
+          lexicalLedger: get().lexicalLedger,
+        });
         set((prev) => {
-          const nextArticles = [
-            res.article,
-            ...prev.articles.filter((a) => a.id !== res.article.id),
-          ];
+          const nextArticles = [fallbackParsed.article, ...prev.articles];
           const nextBundles = {
             ...prev.bundlesById,
-            [res.article.id]: res.bundle,
+            [fallbackParsed.article.id]: fallbackParsed.bundle,
           };
           return {
             articles: nextArticles,
             bundlesById: nextBundles,
-            activeArticleId: res.article.id,
-            activeBundle: res.bundle,
+            activeArticleId: fallbackParsed.article.id,
+            activeBundle: fallbackParsed.bundle,
+            dashboardMetrics: buildDynamicMetricsFromSlice({
+              ...prev,
+              articles: nextArticles,
+            }),
           };
         });
-        return res;
-      } catch {
-        const id = makeUuid();
-        const nowIso = new Date().toISOString();
-        const title = req.title?.trim() || `离线链接：${req.url}`;
-        const lang = req.lang ?? "en";
-        const domain = req.domain ?? "finance";
-        const article: StudyArticleRow = {
-          id,
-          user_id: req.user_id ?? USER_ID,
-          source_id: null,
-          same_event_cluster_id: null,
-          funnel_stage: "L2_BUNDLE",
-          ingest_origin: "manual_url",
-          lang,
-          domain,
-          title,
-          original_url: req.url,
-          pulse_summary_zh: {
-            thesis: `已保存文章链接：${title}`,
-            causal_chain: ["联网后将自动补全全文精读与音频"],
-            worth_reading_reason: "手动导入的置顶文章",
-          },
-          r2_bundle_key: `users/${USER_ID}/bundles/${id}/bundle.v1.json`,
-          r2_audio_key: null,
-          audio_duration_sec: 15,
-          is_pinned: req.is_pinned ?? true,
-          read_status: "unread",
-          published_at: nowIso,
-          expires_at: null,
-          created_at: nowIso,
-        };
-        const rawText = `Article link saved offline: ${req.url}. Connect to fetch full text and audio.`;
-        const bundle: StudyBundle = {
-          bundleVersion: "1.0",
-          articleId: id,
-          lang,
-          renderMode: "FULL_ARTICLE",
-          domain,
-          title,
-          sourceMeta: {
-            publisher: "手动导入",
-            publishedAt: nowIso,
-            originalUrl: req.url,
-            hasLocalPdf: false,
-          },
-          executivePulse: {
-            coreThesis: `已导入：${title}`,
-            causalChain: [req.url],
-            knownConceptsFolded: [],
-          },
-          audioTrack: null,
-          paragraphs: [
-            {
-              pid: "p1",
-              isFoldedL1Concept: false,
-              foldedSummaryZh: null,
-              audioStartSec: 0,
-              audioEndSec: 15,
-              sentences: [
-                {
-                  sid: "s1",
-                  audioStartSec: 0,
-                  audioEndSec: 15,
-                  rawText,
-                  zhTranslation: `已保存链接 ${req.url}，联网后可自动获取完整正文与精读解析。`,
-                  xray: {
-                    subjectRanges: [[0, 15]],
-                    verbRanges: [[16, 22]],
-                    objectRanges: [],
-                    dimClauseRanges: [],
-                    syntaxArcs: [],
-                  },
-                  targets: [],
-                  jaDeMorphology: null,
-                },
-              ],
-              inlineAssets: [],
-            },
-          ],
-          triLingualRelayAttach: null,
-        };
-
-        set((prev) => ({
-          articles: [article, ...prev.articles],
-          bundlesById: { ...prev.bundlesById, [id]: bundle },
-          activeArticleId: id,
-          activeBundle: bundle,
-        }));
-        return { article, bundle };
+        await persistCurrentState();
+        void upsertArticleToSupabase(fallbackParsed.article, USER_ID);
+        return { ...fallbackParsed, fetchWarning: warning };
       }
+
+      // Offline simulated fallback: save bookmark cleanly with honest Chinese notice
+      const warning =
+        "当前处于离线模式，已先保存原文链接；如需立即精读，请切换「粘贴正文」导入全文。";
+      const offlineParsed = parseLocalArticleToBundle({
+        userId: req.user_id ?? USER_ID,
+        title: req.title?.trim() || `离线链接：${req.url}`,
+        rawText: warning,
+        originalUrl: req.url,
+        publisher: "手动导入",
+        lang: req.lang ?? "en",
+        domain: req.domain ?? "finance",
+        ingestOrigin: "manual_url",
+        isPinned: req.is_pinned ?? true,
+        lexicalLedger: get().lexicalLedger,
+      });
+
+      set((prev) => {
+        const nextArticles = [offlineParsed.article, ...prev.articles];
+        const nextBundles = {
+          ...prev.bundlesById,
+          [offlineParsed.article.id]: offlineParsed.bundle,
+        };
+        return {
+          articles: nextArticles,
+          bundlesById: nextBundles,
+          activeArticleId: offlineParsed.article.id,
+          activeBundle: offlineParsed.bundle,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            articles: nextArticles,
+          }),
+        };
+      });
+      await persistCurrentState();
+      return { ...offlineParsed, fetchWarning: warning };
     },
 
-    ingestBookmarklet: async (req: IngestBookmarkletRequest) => {
-      try {
-        const res = await api.ingestBookmarklet(req);
-        set((prev) => ({
-          articles: [
-            res.article,
-            ...prev.articles.filter((a) => a.id !== res.article.id),
-          ],
-          bundlesById: {
+    ingestBookmarklet: async (
+      req: IngestBookmarkletRequest
+    ): Promise<IngestArticleResult> => {
+      const state = get();
+      if (!state.isOfflineSimulated && isWorkerReachableConfigured()) {
+        try {
+          const res = await api.ingestBookmarklet(req);
+          set((prev) => {
+            const nextArticles = [
+              res.article,
+              ...prev.articles.filter((a) => a.id !== res.article.id),
+            ];
+            const nextBundles = {
+              ...prev.bundlesById,
+              [res.article.id]: res.bundle,
+            };
+            return {
+              articles: nextArticles,
+              bundlesById: nextBundles,
+              activeArticleId: res.article.id,
+              activeBundle: res.bundle,
+              dashboardMetrics: buildDynamicMetricsFromSlice({
+                ...prev,
+                articles: nextArticles,
+              }),
+            };
+          });
+          await persistCurrentState();
+          void upsertArticleToSupabase(res.article, USER_ID);
+          return res;
+        } catch {
+          // Fall through to local multi-paragraph parser
+        }
+      }
+
+      const contentText = req.content_text?.trim() ?? "";
+      if (contentText.length > 0) {
+        const parsed = parseLocalArticleToBundle({
+          userId: req.user_id ?? USER_ID,
+          title: req.title?.trim() || undefined,
+          rawText: contentText,
+          originalUrl: req.url?.trim() || null,
+          lang: req.lang ?? "auto",
+          domain: req.domain ?? "auto",
+          ingestOrigin: "bookmarklet",
+          isPinned: true,
+          lexicalLedger: get().lexicalLedger,
+        });
+
+        set((prev) => {
+          const nextArticles = [
+            parsed.article,
+            ...prev.articles.filter((a) => a.id !== parsed.article.id),
+          ];
+          const nextBundles = {
             ...prev.bundlesById,
-            [res.article.id]: res.bundle,
-          },
-          activeArticleId: res.article.id,
-          activeBundle: res.bundle,
-        }));
-        return res;
-      } catch {
+            [parsed.article.id]: parsed.bundle,
+          };
+          return {
+            articles: nextArticles,
+            bundlesById: nextBundles,
+            activeArticleId: parsed.article.id,
+            activeBundle: parsed.bundle,
+            dashboardMetrics: buildDynamicMetricsFromSlice({
+              ...prev,
+              articles: nextArticles,
+            }),
+          };
+        });
+        await persistCurrentState();
+        if (!state.isOfflineSimulated) {
+          void upsertArticleToSupabase(parsed.article, USER_ID);
+        }
+        return parsed;
+      }
+
+      // Only fall back to URL extraction when content_text was left blank
+      if (req.url?.trim()) {
         return get().ingestUrl({
           user_id: req.user_id,
-          url: req.url,
+          url: req.url.trim(),
           title: req.title ?? "网页剪藏",
           domain: req.domain,
           lang: req.lang,
           is_pinned: true,
         });
       }
-    },
 
-    ingestPdf: async (file: File | Blob, meta?: IngestPdfMeta) => {
-      try {
-        const res = await api.ingestPdf(file, meta);
-        set((prev) => ({
-          articles: [
-            res.article,
-            ...prev.articles.filter((a) => a.id !== res.article.id),
-          ],
+      const emptyParsed = parseLocalArticleToBundle({
+        userId: req.user_id ?? USER_ID,
+        title: req.title?.trim() || "空白粘贴文章",
+        rawText: req.title?.trim() || "请粘贴文章正文内容。",
+        originalUrl: null,
+        lang: req.lang ?? "auto",
+        domain: req.domain ?? "finance",
+        ingestOrigin: "bookmarklet",
+        isPinned: true,
+        lexicalLedger: get().lexicalLedger,
+      });
+      set((prev) => {
+        const nextArticles = [emptyParsed.article, ...prev.articles];
+        return {
+          articles: nextArticles,
           bundlesById: {
             ...prev.bundlesById,
-            [res.article.id]: res.bundle,
+            [emptyParsed.article.id]: emptyParsed.bundle,
           },
-          activeArticleId: res.article.id,
-          activeBundle: res.bundle,
-        }));
-        return res;
-      } catch {
-        const fileName =
-          typeof File !== "undefined" && file instanceof File
-            ? file.name
-            : "uploaded.pdf";
-        return get().ingestUrl({
-          user_id: meta?.user_id,
-          url: `local-pdf://${fileName}`,
-          title: meta?.title ?? fileName,
-          domain: meta?.domain ?? "ai",
-          lang: "en",
-          is_pinned: true,
-        });
+          activeArticleId: emptyParsed.article.id,
+          activeBundle: emptyParsed.bundle,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            articles: nextArticles,
+          }),
+        };
+      });
+      await persistCurrentState();
+      return emptyParsed;
+    },
+
+    ingestPdf: async (
+      file: File | Blob,
+      meta?: IngestPdfOptions
+    ): Promise<IngestArticleResult> => {
+      const state = get();
+      if (!state.isOfflineSimulated && isWorkerReachableConfigured()) {
+        try {
+          const res = await api.ingestPdf(file, meta);
+          set((prev) => {
+            const nextArticles = [
+              res.article,
+              ...prev.articles.filter((a) => a.id !== res.article.id),
+            ];
+            const nextBundles = {
+              ...prev.bundlesById,
+              [res.article.id]: res.bundle,
+            };
+            return {
+              articles: nextArticles,
+              bundlesById: nextBundles,
+              activeArticleId: res.article.id,
+              activeBundle: res.bundle,
+              dashboardMetrics: buildDynamicMetricsFromSlice({
+                ...prev,
+                articles: nextArticles,
+              }),
+            };
+          });
+          await persistCurrentState();
+          void upsertArticleToSupabase(res.article, USER_ID);
+          return res;
+        } catch {
+          // Fall through to real client-side PDF text extraction
+        }
       }
+
+      const fileName =
+        typeof File !== "undefined" && file instanceof File
+          ? file.name
+          : "uploaded.pdf";
+      const extracted = await extractTextFromPdf(file, fileName);
+      const explicitTitle = meta?.title?.trim();
+      const effectiveTitle =
+        explicitTitle || (extracted.ok ? extracted.title : fileName) || fileName;
+
+      const parsed = parseLocalArticleToBundle({
+        userId: meta?.user_id ?? USER_ID,
+        title: effectiveTitle,
+        rawText:
+          extracted.ok && extracted.text.trim().length > 0
+            ? extracted.text
+            : extracted.error ||
+              "未能从该 PDF 提取到可选中文字（可能是纯图片扫描件），建议复制文本后使用「粘贴正文」导入。",
+        originalUrl: `local-pdf://${fileName}`,
+        publisher: extracted.ok
+          ? `本地 PDF · 共 ${extracted.pageCount} 页`
+          : "本地 PDF",
+        lang:
+          meta?.lang && meta.lang !== "auto"
+            ? meta.lang
+            : extracted.ok
+            ? extracted.lang
+            : "en",
+        domain: meta?.domain ?? extracted.domain ?? "ai",
+        ingestOrigin: "manual_pdf",
+        hasLocalPdf: true,
+        isPinned: true,
+        lexicalLedger: get().lexicalLedger,
+      });
+
+      set((prev) => {
+        const nextArticles = [
+          parsed.article,
+          ...prev.articles.filter((a) => a.id !== parsed.article.id),
+        ];
+        const nextBundles = {
+          ...prev.bundlesById,
+          [parsed.article.id]: parsed.bundle,
+        };
+        return {
+          articles: nextArticles,
+          bundlesById: nextBundles,
+          activeArticleId: parsed.article.id,
+          activeBundle: parsed.bundle,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            articles: nextArticles,
+          }),
+        };
+      });
+      await persistCurrentState();
+      if (!state.isOfflineSimulated) {
+        void upsertArticleToSupabase(parsed.article, USER_ID);
+      }
+
+      return {
+        ...parsed,
+        pageCount: extracted.pageCount,
+        fetchWarning: extracted.ok ? undefined : extracted.error,
+      };
+    },
+
+    pullLiveNews: async (langFilter: CoreLang | "all" = "all") => {
+      const state = get();
+      if (state.isOfflineSimulated) {
+        return {
+          addedCount: 0,
+          message: "当前处于离线模式，关闭离线模式即可拉取最新外刊。",
+        };
+      }
+
+      const existingUrls = new Set<string>();
+      const existingTitles = new Set<string>();
+      for (const art of state.articles) {
+        if (art.original_url) existingUrls.add(art.original_url);
+        existingTitles.add(art.title.trim().toLowerCase());
+      }
+
+      const res = await pullLiveRssArticles({
+        langFilter,
+        maxItems: 6,
+        lexicalLedger: state.lexicalLedger,
+        existingUrls,
+      });
+
+      const freshItems = res.items.filter(
+        (it) => !existingTitles.has(it.article.title.trim().toLowerCase())
+      );
+
+      if (freshItems.length === 0) {
+        return {
+          addedCount: 0,
+          message:
+            res.error ||
+            (res.fetchedFeeds > 0
+              ? "已是最新外刊列表，暂无新增文章。"
+              : "暂时无法连接外刊订阅源，已保留本地精选文章。"),
+        };
+      }
+
+      set((prev) => {
+        const nextBundles = { ...prev.bundlesById };
+        for (const item of freshItems) {
+          nextBundles[item.article.id] = item.bundle;
+        }
+        const nextArticles = [
+          ...freshItems.map((it) => it.article),
+          ...prev.articles,
+        ];
+        return {
+          articles: nextArticles,
+          bundlesById: nextBundles,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            articles: nextArticles,
+          }),
+        };
+      });
+
+      await persistCurrentState();
+      for (const item of freshItems) {
+        void upsertArticleToSupabase(item.article, USER_ID);
+      }
+
+      return {
+        addedCount: freshItems.length,
+        message: `已拉取 ${freshItems.length} 篇最新外刊`,
+      };
     },
 
     playArticleParagraph: async (
@@ -854,21 +1726,31 @@ export const useAppStore = create<AppState>((set, get) => {
       const state = get();
       const bundle = state.bundlesById[articleId];
       const article = state.articles.find((a) => a.id === articleId);
-      const para = bundle?.paragraphs.find((p) => p.pid === pid);
-      const effectiveStart = startSec ?? para?.audioStartSec ?? 0;
+      const plan = buildTtsPlaybackPlan(bundle, article, pid, startSec);
+
       const r2Key = article?.r2_audio_key ?? bundle?.audioTrack?.r2Key ?? null;
+      const isSeedArticle = isBuiltInSeedArticleId(articleId);
+      const hasRemoteMediaHost =
+        Boolean(import.meta.env.VITE_R2_PUBLIC_OR_SIGNED_ENDPOINT?.trim()) ||
+        isWorkerReachableConfigured();
       const filePath =
-        r2Key && !state.isOfflineSimulated
+        !isSeedArticle &&
+        !plan.forceDirectTts &&
+        r2Key &&
+        !state.isOfflineSimulated &&
+        hasRemoteMediaHost
           ? api.getMediaUrl(r2Key)
-          : `seed://${articleId}/narration.opus`;
+          : `seed://${articleId}/${plan.forceDirectTts ? pid : "narration.opus"}`;
+
+      loadedAudioArticleId = articleId;
 
       set({
         audioState: {
           articleId,
           paragraphId: pid,
-          positionSec: effectiveStart,
+          positionSec: plan.startSec,
           isPlaying: true,
-          durationSec: bundle?.audioTrack?.durationSec ?? 45,
+          durationSec: plan.durationSec,
         },
       });
 
@@ -876,8 +1758,11 @@ export const useAppStore = create<AppState>((set, get) => {
         articleId,
         paragraphId: pid,
         filePath,
-        startSec: effectiveStart,
+        startSec: plan.startSec,
         title: bundle?.title ?? article?.title,
+        lang: plan.lang,
+        playbackRate: state.playbackRate,
+        ttsSegments: plan.segments,
       });
     },
 
@@ -889,6 +1774,23 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     resumeAudio: async () => {
+      const state = get();
+      const targetArticleId =
+        state.audioState.articleId ??
+        state.activeArticleId ??
+        state.articles[0]?.id ??
+        null;
+
+      // Cold-resume guard: if native/web engine hasn't loaded this article yet, load & play it cleanly
+      if (targetArticleId && loadedAudioArticleId !== targetArticleId) {
+        await get().playArticleParagraph(
+          targetArticleId,
+          state.audioState.paragraphId ?? "p1",
+          state.audioState.positionSec
+        );
+        return;
+      }
+
       await nativeAudioBridge.resume();
       set((prev) => ({
         audioState: { ...prev.audioState, isPlaying: true },
@@ -916,6 +1818,53 @@ export const useAppStore = create<AppState>((set, get) => {
       });
     },
 
+    setPlaybackRate: async (rate: number) => {
+      const clamped = clampRate(rate);
+      set({ playbackRate: clamped });
+      await nativeAudioBridge.setPlaybackRate({ rate: clamped });
+    },
+
+    speakText: async (text: string, lang: TtsLang, rate?: number) => {
+      const res = await nativeAudioBridge.speakText({
+        text,
+        lang,
+        rate: rate ?? get().playbackRate,
+      });
+      if (!res.spoken && res.reason === "missing_language_data") {
+        const label = formatTtsLangLabel(lang);
+        set({
+          ttsNotice: `系统缺少${label}离线语音包，请在手机「系统设置 → 文字转语音」中下载${label}语音数据。`,
+        });
+      } else if (!res.spoken && res.reason === "init_failed") {
+        set({
+          ttsNotice: "语音朗读引擎暂不可用，请检查设备语音设置。",
+        });
+      }
+    },
+
+    stopSpeech: async () => {
+      await nativeAudioBridge.stopSpeech();
+    },
+
+    playVoiceMemo: async (flagId: string) => {
+      let memo: LocalVoiceMemoRecord | null =
+        get().localVoiceMemos[flagId] ?? null;
+      if (!memo) {
+        memo = await loadLocalVoiceMemo(flagId);
+        if (memo) {
+          set((prev) => ({
+            localVoiceMemos: { ...prev.localVoiceMemos, [flagId]: memo! },
+          }));
+        }
+      }
+      if (!memo || !memo.base64Data) return false;
+      return nativeAudioBridge.playAudioBase64(memo.base64Data, memo.mimeType);
+    },
+
+    stopVoiceMemoPlayback: () => {
+      nativeAudioBridge.stopAudioBase64();
+    },
+
     startVoiceMemo: async (flagId?: string) => {
       const id = flagId || makeUuid();
       const res = await nativeAudioBridge.startVoiceMemo({
@@ -938,7 +1887,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const paragraphId =
         params.paragraphId ?? state.audioState.paragraphId ?? "p1";
 
-      return state.flagMoment({
+      const createdFlag = await state.flagMoment({
         articleId,
         paragraphId,
         sentenceId: params.sentenceId ?? null,
@@ -947,6 +1896,181 @@ export const useAppStore = create<AppState>((set, get) => {
         trackHint: params.trackHint ?? "both",
         voiceMemoBase64: memo.base64Data,
       });
+
+      if (
+        memo.base64Data &&
+        memo.base64Data !== FALLBACK_OPUS_MEMO_BASE64 &&
+        memo.base64Data.length > 32
+      ) {
+        const record: LocalVoiceMemoRecord = {
+          flagId: createdFlag.id,
+          articleId,
+          base64Data: memo.base64Data,
+          mimeType: memo.mimeType || "audio/ogg",
+          durationSec: memo.durationSec,
+          createdAt: new Date().toISOString(),
+        };
+        await saveLocalVoiceMemo(record).catch(() => undefined);
+        set((prev) => ({
+          localVoiceMemos: {
+            ...prev.localVoiceMemos,
+            [createdFlag.id]: record,
+          },
+        }));
+        await persistCurrentState();
+      }
+
+      return createdFlag;
+    },
+
+    lookupAnyWord: async (rawWord: string, lang: CoreLang) => {
+      const state = get();
+      return lookupWordDefinition(rawWord, lang, state.lexicalLedger, {
+        isOffline: state.isOfflineSimulated,
+      });
+    },
+
+    addWordToLexicalLedger: async (params) => {
+      const lemma = params.lemma.trim();
+      if (!lemma) return;
+      const nowIso = new Date().toISOString();
+      const normalized = lemma.toLowerCase();
+
+      let savedRow: LexicalLedgerRow | null = null;
+      set((prev) => {
+        const idx = prev.lexicalLedger.findIndex(
+          (row) =>
+            row.lang === params.lang &&
+            row.lemma.trim().toLowerCase() === normalized
+        );
+
+        let nextLedger: LexicalLedgerRow[];
+        let newTier: ScaffoldTier = 0;
+
+        if (idx >= 0) {
+          const existing = prev.lexicalLedger[idx];
+          const surfaceForms =
+            params.surfaceForm &&
+            !existing.surface_forms.includes(params.surfaceForm)
+              ? [...existing.surface_forms, params.surfaceForm]
+              : existing.surface_forms;
+          const updated: LexicalLedgerRow = {
+            ...existing,
+            surface_forms: surfaceForms,
+            zh_core_gloss:
+              params.meaningZh?.trim() || existing.zh_core_gloss || lemma,
+            spoken_counterpart:
+              existing.spoken_counterpart ?? params.phonetic?.trim() ?? null,
+          };
+          savedRow = updated;
+          newTier = updated.scaffold_tier;
+          nextLedger = prev.lexicalLedger.map((r, i) =>
+            i === idx ? updated : r
+          );
+        } else {
+          const created: LexicalLedgerRow = {
+            id: makeUuid(),
+            user_id: USER_ID || DEFAULT_USER_ID,
+            lang: params.lang,
+            lemma,
+            surface_forms: params.surfaceForm
+              ? Array.from(new Set([lemma, params.surfaceForm]))
+              : [lemma],
+            pos_or_kind: "vocab",
+            zh_core_gloss: params.meaningZh?.trim() || lemma,
+            spoken_counterpart: params.phonetic?.trim() || null,
+            false_friend_note: null,
+            scaffold_tier: 0,
+            fsrs_state: 1,
+            fsrs_stability: 1.0,
+            fsrs_difficulty: 5.0,
+            reps: 1,
+            lapses: 0,
+            last_review_at: nowIso,
+            next_review_at: new Date(
+              Date.now() + 24 * 3600 * 1000
+            ).toISOString(),
+            fsrs_card_raw: {},
+          };
+          savedRow = created;
+          newTier = 0;
+          nextLedger = [created, ...prev.lexicalLedger];
+        }
+
+        const nextBundles = updateBundleTargetsForLemma(
+          prev.bundlesById,
+          params.lang,
+          lemma,
+          newTier
+        );
+        return {
+          lexicalLedger: nextLedger,
+          bundlesById: nextBundles,
+          activeBundle: prev.activeArticleId
+            ? nextBundles[prev.activeArticleId] ?? null
+            : null,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            lexicalLedger: nextLedger,
+          }),
+        };
+      });
+
+      await persistCurrentState();
+      if (savedRow && !get().isOfflineSimulated) {
+        void upsertLexicalRowToSupabase(savedRow, USER_ID);
+      }
+    },
+
+    translateSentence: async (
+      articleId: string,
+      paragraphId: string,
+      sentenceId: string
+    ) => {
+      const state = get();
+      const bundle = state.bundlesById[articleId];
+      if (!bundle) return null;
+      const para = bundle.paragraphs.find((p) => p.pid === paragraphId);
+      const sent = para?.sentences.find((s) => s.sid === sentenceId);
+      if (!sent) return null;
+
+      if (!isPlaceholderTranslation(sent.zhTranslation)) {
+        return sent.zhTranslation;
+      }
+      if (state.isOfflineSimulated) {
+        return sent.zhTranslation || null;
+      }
+
+      const lang: CoreLang =
+        bundle.lang === "ja" || bundle.lang === "de" ? bundle.lang : "en";
+      const translated = await translateTextOnline(sent.rawText, lang);
+      if (!translated) return null;
+
+      set((prev) => {
+        const curBundle = prev.bundlesById[articleId];
+        if (!curBundle) return prev;
+        const nextBundle: StudyBundle = {
+          ...curBundle,
+          paragraphs: curBundle.paragraphs.map((p) => {
+            if (p.pid !== paragraphId) return p;
+            return {
+              ...p,
+              sentences: p.sentences.map((s) =>
+                s.sid === sentenceId ? { ...s, zhTranslation: translated } : s
+              ),
+            };
+          }),
+        };
+        const nextBundles = { ...prev.bundlesById, [articleId]: nextBundle };
+        return {
+          bundlesById: nextBundles,
+          activeBundle:
+            prev.activeArticleId === articleId ? nextBundle : prev.activeBundle,
+        };
+      });
+
+      await persistCurrentState();
+      return translated;
     },
 
     recordLookup: async (
@@ -958,31 +2082,37 @@ export const useAppStore = create<AppState>((set, get) => {
       const eventId = makeUuid();
       const nowIso = new Date().toISOString();
       const normalizedLemma = lemma.trim().toLowerCase();
+      let updatedRow: LexicalLedgerRow | null = null;
 
       set((prev) => {
         const effectiveArticleId =
           scope?.articleId ?? prev.activeArticleId ?? "global";
         const effectivePid = scope?.pid ?? "*";
         const key = `${effectiveArticleId}:${effectivePid}:${lang}:${normalizedLemma}`;
-        const { nextLedger, newTier } = applyOptimisticLexicalUpdate(
+        const res = applyOptimisticLexicalUpdate(
           prev.lexicalLedger,
           lang,
           lemma,
           { rating: 1, isLapse: true, surfaceForm }
         );
+        updatedRow = res.updatedRow;
         const nextBundles = updateBundleTargetsForLemma(
           prev.bundlesById,
           lang,
           lemma,
-          newTier
+          res.newTier
         );
         return {
-          lexicalLedger: nextLedger,
+          lexicalLedger: res.nextLedger,
           bundlesById: nextBundles,
           activeBundle: prev.activeArticleId
             ? nextBundles[prev.activeArticleId] ?? null
             : null,
           lookedUpKeysInPass: { ...prev.lookedUpKeysInPass, [key]: true },
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            lexicalLedger: res.nextLedger,
+          }),
         };
       });
 
@@ -995,6 +2125,10 @@ export const useAppStore = create<AppState>((set, get) => {
         surface_form: surfaceForm ?? null,
         created_at: nowIso,
       });
+      await persistCurrentState();
+      if (updatedRow && !get().isOfflineSimulated) {
+        void upsertLexicalRowToSupabase(updatedRow, USER_ID);
+      }
     },
 
     recordParagraphPass: async (
@@ -1025,26 +2159,33 @@ export const useAppStore = create<AppState>((set, get) => {
         return true;
       });
 
+      const updatedRows: LexicalLedgerRow[] = [];
+
       for (const target of eligible) {
         set((prev) => {
-          const { nextLedger, newTier } = applyOptimisticLexicalUpdate(
+          const res = applyOptimisticLexicalUpdate(
             prev.lexicalLedger,
             lang,
             target.lemma,
             { rating: 3 }
           );
+          updatedRows.push(res.updatedRow);
           const nextBundles = updateBundleTargetsForLemma(
             prev.bundlesById,
             lang,
             target.lemma,
-            newTier
+            res.newTier
           );
           return {
-            lexicalLedger: nextLedger,
+            lexicalLedger: res.nextLedger,
             bundlesById: nextBundles,
             activeBundle: prev.activeArticleId
               ? nextBundles[prev.activeArticleId] ?? null
               : null,
+            dashboardMetrics: buildDynamicMetricsFromSlice({
+              ...prev,
+              lexicalLedger: res.nextLedger,
+            }),
           };
         });
 
@@ -1067,31 +2208,44 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         return { lookedUpKeysInPass: nextLookedUp };
       });
+
+      await persistCurrentState();
+      if (!get().isOfflineSimulated) {
+        for (const row of updatedRows) {
+          void upsertLexicalRowToSupabase(row, USER_ID);
+        }
+      }
     },
 
     answerMcq: async (lang: CoreLang, lemma: string, isCorrect: boolean) => {
       const nowIso = new Date().toISOString();
       const rating: FsrsRating = isCorrect ? 3 : 1;
+      let updatedRow: LexicalLedgerRow | null = null;
 
       set((prev) => {
-        const { nextLedger, newTier } = applyOptimisticLexicalUpdate(
+        const res = applyOptimisticLexicalUpdate(
           prev.lexicalLedger,
           lang,
           lemma,
           { rating, isLapse: !isCorrect }
         );
+        updatedRow = res.updatedRow;
         const nextBundles = updateBundleTargetsForLemma(
           prev.bundlesById,
           lang,
           lemma,
-          newTier
+          res.newTier
         );
         return {
-          lexicalLedger: nextLedger,
+          lexicalLedger: res.nextLedger,
           bundlesById: nextBundles,
           activeBundle: prev.activeArticleId
             ? nextBundles[prev.activeArticleId] ?? null
             : null,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            lexicalLedger: res.nextLedger,
+          }),
         };
       });
 
@@ -1104,18 +2258,24 @@ export const useAppStore = create<AppState>((set, get) => {
         is_correct: isCorrect,
         created_at: nowIso,
       });
+      await persistCurrentState();
+      if (updatedRow && !get().isOfflineSimulated) {
+        void upsertLexicalRowToSupabase(updatedRow, USER_ID);
+      }
     },
 
     slashMastered: async (lang: CoreLang, lemma: string) => {
       const nowIso = new Date().toISOString();
+      let updatedRow: LexicalLedgerRow | null = null;
 
       set((prev) => {
-        const { nextLedger } = applyOptimisticLexicalUpdate(
+        const res = applyOptimisticLexicalUpdate(
           prev.lexicalLedger,
           lang,
           lemma,
           { forceTier3Mastered: true }
         );
+        updatedRow = res.updatedRow;
         const nextBundles = updateBundleTargetsForLemma(
           prev.bundlesById,
           lang,
@@ -1123,11 +2283,15 @@ export const useAppStore = create<AppState>((set, get) => {
           3
         );
         return {
-          lexicalLedger: nextLedger,
+          lexicalLedger: res.nextLedger,
           bundlesById: nextBundles,
           activeBundle: prev.activeArticleId
             ? nextBundles[prev.activeArticleId] ?? null
             : null,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            lexicalLedger: res.nextLedger,
+          }),
         };
       });
 
@@ -1139,6 +2303,10 @@ export const useAppStore = create<AppState>((set, get) => {
         rating: 4,
         created_at: nowIso,
       });
+      await persistCurrentState();
+      if (updatedRow && !get().isOfflineSimulated) {
+        void upsertLexicalRowToSupabase(updatedRow, USER_ID);
+      }
     },
 
     reviewLexicalCard: async (
@@ -1147,26 +2315,32 @@ export const useAppStore = create<AppState>((set, get) => {
       rating: FsrsRating
     ) => {
       const nowIso = new Date().toISOString();
+      let updatedRow: LexicalLedgerRow | null = null;
 
       set((prev) => {
-        const { nextLedger, newTier } = applyOptimisticLexicalUpdate(
+        const res = applyOptimisticLexicalUpdate(
           prev.lexicalLedger,
           lang,
           lemma,
           { rating, isLapse: rating === 1 }
         );
+        updatedRow = res.updatedRow;
         const nextBundles = updateBundleTargetsForLemma(
           prev.bundlesById,
           lang,
           lemma,
-          newTier
+          res.newTier
         );
         return {
-          lexicalLedger: nextLedger,
+          lexicalLedger: res.nextLedger,
           bundlesById: nextBundles,
           activeBundle: prev.activeArticleId
             ? nextBundles[prev.activeArticleId] ?? null
             : null,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            lexicalLedger: res.nextLedger,
+          }),
         };
       });
 
@@ -1178,12 +2352,18 @@ export const useAppStore = create<AppState>((set, get) => {
         rating,
         created_at: nowIso,
       });
+      await persistCurrentState();
+      if (updatedRow && !get().isOfflineSimulated) {
+        void upsertLexicalRowToSupabase(updatedRow, USER_ID);
+      }
     },
 
     reviewThesisCard: async (thesisCardId: string, rating: FsrsRating) => {
       const nowIso = new Date().toISOString();
-      set((prev) => ({
-        thesisCards: prev.thesisCards.map((card) => {
+      let updatedCard: ThesisCardRow | null = null;
+
+      set((prev) => {
+        const nextCards = prev.thesisCards.map((card) => {
           if (card.id !== thesisCardId) return card;
           const mult =
             rating === 1 ? 0.35 : rating === 2 ? 1.3 : rating === 3 ? 2.1 : 3.0;
@@ -1193,13 +2373,21 @@ export const useAppStore = create<AppState>((set, get) => {
           const nextReviewAt = new Date(
             Date.now() + nextStab * 24 * 60 * 60 * 1000
           ).toISOString();
-          return {
+          updatedCard = {
             ...card,
             fsrs_stability: nextStab,
             next_review_at: nextReviewAt,
           };
-        }),
-      }));
+          return updatedCard;
+        });
+        return {
+          thesisCards: nextCards,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            thesisCards: nextCards,
+          }),
+        };
+      });
 
       await enqueueFsrsEvent({
         event_id: makeUuid(),
@@ -1208,12 +2396,19 @@ export const useAppStore = create<AppState>((set, get) => {
         rating,
         created_at: nowIso,
       });
+      await persistCurrentState();
+      if (updatedCard && !get().isOfflineSimulated) {
+        void upsertThesisCardToSupabase(updatedCard, USER_ID);
+      }
     },
 
     flushOutbox: async () => {
       if (get().isOfflineSimulated) {
         const current = await listOutboxEvents();
-        const pendingPatches = await listPendingStatusPatches(undefined, USER_ID);
+        const pendingPatches = await listPendingStatusPatches(
+          undefined,
+          USER_ID
+        );
         return {
           flushedCount: 0,
           remainingCount: current.length,
@@ -1229,16 +2424,21 @@ export const useAppStore = create<AppState>((set, get) => {
         };
       }
 
-      const result = await flushOutboxLib(
-        {
-          postFsrsEvents: api.postFsrsEvents,
-          createCommuteFlag: api.createCommuteFlag,
-          updateArticleStatus: api.updateArticleStatus,
-          updateCommuteFlagStatus: api.updateCommuteFlagStatus,
-        },
+      const sender: FlushOutboxSender =
+        !isWorkerReachableConfigured() && isSupabaseConfigured()
+          ? buildSupabaseOutboxSender()
+          : {
+              postFsrsEvents: api.postFsrsEvents,
+              createCommuteFlag: api.createCommuteFlag,
+              updateArticleStatus: api.updateArticleStatus,
+              updateCommuteFlagStatus: api.updateCommuteFlagStatus,
+            };
+
+      const result = await flushOutboxLib(sender, USER_ID);
+      const remainingPatches = await listPendingStatusPatches(
+        undefined,
         USER_ID
       );
-      const remainingPatches = await listPendingStatusPatches(undefined, USER_ID);
       const telemetry = await getStorageTelemetry();
       set((prev) => {
         const createdFlags = result.createdFlags ?? [];
@@ -1275,6 +2475,7 @@ export const useAppStore = create<AppState>((set, get) => {
           storageTelemetry: telemetry,
         };
       });
+      await persistCurrentState();
       return result;
     },
 
@@ -1342,31 +2543,50 @@ export const useAppStore = create<AppState>((set, get) => {
 
       if (get().isOfflineSimulated) {
         await enqueueFlag();
+        await persistCurrentState();
         return optimisticFlag;
       }
 
-      try {
-        const res = await api.createCommuteFlag({
-          user_id: USER_ID,
-          event_id: eventId,
-          article_id: params.articleId,
-          paragraph_id: params.paragraphId,
-          sentence_id: params.sentenceId ?? null,
-          selected_text: params.selectedText ?? null,
-          audio_sec: params.audioSec ?? get().audioState.positionSec,
-          track_hint: trackHint,
-          voice_memo_base64: params.voiceMemoBase64 ?? null,
-        });
-        set((prev) => ({
-          commuteFlags: prev.commuteFlags.map((f) =>
-            f.id === optimisticFlag.id ? res.flag : f
-          ),
-        }));
-        return res.flag;
-      } catch {
-        await enqueueFlag();
-        return optimisticFlag;
+      if (isWorkerReachableConfigured()) {
+        try {
+          const res = await api.createCommuteFlag({
+            user_id: USER_ID,
+            event_id: eventId,
+            article_id: params.articleId,
+            paragraph_id: params.paragraphId,
+            sentence_id: params.sentenceId ?? null,
+            selected_text: params.selectedText ?? null,
+            audio_sec: params.audioSec ?? get().audioState.positionSec,
+            track_hint: trackHint,
+            voice_memo_base64: params.voiceMemoBase64 ?? null,
+          });
+          set((prev) => ({
+            commuteFlags: prev.commuteFlags.map((f) =>
+              f.id === optimisticFlag.id ? res.flag : f
+            ),
+          }));
+          await persistCurrentState();
+          return res.flag;
+        } catch {
+          await enqueueFlag();
+          await persistCurrentState();
+          return optimisticFlag;
+        }
       }
+
+      // Standalone mode: write directly to Supabase if available, else queue
+      const synced = await upsertCommuteFlagToSupabase(optimisticFlag, USER_ID);
+      if (!synced) {
+        await enqueueFlag();
+      } else {
+        void updateArticleStatusInSupabase(
+          params.articleId,
+          { is_pinned: true, expires_at: null },
+          USER_ID
+        );
+      }
+      await persistCurrentState();
+      return optimisticFlag;
     },
 
     resolveFlag: async (flagId: string) => {
@@ -1386,6 +2606,7 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         const telemetry = await getStorageTelemetry();
         set({ storageTelemetry: telemetry });
+        await persistCurrentState();
         return;
       }
 
@@ -1405,19 +2626,43 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         const telemetry = await getStorageTelemetry();
         set({ storageTelemetry: telemetry });
+        await persistCurrentState();
         return;
       }
 
-      try {
-        const res = await api.updateCommuteFlagStatus(flagId, "resolved", USER_ID);
-        await removePendingStatusPatch(USER_ID, "flag_status", flagId);
-        set((prev) => ({
-          commuteFlags: prev.commuteFlags.map((f) =>
-            f.id === flagId ? res.flag : f
-          ),
-        }));
-      } catch (err) {
-        if (!isPermanentClientError(err)) {
+      if (isWorkerReachableConfigured()) {
+        try {
+          const res = await api.updateCommuteFlagStatus(
+            flagId,
+            "resolved",
+            USER_ID
+          );
+          await removePendingStatusPatch(USER_ID, "flag_status", flagId);
+          set((prev) => ({
+            commuteFlags: prev.commuteFlags.map((f) =>
+              f.id === flagId ? res.flag : f
+            ),
+          }));
+        } catch (err) {
+          if (!isPermanentClientError(err)) {
+            await enqueueStatusPatch({
+              userId: USER_ID,
+              kind: "flag_status",
+              targetId: flagId,
+              payload: { inbox_status: "resolved" },
+              timestamp: nowIso,
+            });
+          }
+        }
+      } else {
+        const ok = await updateCommuteFlagStatusInSupabase(
+          flagId,
+          "resolved",
+          USER_ID
+        );
+        if (ok) {
+          await removePendingStatusPatch(USER_ID, "flag_status", flagId);
+        } else {
           await enqueueStatusPatch({
             userId: USER_ID,
             kind: "flag_status",
@@ -1427,54 +2672,53 @@ export const useAppStore = create<AppState>((set, get) => {
           });
         }
       }
+
       const telemetry = await getStorageTelemetry();
       set({ storageTelemetry: telemetry });
+      await persistCurrentState();
     },
 
     runTrackA: async (req: TrackARequest, cacheKey?: string) => {
-      const key = cacheKey || `${req.article_id ?? "global"}:${req.selected_text}`;
-      try {
-        const res = await api.postTrackA(req);
-        set((prev) => ({
-          trackAResults: { ...prev.trackAResults, [key]: res },
-        }));
-        return res;
-      } catch {
-        const fallback: TrackAResponse = {
-          syntax_notes: [
-            `离线句型提示：${req.selected_text}`,
-            "可先找出主语和核心动词，再拆解后面的修饰从句。",
-          ],
-          written_text: req.selected_text,
-          spoken_text: `In plain terms, ${req.selected_text}`,
-          false_friends: [],
-        };
-        set((prev) => ({
-          trackAResults: { ...prev.trackAResults, [key]: fallback },
-        }));
-        return fallback;
-      }
+      const state = get();
+      const key =
+        cacheKey || `${req.article_id ?? "global"}:${req.selected_text}`;
+      const bundle = req.article_id
+        ? state.bundlesById[req.article_id] ?? state.activeBundle
+        : state.activeBundle;
+      const sentence = findSentenceInBundle(
+        bundle,
+        req.sentence_id,
+        req.selected_text
+      );
+
+      const result = await analyzeTrackACascade(req, {
+        activeBundle: bundle,
+        sentence,
+        lexicalLedger: state.lexicalLedger,
+        isOffline: state.isOfflineSimulated,
+      });
+
+      set((prev) => ({
+        trackAResults: { ...prev.trackAResults, [key]: result },
+      }));
+      await persistCurrentState();
+      return result;
     },
 
     runTrackB: async (req: TrackBRequest, threadKey?: string) => {
+      const state = get();
       const key =
         threadKey ||
         `${req.article_id ?? req.dossier_id ?? "global"}:${req.chip_type ?? "general"}`;
-      let response: TrackBResponse;
-      try {
-        response = await api.postTrackB(req);
-      } catch {
-        response = {
-          answer_markdown: `离线思考参考：围绕「${req.question}」，可先梳理文章的核心依据，再对照不同立场的逻辑前提。`,
-          causal_points: [
-            "找出核心驱动因素与直接影响",
-            "区分短期市场波动与长期结构变化",
-          ],
-          steelman_counter:
-            "反方视角：如果文章依赖的关键前提在未来发生变化，现有结论可能不再成立。",
-          assumptions: ["当前外部政策与市场环境短期内保持稳定"],
-        };
-      }
+      const bundle = req.article_id
+        ? state.bundlesById[req.article_id] ?? state.activeBundle
+        : state.activeBundle;
+
+      const response = await analyzeTrackBCascade(req, {
+        activeBundle: bundle,
+        thesisCards: state.thesisCards,
+        isOffline: state.isOfflineSimulated,
+      });
 
       const item: TrackBThreadItem = {
         id: makeUuid(),
@@ -1491,92 +2735,126 @@ export const useAppStore = create<AppState>((set, get) => {
           [key]: [...(prev.trackBThreads[key] ?? []), item],
         },
       }));
+      await persistCurrentState();
       return item;
     },
 
     previewTts: async (req: TtsPreviewRequest) => {
-      try {
-        return await api.postTtsPreview(req);
-      } catch {
-        return {
-          mime_type: "audio/ogg",
-          audio_base64: "T2dnUwACAAAAAAAAAABPcHVzSGVhZA==",
-          duration_sec: Math.max(1.5, Number((req.text.length / 18).toFixed(1))),
-        };
+      if (!get().isOfflineSimulated && isWorkerReachableConfigured()) {
+        try {
+          return await api.postTtsPreview(req);
+        } catch {
+          // Fall through to stub response (TrackAPanel triggers nativeAudioBridge.speakText)
+        }
       }
+      return {
+        mime_type: "audio/ogg",
+        audio_base64: FALLBACK_OPUS_MEMO_BASE64,
+        duration_sec: Math.max(1.5, Number((req.text.length / 18).toFixed(1))),
+      };
     },
 
     purifyToDossier: async (req: DossierPurifyRequest) => {
-      try {
-        const res = await api.purifyToDossier(req);
-        set((prev) => {
-          const dossierExists = prev.dossiers.some(
-            (d) => d.id === res.dossier.id
-          );
-          const nextDossiers = dossierExists
-            ? prev.dossiers.map((d) =>
-                d.id === res.dossier.id ? res.dossier : d
-              )
-            : [res.dossier, ...prev.dossiers];
-          return {
-            dossiers: nextDossiers,
-            thesisCards: [res.thesis_card, ...prev.thesisCards],
-          };
-        });
-        return res;
-      } catch {
-        const nowIso = new Date().toISOString();
-        const slug =
-          req.dossier_slug?.trim() ||
-          req.core_claim
-            .toLowerCase()
-            .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "-")
-            .replace(/^-|-$/g, "")
-            .slice(0, 48) ||
-          `dossier-${Date.now()}`;
-        const existingDossier = get().dossiers.find((d) => d.slug === slug);
-        const dossier: DossierRow = existingDossier
-          ? { ...existingDossier, updated_at: nowIso }
-          : {
-              id: makeUuid(),
-              user_id: req.user_id ?? USER_ID,
-              slug,
-              title: req.dossier_title?.trim() || req.core_claim.slice(0, 40),
-              domain: req.domain,
-              evolving_synthesis: req.core_claim,
-              updated_at: nowIso,
+      const state = get();
+      if (!state.isOfflineSimulated && isWorkerReachableConfigured()) {
+        try {
+          const res = await api.purifyToDossier(req);
+          set((prev) => {
+            const dossierExists = prev.dossiers.some(
+              (d) => d.id === res.dossier.id
+            );
+            const nextDossiers = dossierExists
+              ? prev.dossiers.map((d) =>
+                  d.id === res.dossier.id ? res.dossier : d
+                )
+              : [res.dossier, ...prev.dossiers];
+            const nextCards = [res.thesis_card, ...prev.thesisCards];
+            return {
+              dossiers: nextDossiers,
+              thesisCards: nextCards,
+              dashboardMetrics: buildDynamicMetricsFromSlice({
+                ...prev,
+                dossiers: nextDossiers,
+                thesisCards: nextCards,
+              }),
             };
-
-        const thesisCard: ThesisCardRow = {
-          id: makeUuid(),
-          user_id: req.user_id ?? USER_ID,
-          dossier_id: dossier.id,
-          source_article_id: req.article_id,
-          paragraph_anchor: req.paragraph_anchor,
-          core_claim: req.core_claim,
-          causal_dominoes: req.causal_dominoes,
-          counter_steelman: req.counter_steelman ?? null,
-          key_foreign_expressions: req.key_foreign_expressions ?? [],
-          fsrs_stability: 1.0,
-          next_review_at: new Date(Date.now() + 86400 * 1000).toISOString(),
-          fsrs_card_raw: {},
-          exported_md_at: null,
-          created_at: nowIso,
-        };
-
-        set((prev) => ({
-          dossiers: existingDossier
-            ? prev.dossiers.map((d) => (d.id === dossier.id ? dossier : d))
-            : [dossier, ...prev.dossiers],
-          thesisCards: [thesisCard, ...prev.thesisCards],
-        }));
-
-        return {
-          dossier,
-          thesis_card: thesisCard,
-          lexical_updates: [],
-        };
+          });
+          await persistCurrentState();
+          void upsertDossierToSupabase(res.dossier, USER_ID);
+          void upsertThesisCardToSupabase(res.thesis_card, USER_ID);
+          return res;
+        } catch {
+          // Fall through to local + Supabase creation
+        }
       }
+
+      const nowIso = new Date().toISOString();
+      const slug =
+        req.dossier_slug?.trim() ||
+        req.core_claim
+          .toLowerCase()
+          .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 48) ||
+        `dossier-${Date.now()}`;
+      const existingDossier = get().dossiers.find((d) => d.slug === slug);
+      const dossier: DossierRow = existingDossier
+        ? { ...existingDossier, updated_at: nowIso }
+        : {
+            id: makeUuid(),
+            user_id: req.user_id ?? USER_ID,
+            slug,
+            title: req.dossier_title?.trim() || req.core_claim.slice(0, 40),
+            domain: req.domain,
+            evolving_synthesis: req.core_claim,
+            updated_at: nowIso,
+          };
+
+      const thesisCard: ThesisCardRow = {
+        id: makeUuid(),
+        user_id: req.user_id ?? USER_ID,
+        dossier_id: dossier.id,
+        source_article_id: req.article_id,
+        paragraph_anchor: req.paragraph_anchor,
+        core_claim: req.core_claim,
+        causal_dominoes: req.causal_dominoes,
+        counter_steelman: req.counter_steelman ?? null,
+        key_foreign_expressions: req.key_foreign_expressions ?? [],
+        fsrs_stability: 1.0,
+        next_review_at: new Date(Date.now() + 86400 * 1000).toISOString(),
+        fsrs_card_raw: {},
+        exported_md_at: null,
+        created_at: nowIso,
+      };
+
+      set((prev) => {
+        const nextDossiers = existingDossier
+          ? prev.dossiers.map((d) => (d.id === dossier.id ? dossier : d))
+          : [dossier, ...prev.dossiers];
+        const nextCards = [thesisCard, ...prev.thesisCards];
+        return {
+          dossiers: nextDossiers,
+          thesisCards: nextCards,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            dossiers: nextDossiers,
+            thesisCards: nextCards,
+          }),
+        };
+      });
+
+      await persistCurrentState();
+      if (!state.isOfflineSimulated) {
+        void upsertDossierToSupabase(dossier, USER_ID).then(() =>
+          upsertThesisCardToSupabase(thesisCard, USER_ID)
+        );
+      }
+
+      return {
+        dossier,
+        thesis_card: thesisCard,
+        lexical_updates: [],
+      };
     },
 
     exportDossierMarkdown: async (dossierId: string) => {
@@ -1592,7 +2870,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const result = await exportDossierMarkdownLib(dossier, cards, {
         articlesById,
         userId: USER_ID,
-        isOffline: state.isOfflineSimulated,
+        isOffline: state.isOfflineSimulated || !isWorkerReachableConfigured(),
       });
 
       set((prev) => ({
@@ -1602,51 +2880,62 @@ export const useAppStore = create<AppState>((set, get) => {
             : c
         ),
       }));
+      await persistCurrentState();
 
       return result;
     },
 
     toggleKana: (kana: string) => {
+      let nextKanaOut: string[] = [];
+      let nextPhonemesOut: string[] = [];
       set((prev) => {
         const exists = prev.unlockedKana.includes(kana);
         const nextKana = exists
           ? prev.unlockedKana.filter((k) => k !== kana)
           : [...prev.unlockedKana, kana];
+        nextKanaOut = nextKana;
+        nextPhonemesOut = prev.unlockedPhonemes;
         return {
           unlockedKana: nextKana,
-          dashboardMetrics: {
-            ...prev.dashboardMetrics,
-            kana_phonics_matrix: {
-              ...prev.dashboardMetrics.kana_phonics_matrix,
-              unlocked_kana: nextKana,
-            },
-          },
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            unlockedKana: nextKana,
+          }),
         };
       });
+      void persistCurrentState();
+      if (!get().isOfflineSimulated) {
+        void syncKanaPhonicsToSupabase(nextKanaOut, nextPhonemesOut, USER_ID);
+      }
     },
 
     togglePhoneme: (phoneme: string) => {
+      let nextKanaOut: string[] = [];
+      let nextPhonemesOut: string[] = [];
       set((prev) => {
         const exists = prev.unlockedPhonemes.includes(phoneme);
         const nextPhonemes = exists
           ? prev.unlockedPhonemes.filter((p) => p !== phoneme)
           : [...prev.unlockedPhonemes, phoneme];
+        nextKanaOut = prev.unlockedKana;
+        nextPhonemesOut = nextPhonemes;
         return {
           unlockedPhonemes: nextPhonemes,
-          dashboardMetrics: {
-            ...prev.dashboardMetrics,
-            kana_phonics_matrix: {
-              ...prev.dashboardMetrics.kana_phonics_matrix,
-              unlocked_phonemes: nextPhonemes,
-            },
-          },
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            unlockedPhonemes: nextPhonemes,
+          }),
         };
       });
+      void persistCurrentState();
+      if (!get().isOfflineSimulated) {
+        void syncKanaPhonicsToSupabase(nextKanaOut, nextPhonemesOut, USER_ID);
+      }
     },
 
     refreshDashboardMetrics: async () => {
       const state = get();
-      if (!state.isOfflineSimulated) {
+      if (!state.isOfflineSimulated && isWorkerReachableConfigured()) {
         try {
           const metrics = await api.fetchDashboardMetrics(USER_ID);
           set({
@@ -1656,23 +2945,12 @@ export const useAppStore = create<AppState>((set, get) => {
           });
           return;
         } catch {
-          // Fall back to local computed metrics
+          // Fall back to local dynamic metrics
         }
       }
 
       set((prev) => ({
-        dashboardMetrics: {
-          ...prev.dashboardMetrics,
-          transfer_audit: computeTransferAudit(
-            prev.lexicalLedger,
-            prev.dashboardMetrics.transfer_audit
-          ),
-          kana_phonics_matrix: {
-            ...prev.dashboardMetrics.kana_phonics_matrix,
-            unlocked_kana: prev.unlockedKana,
-            unlocked_phonemes: prev.unlockedPhonemes,
-          },
-        },
+        dashboardMetrics: buildDynamicMetricsFromSlice(prev),
       }));
     },
 
@@ -1689,11 +2967,18 @@ export const useAppStore = create<AppState>((set, get) => {
     setArticleReadStatus: async (articleId: string, readStatus: ReadStatus) => {
       const nowIso = new Date().toISOString();
       const completedAt = readStatus === "completed" ? nowIso : null;
-      set((prev) => ({
-        articles: prev.articles.map((a) =>
+      set((prev) => {
+        const nextArticles = prev.articles.map((a) =>
           a.id === articleId ? { ...a, read_status: readStatus } : a
-        ),
-      }));
+        );
+        return {
+          articles: nextArticles,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            articles: nextArticles,
+          }),
+        };
+      });
       await updateLocalArticleMeta(articleId, {
         read_status: readStatus,
         completed_at: completedAt,
@@ -1710,7 +2995,7 @@ export const useAppStore = create<AppState>((set, get) => {
           },
           timestamp: nowIso,
         });
-      } else {
+      } else if (isWorkerReachableConfigured()) {
         try {
           const res = await api.updateArticleStatus(
             articleId,
@@ -1718,11 +3003,18 @@ export const useAppStore = create<AppState>((set, get) => {
             USER_ID
           );
           await removePendingStatusPatch(USER_ID, "article_status", articleId);
-          set((prev) => ({
-            articles: prev.articles.map((a) =>
+          set((prev) => {
+            const nextArticles = prev.articles.map((a) =>
               a.id === articleId ? res.article : a
-            ),
-          }));
+            );
+            return {
+              articles: nextArticles,
+              dashboardMetrics: buildDynamicMetricsFromSlice({
+                ...prev,
+                articles: nextArticles,
+              }),
+            };
+          });
         } catch (err) {
           if (!isPermanentClientError(err)) {
             await enqueueStatusPatch({
@@ -1737,36 +3029,95 @@ export const useAppStore = create<AppState>((set, get) => {
             });
           }
         }
+      } else {
+        const ok = await updateArticleStatusInSupabase(
+          articleId,
+          { read_status: readStatus },
+          USER_ID
+        );
+        if (ok) {
+          await removePendingStatusPatch(USER_ID, "article_status", articleId);
+        } else {
+          await enqueueStatusPatch({
+            userId: USER_ID,
+            kind: "article_status",
+            targetId: articleId,
+            payload: {
+              read_status: readStatus,
+              completed_at: completedAt,
+            },
+            timestamp: nowIso,
+          });
+        }
       }
       const telemetry = await getStorageTelemetry();
       set({ storageTelemetry: telemetry });
+      await persistCurrentState();
+    },
+
+    toggleArticleReadStatus: async (articleId: string) => {
+      const art = get().articles.find((a) => a.id === articleId);
+      const nextStatus: ReadStatus =
+        art?.read_status === "completed" ? "unread" : "completed";
+      await get().setArticleReadStatus(articleId, nextStatus);
+    },
+
+    toggleArticleFluencyLoop: async (articleId: string) => {
+      const art = get().articles.find((a) => a.id === articleId);
+      const nextStatus: ReadStatus =
+        art?.read_status === "fluency_loop" ? "completed" : "fluency_loop";
+      await get().setArticleReadStatus(articleId, nextStatus);
     },
 
     syncOfflineMagazine: async () => {
       if (!get().isOfflineSimulated) {
-        await flushPendingStatusPatches(
-          {
-            updateArticleStatus: api.updateArticleStatus,
-            updateCommuteFlagStatus: api.updateCommuteFlagStatus,
-          },
-          USER_ID
-        );
+        if (isWorkerReachableConfigured()) {
+          await flushPendingStatusPatches(
+            {
+              updateArticleStatus: api.updateArticleStatus,
+              updateCommuteFlagStatus: api.updateCommuteFlagStatus,
+            },
+            USER_ID
+          );
+        } else if (isSupabaseConfigured()) {
+          await flushPendingStatusPatches(
+            buildSupabaseStatusPatchSender(),
+            USER_ID
+          );
+        }
       }
 
-      const remainingPatches = await listPendingStatusPatches(undefined, USER_ID);
+      const remainingPatches = await listPendingStatusPatches(
+        undefined,
+        USER_ID
+      );
       const state = get();
       const articlesForSync = applyPendingArticlePatches(
         state.articles,
         remainingPatches
       );
+      const canFetchRemoteMedia =
+        !state.isOfflineSimulated &&
+        (isWorkerReachableConfigured() ||
+          Boolean(import.meta.env.VITE_R2_PUBLIC_OR_SIGNED_ENDPOINT?.trim()));
+
       const result = await syncMagazine(articlesForSync, {
         bundlesById: state.bundlesById,
-        fetchBundle: state.isOfflineSimulated
-          ? undefined
-          : (art) => api.fetchArticleBundle(art.id, USER_ID),
-        fetchAssetBytes: state.isOfflineSimulated
-          ? undefined
-          : (r2Key) => api.fetchMediaBytes(r2Key),
+        fetchBundle:
+          !state.isOfflineSimulated && isWorkerReachableConfigured()
+            ? (art) =>
+                isBuiltInSeedArticleId(art.id)
+                  ? Promise.resolve(state.bundlesById[art.id] ?? null)
+                  : api.fetchArticleBundle(art.id, USER_ID)
+            : undefined,
+        fetchAssetBytes: canFetchRemoteMedia
+          ? async (r2Key) => {
+              if (isBuiltInSeedAssetKey(r2Key)) {
+                return null;
+              }
+              return api.fetchMediaBytes(r2Key);
+            }
+          : undefined,
         userId: USER_ID,
       });
       set({
@@ -1776,36 +3127,134 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     initializeApp: async () => {
+      if (pendingClearStatePromise) {
+        await pendingClearStatePromise.catch(() => undefined);
+        pendingClearStatePromise = null;
+      }
       await ensureBridgeListeners();
-      const persistedOutbox = await listOutboxEvents();
-      const initialPendingPatches = await listPendingStatusPatches(
-        undefined,
-        USER_ID
-      );
-      const telemetry = await getStorageTelemetry();
-      set((prev) => ({
-        outbox: persistedOutbox,
-        pendingOutboxCount: persistedOutbox.length,
-        articles: applyPendingArticlePatches(prev.articles, initialPendingPatches),
-        commuteFlags: applyPendingFlagPatches(
-          prev.commuteFlags,
+
+      const [persisted, persistedOutbox, initialPendingPatches, telemetry] =
+        await Promise.all([
+          loadPersistedLocalState(),
+          listOutboxEvents(),
+          listPendingStatusPatches(undefined, USER_ID),
+          getStorageTelemetry(),
+        ]);
+
+      set((prev) => {
+        const baseArticles =
+          persisted && persisted.articles.length > 0
+            ? mergeArticlesPreservingLocal(persisted.articles, prev.articles)
+            : prev.articles;
+        const baseBundles =
+          persisted && Object.keys(persisted.bundlesById).length > 0
+            ? { ...prev.bundlesById, ...persisted.bundlesById }
+            : prev.bundlesById;
+        const baseLedger =
+          persisted && persisted.lexicalLedger.length > 0
+            ? persisted.lexicalLedger
+            : prev.lexicalLedger;
+        const baseDossiers =
+          persisted && persisted.dossiers.length > 0
+            ? persisted.dossiers
+            : prev.dossiers;
+        const baseCards =
+          persisted && persisted.thesisCards.length > 0
+            ? persisted.thesisCards
+            : prev.thesisCards;
+        const baseFlags =
+          persisted && persisted.commuteFlags.length > 0
+            ? persisted.commuteFlags
+            : prev.commuteFlags;
+        const baseKana =
+          persisted && persisted.unlockedKana.length > 0
+            ? persisted.unlockedKana
+            : prev.unlockedKana;
+        const basePhonemes =
+          persisted && persisted.unlockedPhonemes.length > 0
+            ? persisted.unlockedPhonemes
+            : prev.unlockedPhonemes;
+        const baseTrackA =
+          persisted && Object.keys(persisted.trackAResults).length > 0
+            ? { ...prev.trackAResults, ...persisted.trackAResults }
+            : prev.trackAResults;
+        const baseTrackB =
+          persisted && Object.keys(persisted.trackBThreads).length > 0
+            ? ({
+                ...prev.trackBThreads,
+                ...(persisted.trackBThreads as Record<
+                  string,
+                  TrackBThreadItem[]
+                >),
+              } as Record<string, TrackBThreadItem[]>)
+            : prev.trackBThreads;
+        const baseMemos =
+          persisted && Object.keys(persisted.localVoiceMemos).length > 0
+            ? { ...prev.localVoiceMemos, ...persisted.localVoiceMemos }
+            : prev.localVoiceMemos;
+
+        const patchedArticles = applyPendingArticlePatches(
+          baseArticles,
           initialPendingPatches
-        ),
-        storageTelemetry: telemetry,
-      }));
+        );
+        const patchedFlags = applyPendingFlagPatches(
+          baseFlags,
+          initialPendingPatches
+        );
+        const nextActiveId =
+          prev.activeArticleId && baseBundles[prev.activeArticleId]
+            ? prev.activeArticleId
+            : patchedArticles[0]?.id ?? null;
+
+        return {
+          articles: patchedArticles,
+          bundlesById: baseBundles,
+          activeArticleId: nextActiveId,
+          activeBundle: nextActiveId ? baseBundles[nextActiveId] ?? null : null,
+          lexicalLedger: baseLedger,
+          dossiers: baseDossiers,
+          thesisCards: baseCards,
+          commuteFlags: patchedFlags,
+          unlockedKana: baseKana,
+          unlockedPhonemes: basePhonemes,
+          trackAResults: baseTrackA,
+          trackBThreads: baseTrackB,
+          localVoiceMemos: baseMemos,
+          outbox: persistedOutbox,
+          pendingOutboxCount: persistedOutbox.length,
+          storageTelemetry: telemetry,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            articles: patchedArticles,
+            lexicalLedger: baseLedger,
+            dossiers: baseDossiers,
+            thesisCards: baseCards,
+            unlockedKana: baseKana,
+            unlockedPhonemes: basePhonemes,
+          }),
+        };
+      });
 
       if (!get().isOfflineSimulated) {
-        await flushPendingStatusPatches(
-          {
-            updateArticleStatus: api.updateArticleStatus,
-            updateCommuteFlagStatus: api.updateCommuteFlagStatus,
-          },
-          USER_ID
-        );
-        const [sbLedger, sbFlags, sbDossiers] = await Promise.all([
+        if (isWorkerReachableConfigured()) {
+          await flushPendingStatusPatches(
+            {
+              updateArticleStatus: api.updateArticleStatus,
+              updateCommuteFlagStatus: api.updateCommuteFlagStatus,
+            },
+            USER_ID
+          );
+        } else if (isSupabaseConfigured()) {
+          await flushPendingStatusPatches(
+            buildSupabaseStatusPatchSender(),
+            USER_ID
+          );
+        }
+
+        const [sbLedger, sbFlags, sbDossiers, sbKana] = await Promise.all([
           fetchLexicalLedgerFromSupabase(USER_ID),
           fetchCommuteFlagsFromSupabase(USER_ID),
           fetchDossiersFromSupabase(USER_ID),
+          fetchUserKanaPhonicsFromSupabase(USER_ID),
         ]);
         const remainingPatches = await listPendingStatusPatches(
           undefined,
@@ -1813,26 +3262,65 @@ export const useAppStore = create<AppState>((set, get) => {
         );
         const updatedTelemetry = await getStorageTelemetry();
         set((prev) => {
+          const nextLedger =
+            sbLedger && sbLedger.length > 0
+              ? mergeLexicalLedgers(sbLedger, prev.lexicalLedger)
+              : prev.lexicalLedger;
           const baseFlags =
-            sbFlags && sbFlags.length > 0 ? sbFlags : prev.commuteFlags;
+            sbFlags && sbFlags.length > 0
+              ? mergeById(sbFlags, prev.commuteFlags)
+              : prev.commuteFlags;
+          const nextFlags = applyPendingFlagPatches(
+            baseFlags,
+            remainingPatches
+          );
+          const nextArticles = applyPendingArticlePatches(
+            prev.articles,
+            remainingPatches
+          );
+          const nextDossiers = sbDossiers?.dossiers.length
+            ? mergeById(sbDossiers.dossiers, prev.dossiers)
+            : prev.dossiers;
+          const nextCards = sbDossiers?.thesisCards.length
+            ? mergeById(sbDossiers.thesisCards, prev.thesisCards)
+            : prev.thesisCards;
+          const nextKana = sbKana?.unlockedKana.length
+            ? Array.from(new Set([...prev.unlockedKana, ...sbKana.unlockedKana]))
+            : prev.unlockedKana;
+          const nextPhonemes = sbKana?.unlockedPhonemes.length
+            ? Array.from(
+                new Set([...prev.unlockedPhonemes, ...sbKana.unlockedPhonemes])
+              )
+            : prev.unlockedPhonemes;
+
           return {
-            lexicalLedger:
-              sbLedger && sbLedger.length > 0 ? sbLedger : prev.lexicalLedger,
-            commuteFlags: applyPendingFlagPatches(baseFlags, remainingPatches),
-            articles: applyPendingArticlePatches(prev.articles, remainingPatches),
-            dossiers: sbDossiers?.dossiers.length
-              ? sbDossiers.dossiers
-              : prev.dossiers,
-            thesisCards: sbDossiers?.thesisCards.length
-              ? sbDossiers.thesisCards
-              : prev.thesisCards,
+            lexicalLedger: nextLedger,
+            commuteFlags: nextFlags,
+            articles: nextArticles,
+            dossiers: nextDossiers,
+            thesisCards: nextCards,
+            unlockedKana: nextKana,
+            unlockedPhonemes: nextPhonemes,
             storageTelemetry: updatedTelemetry,
+            dashboardMetrics: buildDynamicMetricsFromSlice({
+              articles: nextArticles,
+              lexicalLedger: nextLedger,
+              dossiers: nextDossiers,
+              thesisCards: nextCards,
+              unlockedKana: nextKana,
+              unlockedPhonemes: nextPhonemes,
+            }),
           };
         });
       }
     },
 
     resetStoreForTesting: () => {
+      storeResetEpoch += 1;
+      loadedAudioArticleId = null;
+      pendingClearStatePromise = clearPersistedLocalState().catch(
+        () => undefined
+      );
       void teardownBridgeListeners();
       nativeAudioBridge.resetForTesting();
       api.setApiOfflineSimulated(false);
@@ -1851,6 +3339,9 @@ export const useAppStore = create<AppState>((set, get) => {
           durationSec:
             (firstId && bundles[firstId]?.audioTrack?.durationSec) || 0,
         },
+        playbackRate: 1.0,
+        ttsNotice: null,
+        localVoiceMemos: {},
         isRecordingMemo: false,
         lexicalLedger: [...SEED_LEXICAL_LEDGER],
         outbox: [],

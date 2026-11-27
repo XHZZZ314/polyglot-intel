@@ -15,6 +15,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.PermissionState
 import com.getcapacitor.Plugin
@@ -50,6 +51,7 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
     private var mediaRecorder: MediaRecorder? = null
     private var activeMemoFile: File? = null
     private var activeMemoFlagId: String = ""
+    private var activeMemoMimeType: String = "audio/ogg"
     private var activeMemoMaxSec: Int = 10
     private var memoStartedAtMs: Long = 0L
     private var memoAutoStopRunnable: Runnable? = null
@@ -62,6 +64,8 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
     private var lastPositionSec: Double = 0.0
     @Volatile
     private var lastIsPlaying: Boolean = false
+    @Volatile
+    private var lastPlaybackRate: Float = 1.0f
 
     override fun load() {
         super.load()
@@ -84,6 +88,7 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         }
         activeMemoFile = null
         activeMemoFlagId = ""
+        activeMemoMimeType = "audio/ogg"
         runOnMain {
             pendingActions.clear()
             controllerFuture?.let { MediaController.releaseFuture(it) }
@@ -160,6 +165,33 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         }
     }
 
+    private fun parseTtsSegments(rawArray: JSArray?, defaultLang: String): List<TtsSegmentItem> {
+        if (rawArray == null) return emptyList()
+        val out = mutableListOf<TtsSegmentItem>()
+        for (idx in 0 until rawArray.length()) {
+            val item = rawArray.optJSONObject(idx) ?: continue
+            val text = item.optString("text", "").trim()
+            if (text.isEmpty()) continue
+            val paragraphId = item.optString("paragraphId", "p1").ifBlank { "p1" }
+            val sentenceId = item.optString("sentenceId", "")
+            val lang = item.optString("lang", defaultLang).ifBlank { defaultLang }
+            val startSec = item.optDouble("startSec", 0.0).let { if (it.isFinite()) max(0.0, it) else 0.0 }
+            val rawEndSec = item.optDouble("endSec", startSec + 5.0)
+            val endSec = if (rawEndSec.isFinite() && rawEndSec > startSec) rawEndSec else startSec + 5.0
+            out.add(
+                TtsSegmentItem(
+                    paragraphId = paragraphId,
+                    sentenceId = sentenceId,
+                    text = text,
+                    lang = lang,
+                    startSec = startSec,
+                    endSec = endSec,
+                )
+            )
+        }
+        return out
+    }
+
     @PluginMethod
     fun loadAndPlay(call: PluginCall) {
         val articleId = call.getString("articleId") ?: ""
@@ -167,6 +199,9 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         val filePath = call.getString("filePath") ?: ""
         val startSec = call.getDouble("startSec") ?: 0.0
         val title = call.getString("title") ?: "Polyglot Intel"
+        val lang = call.getString("lang") ?: "en"
+        val rate = CommuteMediaService.clampPlaybackRate((call.getDouble("playbackRate") ?: lastPlaybackRate.toDouble()).toFloat())
+        val ttsSegments = parseTtsSegments(call.getArray("ttsSegments"), lang)
 
         if (articleId.isBlank()) {
             call.reject("articleId is required")
@@ -177,10 +212,20 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         lastParagraphId = paragraphId
         lastPositionSec = max(0.0, startSec)
         lastIsPlaying = true
+        lastPlaybackRate = rate
 
         ensureServiceAndController { service, controller ->
             if (service != null) {
-                service.loadAndPlay(articleId, paragraphId, filePath, startSec, title)
+                service.loadAndPlay(
+                    articleId = articleId,
+                    paragraphId = paragraphId,
+                    filePath = filePath,
+                    startSec = startSec,
+                    title = title,
+                    lang = lang,
+                    playbackRate = rate,
+                    segments = ttsSegments,
+                )
             } else if (controller != null) {
                 val resolvedUri = CommuteMediaService.resolveMediaUri(context, articleId, filePath)
                 if (resolvedUri != null) {
@@ -194,6 +239,7 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
                         .setMediaMetadata(metadata)
                         .build()
                     controller.setMediaItem(item, (max(0.0, startSec) * 1000.0).toLong())
+                    controller.setPlaybackSpeed(rate)
                     controller.prepare()
                     controller.play()
                 }
@@ -243,6 +289,53 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
     }
 
     @PluginMethod
+    fun setPlaybackRate(call: PluginCall) {
+        val rate = CommuteMediaService.clampPlaybackRate((call.getDouble("rate") ?: 1.0).toFloat())
+        lastPlaybackRate = rate
+        ensureServiceAndController { service, controller ->
+            if (service != null) {
+                service.setPlaybackRate(rate)
+            } else {
+                controller?.setPlaybackSpeed(rate)
+            }
+            call.resolve()
+        }
+    }
+
+    @PluginMethod
+    fun speakText(call: PluginCall) {
+        val text = call.getString("text")?.trim() ?: ""
+        val lang = call.getString("lang") ?: "en"
+        val rate = CommuteMediaService.clampPlaybackRate(
+            (call.getDouble("rate") ?: lastPlaybackRate.toDouble()).toFloat()
+        )
+        if (text.isEmpty()) {
+            call.resolve(JSObject().put("spoken", false).put("reason", "empty"))
+            return
+        }
+
+        ensureServiceAndController { service, _ ->
+            if (service != null) {
+                service.speakOneShot(text, lang, rate) { spoken, reason ->
+                    val payload = JSObject().put("spoken", spoken)
+                    if (!reason.isNullOrBlank()) {
+                        payload.put("reason", reason)
+                    }
+                    call.resolve(payload)
+                }
+            } else {
+                call.resolve(JSObject().put("spoken", false).put("reason", "service_unavailable"))
+            }
+        }
+    }
+
+    @PluginMethod
+    fun stopSpeech(call: PluginCall) {
+        CommuteMediaService.currentInstance()?.stopOneShotSpeech()
+        call.resolve()
+    }
+
+    @PluginMethod
     fun getPosition(call: PluginCall) {
         val snapshot = CommuteMediaService.currentInstance()?.getPlaybackSnapshot()
         val positionSec = snapshot?.positionSec ?: lastPositionSec
@@ -267,7 +360,66 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         if (getPermissionState("microphone") == PermissionState.GRANTED) {
             beginVoiceMemoRecording(call)
         } else {
-            call.reject("Microphone permission is required for 10s voice memos.")
+            call.resolve(
+                JSObject()
+                    .put("started", false)
+                    .put("error", "需要麦克风权限才能录制语音笔记。")
+            )
+        }
+    }
+
+    private fun createAndStartRecorder(
+        outFile: File,
+        useOpus: Boolean,
+        maxSec: Int,
+        sampleRateHz: Int,
+    ): MediaRecorder {
+        if (outFile.exists()) {
+            outFile.delete()
+        }
+        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(context)
+        } else {
+            @Suppress("DEPRECATION")
+            MediaRecorder()
+        }
+        try {
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            if (useOpus && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.OGG)
+                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
+                recorder.setAudioEncodingBitRate(28000)
+                recorder.setAudioSamplingRate(sampleRateHz)
+            } else {
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                recorder.setAudioEncodingBitRate(32000)
+                recorder.setAudioSamplingRate(sampleRateHz)
+            }
+            recorder.setMaxDuration(maxSec * 1000)
+            recorder.setOutputFile(outFile.absolutePath)
+            recorder.prepare()
+            recorder.start()
+            return recorder
+        } catch (err: Exception) {
+            try {
+                recorder.reset()
+            } catch (_: Throwable) {
+                // Ignore
+            }
+            try {
+                recorder.release()
+            } catch (_: Throwable) {
+                // Ignore
+            }
+            if (outFile.exists()) {
+                try {
+                    outFile.delete()
+                } catch (_: Throwable) {
+                    // Ignore
+                }
+            }
+            throw err
         }
     }
 
@@ -278,6 +430,12 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         val requestedMax = call.getInt("maxDurationSec") ?: 10
         val maxSec = min(10, max(1, requestedMax))
 
+        // Pause active narration or TTS so microphone captures clean user voice
+        CommuteMediaService.currentInstance()?.let { service ->
+            service.pausePlayback()
+            service.stopOneShotSpeech()
+        }
+
         releaseRecorderSafely()
         memoAutoStopRunnable?.let { mainHandler.removeCallbacks(it) }
         memoAutoStopRunnable = null
@@ -287,55 +445,62 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
             memosDir.mkdirs()
         }
 
-        val useOpus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-        val extension = if (useOpus) "opus" else "m4a"
-        val outFile = File(memosDir, "$safeFlagId.$extension")
-        if (outFile.exists()) {
-            outFile.delete()
+        val preferOpus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        var startedRecorder: MediaRecorder? = null
+        var startedFile: File? = null
+        var startedMimeType = "audio/mp4"
+        var lastError: Exception? = null
+
+        if (preferOpus) {
+            // Try OGG/OPUS at native 48kHz first (best OEM compatibility), then 16kHz, then AAC fallback
+            val opusFile = File(memosDir, "$safeFlagId.opus")
+            for (rateHz in intArrayOf(48000, 16000)) {
+                try {
+                    startedRecorder = createAndStartRecorder(opusFile, true, maxSec, rateHz)
+                    startedFile = opusFile
+                    startedMimeType = "audio/ogg"
+                    break
+                } catch (err: Exception) {
+                    lastError = err
+                }
+            }
         }
 
-        try {
-            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(context)
-            } else {
-                @Suppress("DEPRECATION")
-                MediaRecorder()
+        if (startedRecorder == null) {
+            val m4aFile = File(memosDir, "$safeFlagId.m4a")
+            try {
+                startedRecorder = createAndStartRecorder(m4aFile, false, maxSec, 16000)
+                startedFile = m4aFile
+                startedMimeType = "audio/mp4"
+            } catch (err: Exception) {
+                lastError = err
             }
+        }
 
-            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
-            if (useOpus) {
-                recorder.setOutputFormat(MediaRecorder.OutputFormat.OGG)
-                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
-                recorder.setAudioEncodingBitRate(28000)
-                recorder.setAudioSamplingRate(16000)
-            } else {
-                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                recorder.setAudioEncodingBitRate(32000)
-                recorder.setAudioSamplingRate(16000)
-            }
-            recorder.setMaxDuration(maxSec * 1000)
-            recorder.setOutputFile(outFile.absolutePath)
-            recorder.prepare()
-            recorder.start()
-
-            mediaRecorder = recorder
-            activeMemoFile = outFile
-            activeMemoFlagId = safeFlagId
-            activeMemoMaxSec = maxSec
-            memoStartedAtMs = System.currentTimeMillis()
-
-            val autoStop = Runnable {
-                stopRecorderInternal()
-            }
-            memoAutoStopRunnable = autoStop
-            mainHandler.postDelayed(autoStop, maxSec * 1000L)
-
-            call.resolve(JSObject().put("started", true))
-        } catch (err: Exception) {
+        if (startedRecorder == null || startedFile == null) {
             releaseRecorderSafely()
-            call.reject("Failed to start voice memo recording: ${err.message}", err)
+            call.resolve(
+                JSObject()
+                    .put("started", false)
+                    .put("error", "无法启动录音：${lastError?.message ?: "麦克风不可用"}")
+            )
+            return
         }
+
+        mediaRecorder = startedRecorder
+        activeMemoFile = startedFile
+        activeMemoFlagId = safeFlagId
+        activeMemoMimeType = startedMimeType
+        activeMemoMaxSec = maxSec
+        memoStartedAtMs = System.currentTimeMillis()
+
+        val autoStop = Runnable {
+            stopRecorderInternal()
+        }
+        memoAutoStopRunnable = autoStop
+        mainHandler.postDelayed(autoStop, maxSec * 1000L)
+
+        call.resolve(JSObject().put("started", true))
     }
 
     @PluginMethod
@@ -343,12 +508,19 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         memoAutoStopRunnable?.let { mainHandler.removeCallbacks(it) }
         memoAutoStopRunnable = null
 
+        val rawElapsedMs = if (memoStartedAtMs > 0L) {
+            System.currentTimeMillis() - memoStartedAtMs
+        } else {
+            1000L
+        }
+
         stopRecorderInternal()
 
         val outFile = activeMemoFile
         activeMemoFile = null
+        val mimeType = activeMemoMimeType
         val elapsedSec = if (memoStartedAtMs > 0L) {
-            val rawSec = (System.currentTimeMillis() - memoStartedAtMs) / 1000.0
+            val rawSec = rawElapsedMs / 1000.0
             val bounded = min(activeMemoMaxSec.toDouble(), max(0.5, rawSec))
             round(bounded * 100.0) / 100.0
         } else {
@@ -384,6 +556,7 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
             .put("filePath", relativePath)
             .put("base64Data", base64Data)
             .put("durationSec", elapsedSec)
+            .put("mimeType", mimeType)
         call.resolve(result)
     }
 
@@ -393,7 +566,7 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         try {
             recorder.stop()
         } catch (_: Throwable) {
-            // Stop can throw if called immediately after start or after maxDuration auto-stop.
+            // Stop can throw if called immediately after start (<350ms) or after maxDuration auto-stop.
         }
         try {
             recorder.reset()
@@ -440,14 +613,40 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         articleId: String,
         positionSec: Double,
         isPlaying: Boolean,
+        paragraphId: String,
+        sentenceId: String,
+        engine: String,
     ) {
         lastArticleId = articleId
+        if (paragraphId.isNotBlank()) {
+            lastParagraphId = paragraphId
+        }
         lastPositionSec = positionSec
         lastIsPlaying = isPlaying
         val payload = JSObject()
             .put("articleId", articleId)
             .put("positionSec", positionSec)
             .put("isPlaying", isPlaying)
+            .put("engine", engine)
+        if (paragraphId.isNotBlank()) {
+            payload.put("paragraphId", paragraphId)
+        }
+        if (sentenceId.isNotBlank()) {
+            payload.put("sentenceId", sentenceId)
+        }
         notifyListeners("onPlaybackProgress", payload)
+    }
+
+    override fun onPlaybackComplete(articleId: String) {
+        val payload = JSObject().put("articleId", articleId)
+        notifyListeners("onPlaybackComplete", payload)
+    }
+
+    override fun onTtsStatus(available: Boolean, reason: String, lang: String) {
+        val payload = JSObject()
+            .put("available", available)
+            .put("reason", reason)
+            .put("lang", lang)
+        notifyListeners("onTtsStatus", payload)
     }
 }

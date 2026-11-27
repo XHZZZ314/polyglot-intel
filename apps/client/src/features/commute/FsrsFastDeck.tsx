@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
   Check,
   CheckCircle2,
   Eye,
+  RotateCcw,
+  Volume2,
 } from "lucide-react";
 import type { FsrsRating } from "@polyglot-intel/contracts";
 import { useAppStore } from "@/store/useAppStore";
@@ -53,6 +55,7 @@ export function FsrsFastDeck({
   const reviewLexicalCard = useAppStore((s) => s.reviewLexicalCard);
   const slashMastered = useAppStore((s) => s.slashMastered);
   const reviewThesisCard = useAppStore((s) => s.reviewThesisCard);
+  const speakText = useAppStore((s) => s.speakText);
   const selectArticle = useAppStore((s) => s.selectArticle);
   const setCommuteSubView = useAppStore((s) => s.setCommuteSubView);
 
@@ -62,87 +65,107 @@ export function FsrsFastDeck({
   const [showAllLexical, setShowAllLexical] = useState(false);
   const [lexIndex, setLexIndex] = useState(0);
   const [lexRevealed, setLexRevealed] = useState(false);
+  const [reviewedLexKeys, setReviewedLexKeys] = useState<string[]>([]);
 
   const [thesisIndex, setThesisIndex] = useState(0);
   const [thesisRevealed, setThesisRevealed] = useState(false);
+  const [reviewedThesisIds, setReviewedThesisIds] = useState<string[]>([]);
 
-  const dueLexicalCards = lexicalLedger.filter((row) => row.scaffold_tier < 3);
-  const visibleLexicalCards = showAllLexical ? lexicalLedger : dueLexicalCards;
+  const dueLexicalCards = useMemo(
+    () => lexicalLedger.filter((row) => row.scaffold_tier < 3),
+    [lexicalLedger]
+  );
+
+  const reviewedLexSet = useMemo(
+    () => new Set(reviewedLexKeys),
+    [reviewedLexKeys]
+  );
+
+  const visibleLexicalCards = useMemo(() => {
+    const base = showAllLexical ? lexicalLedger : dueLexicalCards;
+    return base.filter((row) => !reviewedLexSet.has(`${row.lang}:${row.lemma}`));
+  }, [showAllLexical, lexicalLedger, dueLexicalCards, reviewedLexSet]);
+
+  const lexSessionTotal = useMemo(() => {
+    const baseCount = showAllLexical
+      ? lexicalLedger.length
+      : dueLexicalCards.length;
+    return Math.max(baseCount, reviewedLexKeys.length + visibleLexicalCards.length);
+  }, [
+    showAllLexical,
+    lexicalLedger.length,
+    dueLexicalCards.length,
+    reviewedLexKeys.length,
+    visibleLexicalCards.length,
+  ]);
+
   const currentLexCard =
     visibleLexicalCards.length > 0
       ? visibleLexicalCards[lexIndex % visibleLexicalCards.length]
       : null;
 
+  const reviewedThesisSet = useMemo(
+    () => new Set(reviewedThesisIds),
+    [reviewedThesisIds]
+  );
+  const visibleThesisCards = useMemo(
+    () => thesisCards.filter((card) => !reviewedThesisSet.has(card.id)),
+    [thesisCards, reviewedThesisSet]
+  );
   const currentThesisCard =
-    thesisCards.length > 0
-      ? thesisCards[thesisIndex % thesisCards.length]
+    visibleThesisCards.length > 0
+      ? visibleThesisCards[thesisIndex % visibleThesisCards.length]
       : null;
 
   const handleLexReview = async (rating: FsrsRating) => {
     if (!currentLexCard) return;
-    const prevLen = visibleLexicalCards.length;
-    const currentPos = prevLen > 0 ? lexIndex % prevLen : 0;
     const reviewedLang = currentLexCard.lang;
     const reviewedLemma = currentLexCard.lemma;
+    const cardKey = `${reviewedLang}:${reviewedLemma}`;
 
     await reviewLexicalCard(reviewedLang, reviewedLemma, rating);
     setLexRevealed(false);
-
-    const updatedLedger = useAppStore.getState().lexicalLedger;
-    const nextVisible = showAllLexical
-      ? updatedLedger
-      : updatedLedger.filter((row) => row.scaffold_tier < 3);
-
-    if (nextVisible.length === 0) {
-      setLexIndex(0);
-      return;
-    }
-
-    const stillInList = nextVisible.some(
-      (row) => row.lang === reviewedLang && row.lemma === reviewedLemma
+    setReviewedLexKeys((prev) =>
+      prev.includes(cardKey) ? prev : [...prev, cardKey]
     );
-    setLexIndex(
-      stillInList
-        ? (currentPos + 1) % nextVisible.length
-        : currentPos % nextVisible.length
-    );
+    setLexIndex(0);
   };
 
   const handleLexSlash = async () => {
     if (!currentLexCard) return;
-    const prevLen = visibleLexicalCards.length;
-    const currentPos = prevLen > 0 ? lexIndex % prevLen : 0;
     const reviewedLang = currentLexCard.lang;
     const reviewedLemma = currentLexCard.lemma;
+    const cardKey = `${reviewedLang}:${reviewedLemma}`;
 
     await slashMastered(reviewedLang, reviewedLemma);
     setLexRevealed(false);
-
-    const updatedLedger = useAppStore.getState().lexicalLedger;
-    const nextVisible = showAllLexical
-      ? updatedLedger
-      : updatedLedger.filter((row) => row.scaffold_tier < 3);
-
-    if (nextVisible.length === 0) {
-      setLexIndex(0);
-      return;
-    }
-
-    const stillInList = nextVisible.some(
-      (row) => row.lang === reviewedLang && row.lemma === reviewedLemma
+    setReviewedLexKeys((prev) =>
+      prev.includes(cardKey) ? prev : [...prev, cardKey]
     );
-    setLexIndex(
-      stillInList
-        ? (currentPos + 1) % nextVisible.length
-        : currentPos % nextVisible.length
-    );
+    setLexIndex(0);
+  };
+
+  const handleRestartLexSession = () => {
+    setReviewedLexKeys([]);
+    setLexIndex(0);
+    setLexRevealed(false);
   };
 
   const handleThesisReview = async (rating: FsrsRating) => {
     if (!currentThesisCard) return;
-    await reviewThesisCard(currentThesisCard.id, rating);
+    const cardId = currentThesisCard.id;
+    await reviewThesisCard(cardId, rating);
     setThesisRevealed(false);
-    setThesisIndex((i) => i + 1);
+    setReviewedThesisIds((prev) =>
+      prev.includes(cardId) ? prev : [...prev, cardId]
+    );
+    setThesisIndex(0);
+  };
+
+  const handleRestartThesisSession = () => {
+    setReviewedThesisIds([]);
+    setThesisIndex(0);
+    setThesisRevealed(false);
   };
 
   const handleJumpToSource = async (articleId: string) => {
@@ -159,6 +182,19 @@ export function FsrsFastDeck({
       ? 1
       : Math.max(0, currentThesisCard.causal_dominoes.length - 1)
     : 0;
+
+  const lexProgressPct =
+    lexSessionTotal > 0
+      ? Math.min(100, Math.round((reviewedLexKeys.length / lexSessionTotal) * 100))
+      : 0;
+
+  const thesisProgressPct =
+    thesisCards.length > 0
+      ? Math.min(
+          100,
+          Math.round((reviewedThesisIds.length / thesisCards.length) * 100)
+        )
+      : 0;
 
   return (
     <div className="space-y-5 pb-12" data-testid="fsrs-fast-deck">
@@ -194,34 +230,73 @@ export function FsrsFastDeck({
 
       {tab === "lexical" && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between px-1">
-            <span className="text-xs text-[var(--text-tertiary)] tabular-nums">
-              {showAllLexical
-                ? `全部生词 (${lexicalLedger.length})`
-                : `待复习 (${dueLexicalCards.length})`}
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setShowAllLexical((v) => !v);
-                setLexIndex(0);
-              }}
-              data-testid="toggle-show-all-lexical"
-              className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
-            >
-              {showAllLexical ? "只看待复习" : "查看全部"}
-            </button>
+          <div className="space-y-2 px-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-[var(--text-tertiary)] tabular-nums">
+                <span>
+                  {showAllLexical
+                    ? `全部生词 (${lexicalLedger.length})`
+                    : `待复习 (${dueLexicalCards.length})`}
+                </span>
+                {lexSessionTotal > 0 && (
+                  <>
+                    <span>·</span>
+                    <span data-testid="fast-deck-session-progress">
+                      本轮已复习 {reviewedLexKeys.length} / {lexSessionTotal}
+                    </span>
+                  </>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAllLexical((v) => !v);
+                  setReviewedLexKeys([]);
+                  setLexIndex(0);
+                  setLexRevealed(false);
+                }}
+                data-testid="toggle-show-all-lexical"
+                className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+              >
+                {showAllLexical ? "只看待复习" : "查看全部"}
+              </button>
+            </div>
+            {lexSessionTotal > 0 && (
+              <div className="h-[2px] w-full rounded-full bg-[var(--bg-muted)] overflow-hidden">
+                <div
+                  className="h-full bg-[var(--accent)] transition-all duration-200"
+                  style={{ width: `${lexProgressPct}%` }}
+                />
+              </div>
+            )}
           </div>
 
           {!currentLexCard ? (
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center space-y-2 shadow-[var(--shadow-xs)]">
+            <div
+              data-testid="fast-deck-session-complete"
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center space-y-3 shadow-[var(--shadow-xs)]"
+            >
               <CheckCircle2 className="w-8 h-8 text-[var(--success)] mx-auto" />
               <p className="text-base font-semibold text-[var(--text-primary)]">
-                今天复习完了
+                {reviewedLexKeys.length > 0 ? "本轮复习完成！" : "今天复习完了"}
               </p>
               <p className="text-xs text-[var(--text-secondary)]">
-                可以切换“查看全部”回顾已掌握单词。
+                {reviewedLexKeys.length > 0
+                  ? `本轮已巩固 ${reviewedLexKeys.length} 个单词，记忆曲线已更新。`
+                  : "可以切换“查看全部”回顾已掌握单词。"}
               </p>
+              {(dueLexicalCards.length > 0 ||
+                (showAllLexical && lexicalLedger.length > 0)) && (
+                <button
+                  type="button"
+                  onClick={handleRestartLexSession}
+                  data-testid="fast-deck-restart-session"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90 text-xs font-medium transition-opacity cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  再练一轮
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-4">
@@ -245,9 +320,22 @@ export function FsrsFastDeck({
                   </button>
                 </div>
 
-                <div className="py-5 text-center space-y-2">
-                  <div className="text-[32px] font-bold tracking-tight text-[var(--text-primary)] leading-tight">
-                    {currentLexCard.lemma}
+                <div className="py-5 text-center space-y-2.5">
+                  <div className="inline-flex items-center justify-center gap-2.5">
+                    <span className="text-[32px] font-bold tracking-tight text-[var(--text-primary)] leading-tight">
+                      {currentLexCard.lemma}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void speakText(currentLexCard.lemma, currentLexCard.lang)
+                      }
+                      data-testid="fast-deck-speak-lemma"
+                      aria-label={`朗读 ${currentLexCard.lemma}`}
+                      className="w-9 h-9 rounded-full inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90 transition-opacity cursor-pointer shrink-0"
+                    >
+                      <Volume2 className="w-4 h-4" />
+                    </button>
                   </div>
                   {currentLexCard.surface_forms.length > 0 && (
                     <div className="text-[13px] text-[var(--text-tertiary)]">
@@ -272,11 +360,27 @@ export function FsrsFastDeck({
                       {currentLexCard.zh_core_gloss}
                     </div>
                     {currentLexCard.spoken_counterpart && (
-                      <div className="text-sm text-[var(--text-secondary)] leading-relaxed">
-                        口语表达：
-                        <span className="text-[var(--accent)] font-medium">
-                          {currentLexCard.spoken_counterpart}
-                        </span>
+                      <div className="flex items-start justify-between gap-2 text-sm text-[var(--text-secondary)] leading-relaxed">
+                        <div>
+                          口语表达：
+                          <span className="text-[var(--accent)] font-medium">
+                            {currentLexCard.spoken_counterpart}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void speakText(
+                              currentLexCard.spoken_counterpart!,
+                              currentLexCard.lang
+                            )
+                          }
+                          data-testid="fast-deck-speak-spoken"
+                          aria-label="朗读口语表达"
+                          className="w-7 h-7 rounded-full inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90 transition-opacity cursor-pointer shrink-0"
+                        >
+                          <Volume2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     )}
                     {currentLexCard.false_friend_note && (
@@ -309,9 +413,40 @@ export function FsrsFastDeck({
 
       {tab === "thesis" && (
         <div className="space-y-4">
-          {!currentThesisCard ? (
+          {thesisCards.length > 0 && (
+            <div className="space-y-2 px-1">
+              <div className="flex items-center justify-between text-xs text-[var(--text-tertiary)] tabular-nums">
+                <span>
+                  本轮已复习 {reviewedThesisIds.length} / {thesisCards.length}
+                </span>
+              </div>
+              <div className="h-[2px] w-full rounded-full bg-[var(--bg-muted)] overflow-hidden">
+                <div
+                  className="h-full bg-[var(--accent)] transition-all duration-200"
+                  style={{ width: `${thesisProgressPct}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {thesisCards.length === 0 ? (
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center text-sm text-[var(--text-secondary)] shadow-[var(--shadow-xs)]">
               还没有笔记卡片，阅读时可将重点保存为卡片。
+            </div>
+          ) : !currentThesisCard ? (
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center space-y-3 shadow-[var(--shadow-xs)]">
+              <CheckCircle2 className="w-8 h-8 text-[var(--success)] mx-auto" />
+              <p className="text-base font-semibold text-[var(--text-primary)]">
+                本轮笔记复习完成！
+              </p>
+              <button
+                type="button"
+                onClick={handleRestartThesisSession}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90 text-xs font-medium transition-opacity cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                再练一轮
+              </button>
             </div>
           ) : (
             <div className="space-y-4">

@@ -11,6 +11,10 @@ import {
   segmentSentenceText,
 } from "@/features/commute";
 import {
+  clearPendingWorkbenchAnchor,
+  writePendingWorkbenchAnchor,
+} from "@/features/workbench/types";
+import {
   createMemoryMagazineBackend,
   resetMagazineBackend,
   setMagazineBackend,
@@ -214,8 +218,11 @@ describe("M4.2 Reading, Review & Listening Experience (F17)", () => {
       fireEvent.click(within(figCapsule).getByRole("button"));
     });
     expect(
-      screen.getByTestId("inline-img-fallback-fig_sparse_router")
+      screen.getByTestId("inline-svg-fig_sparse_router")
     ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("inline-img-fallback-fig_sparse_router")
+    ).not.toBeInTheDocument();
     expect(
       screen.getByText(/图1展示路由头先对KV块做粗粒度打分/)
     ).toBeInTheDocument();
@@ -1220,5 +1227,530 @@ describe("M4.2 Reading, Review & Listening Experience (F17)", () => {
     // Exit reader -> notifies false
     fireEvent.click(screen.getByTestId("reader-back-btn"));
     expect(onReaderModeChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("supports Mobile Study Bottom Sheet, PurifyModal note saving, safe local-pdf URL badge, pending anchor jump, toggleable read/fluency status, and TTS notice", async () => {
+    clearPendingWorkbenchAnchor();
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+
+    // 1. Notes -> 查看原文 anchor (no openStudySheet) highlights & scrolls WITHOUT blocking reader with study sheet
+    const financeFlag = useAppStore
+      .getState()
+      .commuteFlags.find((f) => f.article_id === SEED_ARTICLE_FINANCE_ID);
+    expect(financeFlag).toBeDefined();
+    writePendingWorkbenchAnchor({
+      articleId: SEED_ARTICLE_FINANCE_ID,
+      paragraphId: financeFlag!.paragraph_id,
+    });
+
+    const onNavigateNotes = vi.fn();
+    useAppStore.setState({
+      ttsNotice: "系统缺少日语离线语音包，请在设置中下载。",
+    });
+
+    const notesJumpView = render(
+      <CommuteView onNavigateNotes={onNavigateNotes} />
+    );
+    expect(
+      document.querySelector(`[data-pid="${financeFlag!.paragraph_id}"]`)
+    ).toHaveAttribute("data-flag-highlighted", "true");
+    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalled();
+    expect(screen.queryByTestId("mobile-study-sheet")).not.toBeInTheDocument();
+    notesJumpView.unmount();
+
+    // 2. 待回顾 flag anchor (openStudySheet: true) highlights p2 AND auto-opens mobile study sheet
+    writePendingWorkbenchAnchor({
+      articleId: SEED_ARTICLE_FINANCE_ID,
+      paragraphId: financeFlag!.paragraph_id,
+      openStudySheet: true,
+    });
+
+    const view = render(<CommuteView onNavigateNotes={onNavigateNotes} />);
+
+    // TTS notice displays and dismisses cleanly
+    const notice = screen.getByTestId("reader-tts-notice");
+    expect(notice).toHaveTextContent("系统缺少日语离线语音包");
+    fireEvent.click(within(notice).getByRole("button", { name: "关闭语音提示" }));
+    expect(screen.queryByTestId("reader-tts-notice")).not.toBeInTheDocument();
+
+    // Pending flag anchor highlighted target paragraph & auto-opened mobile study sheet (prewarmed card exists)
+    const anchoredPara = document.querySelector(
+      `[data-pid="${financeFlag!.paragraph_id}"]`
+    );
+    expect(anchoredPara).toHaveAttribute("data-flag-highlighted", "true");
+    expect(screen.getByTestId("mobile-study-sheet")).toBeInTheDocument();
+    expect(screen.getByTestId("study-drawer")).toBeInTheDocument();
+
+    // Close study sheet, verify compliance, then re-open via top bar 精讲 button
+    fireEvent.click(screen.getByRole("button", { name: "关闭精读面板" }));
+    expect(screen.queryByTestId("mobile-study-sheet")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("reader-study-btn"));
+    expect(screen.getByTestId("mobile-study-sheet")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "关闭精读面板" }));
+
+    // Toggle 标为已读 <-> 已读完 and 加入听单 <-> 已在听单
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("footer-mark-completed"));
+    });
+    expect(
+      useAppStore
+        .getState()
+        .articles.find((a) => a.id === SEED_ARTICLE_FINANCE_ID)?.read_status
+    ).toBe("completed");
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("footer-mark-completed"));
+    });
+    expect(
+      useAppStore
+        .getState()
+        .articles.find((a) => a.id === SEED_ARTICLE_FINANCE_ID)?.read_status
+    ).toBe("unread");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("footer-add-fluency"));
+    });
+    expect(
+      useAppStore
+        .getState()
+        .articles.find((a) => a.id === SEED_ARTICLE_FINANCE_ID)?.read_status
+    ).toBe("fluency_loop");
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("footer-add-fluency"));
+    });
+    expect(
+      useAppStore
+        .getState()
+        .articles.find((a) => a.id === SEED_ARTICLE_FINANCE_ID)?.read_status
+    ).toBe("completed");
+
+    // Open PurifyModal from footer 保存为笔记 and verify dialog renders + saving works
+    fireEvent.click(screen.getByTestId("footer-save-note"));
+    const purifyDialog = screen.getByRole("dialog", { name: "保存为笔记卡片" });
+    expect(purifyDialog).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(within(purifyDialog).getByRole("button", { name: /保存/ }));
+      await Promise.resolve();
+    });
+    const gotoNotesBtn = within(purifyDialog).queryByRole("button", {
+      name: /查看笔记|前往笔记/,
+    });
+    if (gotoNotesBtn) {
+      fireEvent.click(gotoNotesBtn);
+      expect(onNavigateNotes).toHaveBeenCalledTimes(1);
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "关闭笔记弹窗" }));
+    }
+
+    // Verify local-pdf:// is NEVER rendered as clickable <a href>
+    const curBundle = useAppStore.getState().activeBundle!;
+    const pdfBundle = {
+      ...curBundle,
+      sourceMeta: {
+        ...curBundle.sourceMeta,
+        originalUrl: "local-pdf://quarterly-report.pdf",
+        hasLocalPdf: true,
+      },
+    };
+    act(() => {
+      useAppStore.setState((prev) => ({
+        activeBundle: pdfBundle,
+        bundlesById: { ...prev.bundlesById, [pdfBundle.articleId]: pdfBundle },
+      }));
+    });
+    expect(document.querySelector('a[href^="local-pdf://"]')).toBeNull();
+    expect(screen.getByText("本地 PDF")).toBeInTheDocument();
+
+    const bodyText = document.body.textContent ?? "";
+    expect(bodyText).not.toMatch(BANNED_JARGON_RE);
+    expect(bodyText).not.toMatch(FORBIDDEN_PHASE_RE);
+    view.unmount();
+  });
+
+  it("supports any-word lookup, pronunciation, adding to lexical ledger, sentence audioStartSec playback, and on-demand sentence translation", async () => {
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+
+    // Patch s1 to have placeholder translation so clicking 译文 calls translateSentence
+    const bundle = useAppStore.getState().activeBundle!;
+    const p1 = bundle.paragraphs[0];
+    const s1 = p1.sentences[0];
+    const patchedBundle = {
+      ...bundle,
+      paragraphs: bundle.paragraphs.map((p, idx) =>
+        idx === 0
+          ? {
+              ...p,
+              audioStartSec: 0,
+              sentences: p.sentences.map((s, sIdx) =>
+                sIdx === 0
+                  ? { ...s, audioStartSec: 7, zhTranslation: "" }
+                  : s
+              ),
+            }
+          : p
+      ),
+    };
+    useAppStore.setState((prev) => ({
+      activeBundle: patchedBundle,
+      bundlesById: {
+        ...prev.bundlesById,
+        [patchedBundle.articleId]: patchedBundle,
+      },
+    }));
+
+    const speakSpy = vi.fn(async () => {});
+    const playSpy = vi.fn(async () => {});
+    const translateSpy = vi.fn(async () => "模拟自动生成的中文译文");
+    const lookupSpy = vi.fn(async (raw: string, lang: "en" | "ja" | "de") => ({
+      word: raw,
+      lemma: raw.toLowerCase(),
+      lang,
+      phonetic: "/ˈtrɛʒəri/",
+      zhGloss: "国债；财政部",
+      inLedger: false,
+      source: "heuristic" as const,
+    }));
+
+    const orig = {
+      speakText: useAppStore.getState().speakText,
+      playArticleParagraph: useAppStore.getState().playArticleParagraph,
+      translateSentence: useAppStore.getState().translateSentence,
+      lookupAnyWord: useAppStore.getState().lookupAnyWord,
+    };
+    useAppStore.setState({
+      speakText: speakSpy,
+      playArticleParagraph: playSpy,
+      translateSentence: translateSpy,
+      lookupAnyWord: lookupSpy,
+    });
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      view = render(<CommuteView />);
+
+      // 1. Tap a non-target word -> calls lookupAnyWord, opens popover, speaks word, adds to ledger
+      const anyWordEl = document.querySelector("[data-any-word]") as HTMLElement;
+      expect(anyWordEl).not.toBeNull();
+      const tappedWord = anyWordEl.getAttribute("data-any-word")!;
+
+      await act(async () => {
+        fireEvent.click(anyWordEl);
+      });
+      expect(lookupSpy).toHaveBeenCalledWith(tappedWord, "en");
+      const popover = screen.getByTestId("any-word-popover");
+      expect(within(popover).getByText("国债；财政部")).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(within(popover).getByTestId("popover-speak-word-btn"));
+      });
+      expect(speakSpy).toHaveBeenCalledWith(tappedWord.toLowerCase(), "en");
+
+      await act(async () => {
+        fireEvent.click(within(popover).getByTestId("add-word-ledger-btn"));
+        await Promise.resolve();
+      });
+      expect(
+        useAppStore
+          .getState()
+          .lexicalLedger.some(
+            (r) => r.lemma.toLowerCase() === tappedWord.toLowerCase()
+          )
+      ).toBe(true);
+      expect(
+        within(popover).getByText("已加入生词本复习计划")
+      ).toBeInTheDocument();
+
+      // 2. Focus s1 -> 朗读 passes sentence.audioStartSec (7), NOT paragraphAudioStartSec (0)
+      fireEvent.click(screen.getByTestId(`sentence-card-${s1.sid}`));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId(`play-sentence-${s1.sid}`));
+        await Promise.resolve();
+      });
+      expect(playSpy).toHaveBeenCalledWith(
+        SEED_ARTICLE_FINANCE_ID,
+        p1.pid,
+        7
+      );
+
+      // 3. Clicking 译文 on empty/placeholder translation invokes translateSentence
+      await act(async () => {
+        fireEvent.click(screen.getByTestId(`toggle-translation-${s1.sid}`));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(translateSpy).toHaveBeenCalledWith(
+        SEED_ARTICLE_FINANCE_ID,
+        p1.pid,
+        s1.sid
+      );
+
+      // 4. Clicking 精讲 on focused sentence opens mobile study sheet
+      fireEvent.click(screen.getByTestId(`study-sentence-${s1.sid}`));
+      expect(screen.getByTestId("mobile-study-sheet")).toBeInTheDocument();
+    } finally {
+      view?.unmount();
+      useAppStore.setState(orig);
+    }
+  });
+
+  it("supports MorningPulseFeed live news pull, local voice memo playback on flags, and auto-return when last flag is resolved", async () => {
+    const pullSpy = vi.fn(async () => ({
+      addedCount: 2,
+      message: "已拉取 2 篇最新外刊",
+    }));
+    const playMemoSpy = vi.fn(async () => true);
+
+    const existingFlags = useAppStore.getState().commuteFlags;
+    const singleFlag = {
+      ...existingFlags[0],
+      inbox_status: "pending" as const,
+    };
+
+    const origPull = useAppStore.getState().pullLiveNews;
+    const origPlayMemo = useAppStore.getState().playVoiceMemo;
+    useAppStore.setState({
+      pullLiveNews: pullSpy,
+      playVoiceMemo: playMemoSpy,
+      commuteFlags: [singleFlag],
+      localVoiceMemos: {
+        [singleFlag.id]: {
+          flagId: singleFlag.id,
+          articleId: singleFlag.article_id,
+          base64Data: "UklGRg==",
+          mimeType: "audio/ogg",
+          durationSec: 4,
+          createdAt: new Date().toISOString(),
+        },
+      },
+    });
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      view = render(<CommuteView />);
+
+      // 1. Live news pull button
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("pull-live-news-btn"));
+      });
+      expect(pullSpy).toHaveBeenCalledWith("all");
+      expect(screen.getByTestId("pull-news-feedback")).toHaveTextContent(
+        "已拉取 2 篇最新外刊"
+      );
+
+      // 2. Open 待回顾 -> play local voice memo -> resolve last flag -> auto-returns to feed
+      fireEvent.click(screen.getByTestId("feed-filter-flags"));
+      expect(screen.getByTestId("feed-flags-list")).toBeInTheDocument();
+
+      const memoPlayBtn = screen.getByTestId(`play-flag-memo-${singleFlag.id}`);
+      await act(async () => {
+        fireEvent.click(memoPlayBtn);
+      });
+      expect(playMemoSpy).toHaveBeenCalledWith(singleFlag.id);
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "标为完成" }));
+      });
+      expect(screen.queryByTestId("feed-flags-list")).not.toBeInTheDocument();
+      expect(
+        screen.getByTestId(`feed-card-${SEED_ARTICLE_FINANCE_ID}`)
+      ).toBeInTheDocument();
+    } finally {
+      view?.unmount();
+      useAppStore.setState({
+        pullLiveNews: origPull,
+        playVoiceMemo: origPlayMemo,
+      });
+    }
+  });
+
+  it("supports playback speed cycling, Android pointerCancel resilience during memo permission dialog, mic denial error toast, and TriLingualRelay atomic audio", async () => {
+    useAppStore.getState().setOfflineSimulated(true);
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+
+    // 1. Speed cycling in CommuteHotzone & Android pointerCancel while starting
+    const origStartVoiceMemo = useAppStore.getState().startVoiceMemo;
+    let resolveStart!: (ok: boolean) => void;
+    let callCount = 0;
+    const controlledStart = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return await new Promise<boolean>((resolve) => {
+          resolveStart = (ok: boolean) => {
+            useAppStore.setState({ isRecordingMemo: ok });
+            resolve(ok);
+          };
+        });
+      }
+      // Second call simulates mic permission denied
+      useAppStore.setState({ isRecordingMemo: false });
+      return false;
+    });
+    useAppStore.setState({ startVoiceMemo: controlledStart });
+
+    try {
+      const view = render(<CommuteView />);
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("reader-audio-toggle-btn"));
+      });
+
+      const speedBtn = screen.getByTestId("hotzone-speed-btn");
+      expect(speedBtn).toHaveTextContent("1x");
+      await act(async () => {
+        fireEvent.click(speedBtn);
+      });
+      expect(useAppStore.getState().playbackRate).toBe(1.25);
+      expect(speedBtn).toHaveTextContent("1.25x");
+
+      // Simulate Android permission dialog triggering pointerCancel while startVoiceMemo is pending
+      const memoBtn = screen.getByTestId("hotzone-memo-btn");
+      fireEvent.pointerDown(memoBtn, { button: 0 });
+      fireEvent.pointerCancel(memoBtn);
+      await act(async () => {
+        resolveStart(true);
+        await Promise.resolve();
+      });
+      // Must remain recording rather than immediately aborting!
+      expect(useAppStore.getState().isRecordingMemo).toBe(true);
+
+      // Tap once to finish cleanly
+      await act(async () => {
+        fireEvent.click(memoBtn);
+      });
+      expect(useAppStore.getState().isRecordingMemo).toBe(false);
+
+      // Second attempt: mic denied -> shows friendly Chinese permission message
+      await act(async () => {
+        fireEvent.click(memoBtn);
+      });
+      expect(screen.getByTestId("hotzone-feedback")).toHaveTextContent(
+        "需要麦克风权限"
+      );
+
+      // 2. TriLingualRelayPanel JA/DE atomic playback buttons
+      const playSpy = vi.fn(async () => {});
+      const origPlay = useAppStore.getState().playArticleParagraph;
+      act(() => {
+        useAppStore.setState({ playArticleParagraph: playSpy });
+      });
+      try {
+        fireEvent.click(screen.getByTestId("trilingual-relay-toggle"));
+        fireEvent.click(screen.getByTestId("play-ja-atomic-btn"));
+        expect(playSpy).toHaveBeenCalledWith(
+          SEED_ARTICLE_FINANCE_ID,
+          "p_ja_atomic",
+          expect.any(Number)
+        );
+        fireEvent.click(screen.getByTestId("play-de-atomic-btn"));
+        expect(playSpy).toHaveBeenCalledWith(
+          SEED_ARTICLE_FINANCE_ID,
+          "p_de_atomic",
+          expect.any(Number)
+        );
+      } finally {
+        act(() => {
+          useAppStore.setState({ playArticleParagraph: origPlay });
+        });
+      }
+
+      // 3. FluencyLoopPlayer speed cycling
+      fireEvent.click(screen.getByTestId("commute-tab-fluency_loop"));
+      const fluencySpeedBtn = screen.getByTestId("fluency-speed-btn");
+      expect(fluencySpeedBtn).toHaveTextContent("1.25x");
+      await act(async () => {
+        fireEvent.click(fluencySpeedBtn);
+      });
+      expect(useAppStore.getState().playbackRate).toBe(1.5);
+      view.unmount();
+    } finally {
+      useAppStore.setState({ startVoiceMemo: origStartVoiceMemo });
+    }
+  });
+
+  it("supports FsrsFastDeck pronunciation, session progress/completion/restart, and ReviewHub onOpenArticle forwarding", async () => {
+    const baseRow = useAppStore.getState().lexicalLedger[0];
+    useAppStore.setState({
+      lexicalLedger: [
+        {
+          ...baseRow,
+          id: "lex-one",
+          lemma: "tail",
+          spoken_counterpart: "missed the mark",
+          scaffold_tier: 1,
+          fsrs_stability: 3,
+        },
+        {
+          ...baseRow,
+          id: "lex-two",
+          lemma: "pare",
+          spoken_counterpart: "trim down",
+          scaffold_tier: 1,
+          fsrs_stability: 3,
+        },
+      ],
+    });
+
+    const speakSpy = vi.fn(async () => {});
+    const origSpeak = useAppStore.getState().speakText;
+    useAppStore.setState({ speakText: speakSpy });
+
+    const onOpenArticle = vi.fn();
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      view = render(<ReviewHub onOpenArticle={onOpenArticle} />);
+
+      expect(screen.getByTestId("fast-deck-session-progress")).toHaveTextContent(
+        "本轮已复习 0 / 2"
+      );
+
+      // Pronunciation for lemma & spoken counterpart
+      fireEvent.click(screen.getByTestId("fast-deck-speak-lemma"));
+      expect(speakSpy).toHaveBeenCalledWith("tail", baseRow.lang);
+      fireEvent.click(screen.getByTestId("reveal-lexical-answer"));
+      fireEvent.click(screen.getByTestId("fast-deck-speak-spoken"));
+      expect(speakSpy).toHaveBeenCalledWith("missed the mark", baseRow.lang);
+
+      // Complete both cards -> shows completion card -> restart works
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("lex-rate-3"));
+      });
+      expect(screen.getByTestId("fast-deck-session-progress")).toHaveTextContent(
+        "本轮已复习 1 / 2"
+      );
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("lex-rate-3"));
+      });
+      expect(screen.getByTestId("fast-deck-session-complete")).toHaveTextContent(
+        "本轮复习完成"
+      );
+
+      fireEvent.click(screen.getByTestId("fast-deck-restart-session"));
+      expect(screen.getByTestId("lexical-card-tail")).toBeInTheDocument();
+
+      // ReviewHub forwards onOpenArticle to Thesis tab (查看原文)
+      fireEvent.click(screen.getByTestId("review-tab-thesis"));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "查看原文" }));
+      });
+      expect(onOpenArticle).toHaveBeenCalledTimes(1);
+
+      // ReviewHub forwards onOpenArticle to FluencyLoopPlayer (track click)
+      fireEvent.click(screen.getByTestId("review-tab-fluency"));
+      const digestArt = useAppStore
+        .getState()
+        .articles.find((a) => a.id === SEED_ARTICLE_DIGEST_ID)!;
+      const fluencyRow = screen.getByTestId(
+        `fluency-item-${SEED_ARTICLE_DIGEST_ID}`
+      );
+      await act(async () => {
+        fireEvent.click(within(fluencyRow).getByText(digestArt.title));
+      });
+      expect(onOpenArticle).toHaveBeenCalledWith(SEED_ARTICLE_DIGEST_ID);
+    } finally {
+      view?.unmount();
+      useAppStore.setState({ speakText: origSpeak });
+    }
   });
 });

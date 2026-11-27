@@ -12,6 +12,33 @@ export interface TriLingualRelayPanelProps {
   defaultExpanded?: boolean;
 }
 
+export const DE_PHONEME_SAMPLES: Record<string, string> = {
+  ie: "Biene",
+  ei: "Zeit",
+  eu: "Euro",
+  äu: "Häuser",
+  ch: "Buch",
+  sch: "Schule",
+  sp: "Sprache",
+  st: "Stadt",
+  ä: "März",
+  ö: "Öl",
+  ü: "über",
+  ß: "Straße",
+  z: "Zins",
+  v: "Vater",
+  w: "Welt",
+  qu: "Quelle",
+  pf: "Pflicht",
+  tz: "Satz",
+  ck: "Druck",
+  ng: "Banken",
+  ig: "wichtig",
+  tion: "Inflation",
+  ung: "Währung",
+  heit: "Freiheit",
+};
+
 export function TriLingualRelayPanel({
   articleId,
   relay,
@@ -23,6 +50,7 @@ export function TriLingualRelayPanel({
   const toggleKana = useAppStore((s) => s.toggleKana);
   const togglePhoneme = useAppStore((s) => s.togglePhoneme);
   const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
+  const speakText = useAppStore((s) => s.speakText);
 
   const [expanded, setExpanded] = useState(defaultExpanded);
 
@@ -48,7 +76,7 @@ export function TriLingualRelayPanel({
             拓展阅读（日/德语）
           </h3>
           <p className="text-xs text-[var(--text-tertiary)]">
-            点击可记录已学发音
+            点击可跟读并记录已学发音
           </p>
         </div>
         <span className="inline-flex items-center gap-1 text-xs text-[var(--text-tertiary)] shrink-0">
@@ -74,6 +102,7 @@ export function TriLingualRelayPanel({
                 </span>
                 <button
                   type="button"
+                  data-testid="play-ja-atomic-btn"
                   onClick={() =>
                     void playArticleParagraph(
                       articleId,
@@ -109,7 +138,12 @@ export function TriLingualRelayPanel({
                           key={`${tok.surface}-${idx}`}
                           className="inline-flex items-center gap-1.5"
                         >
-                          <span className="px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] text-[var(--text-primary)] inline-flex flex-col items-center">
+                          <button
+                            type="button"
+                            onClick={() => void speakText(tok.surface, "ja")}
+                            title="点击朗读词语"
+                            className="px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--accent-soft)] text-[var(--text-primary)] inline-flex flex-col items-center transition-colors cursor-pointer"
+                          >
                             {showReading ? (
                               <ruby>
                                 {tok.surface}
@@ -125,7 +159,7 @@ export function TriLingualRelayPanel({
                                 {tok.gloss}
                               </span>
                             )}
-                          </span>
+                          </button>
                           {idx <
                             (relay.jaAtomic?.bunsetsuTokens.length ?? 0) - 1 && (
                             <span className="text-[var(--border-strong)] text-xs">
@@ -203,7 +237,10 @@ export function TriLingualRelayPanel({
                       <button
                         key={kana}
                         type="button"
-                        onClick={() => toggleKana(kana)}
+                        onClick={() => {
+                          toggleKana(kana);
+                          void speakText(kana, "ja");
+                        }}
                         aria-pressed={isUnlocked}
                         className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
                           isUnlocked
@@ -231,6 +268,7 @@ export function TriLingualRelayPanel({
                 </span>
                 <button
                   type="button"
+                  data-testid="play-de-atomic-btn"
                   onClick={() =>
                     void playArticleParagraph(
                       articleId,
@@ -290,9 +328,13 @@ export function TriLingualRelayPanel({
                       key={`${cs.word}-${idx}`}
                       className="rounded-lg bg-[var(--bg-subtle)]/75 px-3 py-2 flex flex-wrap items-center gap-1.5 text-xs"
                     >
-                      <span className="font-semibold text-[var(--accent)]">
+                      <button
+                        type="button"
+                        onClick={() => void speakText(cs.word, "de")}
+                        className="font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+                      >
                         {cs.word}
-                      </span>
+                      </button>
                       <span className="text-[var(--text-tertiary)]">=</span>
                       <span className="text-[var(--text-primary)]">
                         {cs.parts.join(" · ")}
@@ -317,7 +359,10 @@ export function TriLingualRelayPanel({
                       <button
                         key={ph}
                         type="button"
-                        onClick={() => togglePhoneme(ph)}
+                        onClick={() => {
+                          togglePhoneme(ph);
+                          void speakText(DE_PHONEME_SAMPLES[ph] ?? ph, "de");
+                        }}
                         aria-pressed={isUnlocked}
                         className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
                           isUnlocked

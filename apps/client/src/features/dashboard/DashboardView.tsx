@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw, X } from "lucide-react";
 import { useAppStore } from "@/store/useAppStore";
 import { ConceptHeatmap } from "./ConceptHeatmap";
 import { EscapeCurveChart } from "./EscapeCurveChart";
@@ -21,6 +21,8 @@ export function DashboardView() {
   const toggleKana = useAppStore((s) => s.toggleKana);
   const togglePhoneme = useAppStore((s) => s.togglePhoneme);
   const refreshDashboardMetrics = useAppStore((s) => s.refreshDashboardMetrics);
+  const ttsNotice = useAppStore((s) => s.ttsNotice);
+  const clearTtsNotice = useAppStore((s) => s.clearTtsNotice);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   useEffect(() => {
@@ -192,6 +194,25 @@ export function DashboardView() {
           lexicalLedger={lexicalLedger}
         />
       </div>
+
+      {/* Dismissible TTS notice when speaking kana/phonemes without installed language pack */}
+      {ttsNotice && (
+        <div
+          role="status"
+          data-testid="dashboard-tts-notice"
+          className="rounded-xl border border-[var(--highlight-border)] bg-[var(--highlight-bg)] px-4 py-2.5 text-xs text-[var(--highlight-ink)] flex items-center justify-between gap-2"
+        >
+          <span>{ttsNotice}</span>
+          <button
+            type="button"
+            aria-label="关闭语音提示"
+            onClick={clearTtsNotice}
+            className="p-1 rounded-lg hover:bg-black/5 transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Collapsible Reference Accordion (collapsed by default) */}
       <KanaPhonicsMatrixPanel

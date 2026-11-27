@@ -26,6 +26,17 @@ export interface CommuteHotzoneProps {
   onClose?: () => void;
 }
 
+const SPEED_PRESETS = [0.75, 1.0, 1.25, 1.5] as const;
+
+function nextPlaybackSpeed(current: number): number {
+  const idx = SPEED_PRESETS.findIndex((r) => Math.abs(r - current) < 0.05);
+  return SPEED_PRESETS[(idx + 1) % SPEED_PRESETS.length];
+}
+
+function formatSpeedLabel(rate: number): string {
+  return `${rate}x`;
+}
+
 export function CommuteHotzone({
   hidden = false,
   mode = "standalone",
@@ -36,6 +47,9 @@ export function CommuteHotzone({
   const activeBundle = useAppStore((s) => s.activeBundle);
   const articles = useAppStore((s) => s.articles);
   const audioState = useAppStore((s) => s.audioState);
+  const playbackRate = useAppStore((s) => s.playbackRate);
+  const ttsNotice = useAppStore((s) => s.ttsNotice);
+  const clearTtsNotice = useAppStore((s) => s.clearTtsNotice);
   const isRecordingMemo = useAppStore((s) => s.isRecordingMemo);
   const flagMoment = useAppStore((s) => s.flagMoment);
   const startVoiceMemo = useAppStore((s) => s.startVoiceMemo);
@@ -44,12 +58,14 @@ export function CommuteHotzone({
   const pauseAudio = useAppStore((s) => s.pauseAudio);
   const resumeAudio = useAppStore((s) => s.resumeAudio);
   const seekAudio = useAppStore((s) => s.seekAudio);
+  const setPlaybackRate = useAppStore((s) => s.setPlaybackRate);
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [countdownSec, setCountdownSec] = useState<number>(10);
 
   const mountedRef = useRef(true);
   const pointerActiveRef = useRef(false);
+  const permissionDialogFallbackRef = useRef(false);
   const ignoreNextClickRef = useRef(false);
   const ignoreClickResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
@@ -108,6 +124,7 @@ export function CommuteHotzone({
     } else if (memoPhaseRef.current === "recording") {
       memoPhaseRef.current = "idle";
       pointerActiveRef.current = false;
+      permissionDialogFallbackRef.current = false;
       clearMemoTimers();
       setCountdownSec(10);
     }
@@ -127,6 +144,7 @@ export function CommuteHotzone({
       clearIgnoreClickResetTimer();
       ignoreNextClickRef.current = false;
       pointerActiveRef.current = false;
+      permissionDialogFallbackRef.current = false;
       if (memoPhaseRef.current === "starting") {
         cancelPendingStartRef.current = true;
       } else if (
@@ -200,6 +218,7 @@ export function CommuteHotzone({
       }
       memoPhaseRef.current = "idle";
       cancelPendingStartRef.current = false;
+      permissionDialogFallbackRef.current = false;
     }
   }, [clearMemoTimers, resolveContext, stopVoiceMemoAndFlag]);
 
@@ -210,6 +229,7 @@ export function CommuteHotzone({
       const { articleId } = resolveContext();
       if (!articleId) {
         pointerActiveRef.current = false;
+        permissionDialogFallbackRef.current = false;
         memoPhaseRef.current = "idle";
         if (mountedRef.current) {
           setStatusMessage("请先打开文章");
@@ -225,15 +245,21 @@ export function CommuteHotzone({
       const sessionId = ++memoSessionIdRef.current;
       memoPhaseRef.current = "starting";
       cancelPendingStartRef.current = false;
+      permissionDialogFallbackRef.current = false;
       if (mountedRef.current) {
         setCountdownSec(10);
       }
 
       let started = false;
+      let startError: string | null = null;
       try {
         started = await startVoiceMemo();
-      } catch {
+      } catch (err) {
         started = false;
+        startError =
+          err instanceof Error && err.message
+            ? err.message
+            : "需要麦克风权限才能录制语音笔记";
       }
 
       if (memoSessionIdRef.current !== sessionId) {
@@ -243,14 +269,20 @@ export function CommuteHotzone({
       if (!started) {
         memoPhaseRef.current = "idle";
         pointerActiveRef.current = false;
+        permissionDialogFallbackRef.current = false;
         cancelPendingStartRef.current = false;
+        if (mountedRef.current) {
+          setStatusMessage(startError ?? "需要麦克风权限才能录制语音笔记");
+        }
         return;
       }
 
       const cancelledBeforeStart =
         !mountedRef.current ||
         cancelPendingStartRef.current ||
-        (triggerMode === "hold" && !pointerActiveRef.current);
+        (triggerMode === "hold" &&
+          !pointerActiveRef.current &&
+          !permissionDialogFallbackRef.current);
 
       if (cancelledBeforeStart) {
         memoPhaseRef.current = "recording";
@@ -260,7 +292,7 @@ export function CommuteHotzone({
 
       memoPhaseRef.current = "recording";
       if (mountedRef.current) {
-        setStatusMessage("正在录音...");
+        setStatusMessage("正在录音，再次点击结束...");
       }
       countdownIntervalRef.current = setInterval(() => {
         if (mountedRef.current) {
@@ -313,6 +345,17 @@ export function CommuteHotzone({
     ignoreNextClickRef.current = true;
     scheduleIgnoreClickReset();
     void finishRecordingMemo();
+  };
+
+  // On Android, the RECORD_AUDIO system permission dialog fires pointerCancel while starting:
+  // convert to tap-to-stop instead of aborting the recording right after user grants permission!
+  const handleMemoPointerCancel = () => {
+    if (memoPhaseRef.current === "starting") {
+      pointerActiveRef.current = false;
+      permissionDialogFallbackRef.current = true;
+      return;
+    }
+    handleMemoPointerUp();
   };
 
   const handleMemoClick = () => {
@@ -370,6 +413,10 @@ export function CommuteHotzone({
     }
   };
 
+  const handleCycleSpeed = () => {
+    void setPlaybackRate(nextPlaybackSpeed(playbackRate));
+  };
+
   const handleCloseAudioPlayer = () => {
     if (audioState.isPlaying) {
       void pauseAudio();
@@ -389,12 +436,38 @@ export function CommuteHotzone({
         data-testid="commute-hotzone"
       >
         <div className="max-w-[680px] mx-auto space-y-1.5 pointer-events-auto">
+          {ttsNotice && (
+            <div
+              role="status"
+              data-testid="hotzone-tts-notice"
+              className="mx-auto max-w-full px-3 py-1.5 rounded-xl bg-[var(--highlight-bg)] border border-[var(--highlight-border)] text-[var(--highlight-ink)] text-xs shadow-[var(--shadow-sm)] flex items-center justify-between gap-2"
+            >
+              <span>{ttsNotice}</span>
+              <button
+                type="button"
+                onClick={clearTtsNotice}
+                aria-label="关闭语音提示"
+                className="p-0.5 rounded hover:bg-[var(--bg-surface)]/50 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {statusMessage && (
             <div
-              className="mx-auto w-fit px-3 py-1 rounded-full bg-[var(--text-primary)] text-[var(--text-inverse)] text-xs shadow-[var(--shadow-sm)]"
+              className="mx-auto w-fit max-w-full px-3 py-1 rounded-full bg-[var(--text-primary)] text-[var(--text-inverse)] text-xs shadow-[var(--shadow-sm)] flex items-center gap-2"
               data-testid="hotzone-feedback"
             >
-              {statusMessage}
+              <span>{statusMessage}</span>
+              <button
+                type="button"
+                onClick={() => setStatusMessage(null)}
+                aria-label="关闭提示"
+                className="opacity-75 hover:opacity-100 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
             </div>
           )}
 
@@ -416,14 +489,14 @@ export function CommuteHotzone({
               />
             </div>
 
-            {/* 56px compact control bar */}
-            <div className="h-[52px] px-3 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1">
+            {/* 52px compact control bar */}
+            <div className="h-[52px] px-2.5 sm:px-3 flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-0.5 sm:gap-1">
                 <button
                   type="button"
                   onClick={() => void seekAudio(Math.max(0, currentPos - 10))}
                   aria-label="后退10秒"
-                  className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  className="w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <RotateCcw className="w-4 h-4" />
                 </button>
@@ -448,18 +521,18 @@ export function CommuteHotzone({
                     void seekAudio(Math.min(durationSec, currentPos + 10))
                   }
                   aria-label="前进10秒"
-                  className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  className="w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <RotateCw className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="min-w-0 flex-1 flex items-center justify-center gap-2">
+              <div className="min-w-0 flex-1 flex items-center justify-center gap-1.5">
                 {onOpenReader ? (
                   <button
                     type="button"
                     onClick={onOpenReader}
-                    className="text-xs text-[var(--text-secondary)] hover:text-[var(--accent)] truncate max-w-[160px] cursor-pointer"
+                    className="text-xs text-[var(--text-secondary)] hover:text-[var(--accent)] truncate max-w-[140px] cursor-pointer"
                   >
                     正在播放 · 返回正文
                   </button>
@@ -470,14 +543,25 @@ export function CommuteHotzone({
                 )}
               </div>
 
-              <div className="flex items-center gap-1 shrink-0">
+              <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCycleSpeed}
+                  data-testid="hotzone-speed-btn"
+                  aria-label="切换语速"
+                  title="切换朗读语速"
+                  className="h-8 px-2 rounded-full text-[11px] font-medium tabular-nums text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  {formatSpeedLabel(playbackRate)}
+                </button>
+
                 <button
                   type="button"
                   onClick={() => void handleOneTapFlag()}
                   data-testid="hotzone-flag-btn"
                   aria-label="收藏标记"
                   title="收藏此处"
-                  className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--highlight-ink)] hover:bg-[var(--highlight-bg)] transition-colors cursor-pointer"
+                  className="w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center text-[var(--highlight-ink)] hover:bg-[var(--highlight-bg)] transition-colors cursor-pointer"
                 >
                   <Flag className="w-4 h-4" />
                 </button>
@@ -486,7 +570,7 @@ export function CommuteHotzone({
                   type="button"
                   onPointerDown={handleMemoPointerDown}
                   onPointerUp={handleMemoPointerUp}
-                  onPointerCancel={handleMemoPointerUp}
+                  onPointerCancel={handleMemoPointerCancel}
                   onClick={handleMemoClick}
                   data-testid="hotzone-memo-btn"
                   aria-label={
@@ -496,10 +580,10 @@ export function CommuteHotzone({
                   }
                   aria-pressed={isRecordingMemo}
                   title="语音笔记"
-                  className={`h-9 rounded-full flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                  className={`h-8 sm:h-9 rounded-full flex items-center justify-center gap-1 transition-colors cursor-pointer ${
                     isRecordingMemo
                       ? "px-2.5 bg-[var(--danger-soft)] text-[var(--danger)] border border-[var(--danger-border)]"
-                      : "w-9 text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                      : "w-8 sm:w-9 text-[var(--accent)] hover:bg-[var(--accent-soft)]"
                   }`}
                 >
                   {isRecordingMemo ? (
@@ -567,7 +651,7 @@ export function CommuteHotzone({
             type="button"
             onPointerDown={handleMemoPointerDown}
             onPointerUp={handleMemoPointerUp}
-            onPointerCancel={handleMemoPointerUp}
+            onPointerCancel={handleMemoPointerCancel}
             onClick={handleMemoClick}
             data-testid="hotzone-memo-btn"
             aria-pressed={isRecordingMemo}

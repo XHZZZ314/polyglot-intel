@@ -3,9 +3,14 @@ package com.polyglot.intel
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes as PlatformAudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,10 +20,13 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -37,11 +45,23 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.round
+
+data class TtsSegmentItem(
+    val paragraphId: String,
+    val sentenceId: String = "",
+    val text: String,
+    val lang: String = "en",
+    val startSec: Double = 0.0,
+    val endSec: Double = 5.0,
+)
 
 data class PlaybackSnapshot(
     val articleId: String,
@@ -62,11 +82,25 @@ interface CommuteBridgeListener {
         articleId: String,
         positionSec: Double,
         isPlaying: Boolean,
+        paragraphId: String = "",
+        sentenceId: String = "",
+        engine: String = "media",
     )
+
+    fun onPlaybackComplete(articleId: String) {}
+
+    fun onTtsStatus(available: Boolean, reason: String, lang: String) {}
 }
 
 @OptIn(UnstableApi::class)
 class CommuteMediaService : MediaSessionService() {
+
+    private enum class PlaybackEngine {
+        IDLE,
+        EXOPLAYER,
+        TTS,
+        SYNTHETIC,
+    }
 
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
@@ -75,27 +109,88 @@ class CommuteMediaService : MediaSessionService() {
     private var lastMediaTapMs: Long = 0L
     private var pendingSingleTapRunnable: Runnable? = null
 
+    private var playbackEngine: PlaybackEngine = PlaybackEngine.IDLE
     private var currentArticleId: String = ""
     private var currentParagraphId: String = "p1"
+    private var currentSentenceId: String = ""
     private var currentTitle: String = "Polyglot Intel"
+    private var currentLang: String = "en"
+    private var currentPlaybackRate: Float = 1.0f
+    private var requestedStartSec: Double = 0.0
+
     private var syntheticMode: Boolean = false
     private var syntheticPlaying: Boolean = false
     private var syntheticPositionSec: Double = 0.0
+
+    // Android Native TextToSpeech engine state (main-looper confined)
+    private var tts: TextToSpeech? = null
+    private var ttsReady: Boolean = false
+    private var ttsInitFailed: Boolean = false
+    private val pendingTtsTasks = mutableListOf<() -> Unit>()
+    private var ttsSegments: List<TtsSegmentItem> = emptyList()
+    private var ttsSegmentIndex: Int = 0
+    private var ttsPlaying: Boolean = false
+    private var ttsPositionSec: Double = 0.0
+    private var ttsSegmentStartedAtMs: Long = 0L
+    private var ttsSegmentStartOffsetSec: Double = 0.0
+    private val ttsGeneration = AtomicInteger(0)
+    private var activeSegmentUtteranceId: String? = null
+    private var oneShotUtteranceId: String? = null
+
+    // AudioFocus & AudioBecomingNoisy handling for TTS playback
+    private var audioManager: AudioManager? = null
+    private var audioFocusRequest: Any? = null
+    private var hasTtsAudioFocus: Boolean = false
+    private var noisyReceiverRegistered: Boolean = false
+
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        mainHandler.post {
+            when (focusChange) {
+                AudioManager.AUDIOFOCUS_LOSS,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    if (playbackEngine == PlaybackEngine.TTS && ttsPlaying) {
+                        pausePlayback()
+                    }
+                    stopOneShotSpeechInternal()
+                }
+            }
+        }
+    }
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                mainHandler.post {
+                    if (playbackEngine == PlaybackEngine.TTS && ttsPlaying) {
+                        pausePlayback()
+                    }
+                    stopOneShotSpeechInternal()
+                }
+            }
+        }
+    }
 
     @Volatile
     private var snapshotArticleId: String = ""
     @Volatile
     private var snapshotParagraphId: String = "p1"
     @Volatile
+    private var snapshotSentenceId: String = ""
+    @Volatile
     private var snapshotPositionSec: Double = 0.0
     @Volatile
     private var snapshotIsPlaying: Boolean = false
+    @Volatile
+    private var snapshotEngine: String = "media"
 
     private val progressTicker = object : Runnable {
         override fun run() {
             val active = isCurrentlyPlaying()
-            if (syntheticMode && syntheticPlaying) {
-                syntheticPositionSec += 0.25
+            if (playbackEngine == PlaybackEngine.SYNTHETIC && syntheticMode && syntheticPlaying) {
+                syntheticPositionSec += 0.25 * currentPlaybackRate.toDouble()
+            } else if (playbackEngine == PlaybackEngine.TTS && ttsPlaying) {
+                advanceInterpolatedTtsPosition()
             }
             updateSnapshotOnMain()
             emitProgress()
@@ -108,7 +203,9 @@ class CommuteMediaService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         instanceRef = WeakReference(this)
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         ensureNotificationChannel()
+        registerNoisyReceiverSafely()
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -123,6 +220,9 @@ class CommuteMediaService : MediaSessionService() {
 
         exoPlayer.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (playbackEngine != PlaybackEngine.EXOPLAYER) {
+                    return
+                }
                 if (isPlaying && !syntheticMode) {
                     cancelFallbackNotificationOnly()
                 }
@@ -134,8 +234,15 @@ class CommuteMediaService : MediaSessionService() {
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackEngine != PlaybackEngine.EXOPLAYER) {
+                    return
+                }
                 if (playbackState == Player.STATE_ENDED) {
                     stopProgressTicker()
+                    updateSnapshotOnMain()
+                    emitProgress()
+                    emitPlaybackComplete(currentArticleId)
+                    return
                 }
                 updateSnapshotOnMain()
                 emitProgress()
@@ -157,6 +264,7 @@ class CommuteMediaService : MediaSessionService() {
                 cancelFallbackForegroundNotification()
                 updateSnapshotOnMain()
                 emitProgress()
+                fallbackToTtsAfterPlayerError()
             }
         })
 
@@ -190,7 +298,8 @@ class CommuteMediaService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val exoPlayer = player
-        if (exoPlayer == null || (!exoPlayer.playWhenReady && !syntheticPlaying) || exoPlayer.mediaItemCount == 0) {
+        val exoActive = exoPlayer != null && exoPlayer.playWhenReady && exoPlayer.mediaItemCount > 0
+        if (!exoActive && !syntheticPlaying && !ttsPlaying) {
             stopSelf()
         }
     }
@@ -199,6 +308,9 @@ class CommuteMediaService : MediaSessionService() {
         stopProgressTicker()
         pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSingleTapRunnable = null
+        unregisterNoisyReceiverSafely()
+        shutdownTtsEngine()
+        abandonTtsAudioFocus()
         snapshotIsPlaying = false
         cancelFallbackForegroundNotification()
         mediaSession?.run {
@@ -221,34 +333,565 @@ class CommuteMediaService : MediaSessionService() {
         }
     }
 
+    private fun registerNoisyReceiverSafely() {
+        if (noisyReceiverRegistered) return
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                becomingNoisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            noisyReceiverRegistered = true
+        } catch (_: Throwable) {
+            noisyReceiverRegistered = false
+        }
+    }
+
+    private fun unregisterNoisyReceiverSafely() {
+        if (!noisyReceiverRegistered) return
+        try {
+            unregisterReceiver(becomingNoisyReceiver)
+        } catch (_: Throwable) {
+            // Ignore if already unregistered
+        } finally {
+            noisyReceiverRegistered = false
+        }
+    }
+
+    private fun ensureTtsInitialized(onReady: (Boolean) -> Unit) {
+        runOnMain {
+            if (ttsReady && tts != null) {
+                onReady(true)
+                return@runOnMain
+            }
+            if (ttsInitFailed) {
+                onReady(false)
+                return@runOnMain
+            }
+            pendingTtsTasks.add { onReady(ttsReady && tts != null) }
+            if (tts != null) {
+                return@runOnMain
+            }
+
+            try {
+                var created: TextToSpeech? = null
+                created = TextToSpeech(applicationContext) { status ->
+                    mainHandler.post {
+                        val engine = created
+                        if (status == TextToSpeech.SUCCESS && engine != null) {
+                            configureTtsEngineAttributes(engine)
+                            engine.setOnUtteranceProgressListener(buildUtteranceProgressListener())
+                            ttsReady = true
+                            ttsInitFailed = false
+                            emitTtsStatus(true, "ready", currentLang)
+                        } else {
+                            ttsReady = false
+                            ttsInitFailed = true
+                            try {
+                                engine?.shutdown()
+                            } catch (_: Throwable) {
+                                // Ignore
+                            }
+                            if (tts === engine) {
+                                tts = null
+                            }
+                            emitTtsStatus(false, "init_failed", currentLang)
+                        }
+                        val tasks = pendingTtsTasks.toList()
+                        pendingTtsTasks.clear()
+                        for (task in tasks) {
+                            task()
+                        }
+                    }
+                }
+                tts = created
+            } catch (_: Throwable) {
+                ttsReady = false
+                ttsInitFailed = true
+                tts = null
+                emitTtsStatus(false, "init_failed", currentLang)
+                val tasks = pendingTtsTasks.toList()
+                pendingTtsTasks.clear()
+                for (task in tasks) {
+                    task()
+                }
+            }
+        }
+    }
+
+    private fun configureTtsEngineAttributes(engine: TextToSpeech) {
+        try {
+            val attrs = PlatformAudioAttributes.Builder()
+                .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
+                .setContentType(PlatformAudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            engine.setAudioAttributes(attrs)
+        } catch (_: Throwable) {
+            // Best-effort audio attributes
+        }
+    }
+
+    private fun buildUtteranceProgressListener(): UtteranceProgressListener {
+        return object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {
+                // Position clock starts immediately on speak(); nothing required here.
+            }
+
+            override fun onDone(utteranceId: String?) {
+                if (utteranceId.isNullOrBlank()) return
+                mainHandler.post {
+                    handleTtsUtteranceFinished(utteranceId)
+                }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                if (utteranceId.isNullOrBlank()) return
+                mainHandler.post {
+                    handleTtsUtteranceError(utteranceId)
+                }
+            }
+
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                if (utteranceId.isNullOrBlank()) return
+                mainHandler.post {
+                    handleTtsUtteranceError(utteranceId)
+                }
+            }
+        }
+    }
+
+    private fun handleTtsUtteranceFinished(utteranceId: String) {
+        if (utteranceId == oneShotUtteranceId) {
+            oneShotUtteranceId = null
+            if (!ttsPlaying) {
+                abandonTtsAudioFocus()
+            }
+            return
+        }
+        if (
+            playbackEngine != PlaybackEngine.TTS ||
+            !ttsPlaying ||
+            utteranceId != activeSegmentUtteranceId
+        ) {
+            return
+        }
+        activeSegmentUtteranceId = null
+        val finishedSeg = ttsSegments.getOrNull(ttsSegmentIndex)
+        if (finishedSeg != null) {
+            ttsPositionSec = max(ttsPositionSec, finishedSeg.endSec)
+        }
+        val nextIndex = ttsSegmentIndex + 1
+        if (nextIndex >= ttsSegments.size) {
+            ttsPlaying = false
+            stopProgressTicker()
+            abandonTtsAudioFocus()
+            cancelFallbackForegroundNotification()
+            updateSnapshotOnMain()
+            emitProgress()
+            emitPlaybackComplete(currentArticleId)
+            return
+        }
+        ttsSegmentIndex = nextIndex
+        ttsPositionSec = ttsSegments[nextIndex].startSec
+        speakCurrentTtsSegment()
+    }
+
+    private fun handleTtsUtteranceError(utteranceId: String) {
+        if (utteranceId == oneShotUtteranceId) {
+            oneShotUtteranceId = null
+            if (!ttsPlaying) {
+                abandonTtsAudioFocus()
+            }
+            return
+        }
+        if (
+            playbackEngine != PlaybackEngine.TTS ||
+            !ttsPlaying ||
+            utteranceId != activeSegmentUtteranceId
+        ) {
+            return
+        }
+        activeSegmentUtteranceId = null
+        val nextIndex = ttsSegmentIndex + 1
+        if (nextIndex < ttsSegments.size) {
+            ttsSegmentIndex = nextIndex
+            ttsPositionSec = ttsSegments[nextIndex].startSec
+            speakCurrentTtsSegment()
+        } else {
+            ttsPlaying = false
+            stopProgressTicker()
+            abandonTtsAudioFocus()
+            cancelFallbackForegroundNotification()
+            updateSnapshotOnMain()
+            emitProgress()
+            emitPlaybackComplete(currentArticleId)
+        }
+    }
+
+    private fun shutdownTtsEngine() {
+        ttsGeneration.incrementAndGet()
+        activeSegmentUtteranceId = null
+        oneShotUtteranceId = null
+        ttsPlaying = false
+        ttsReady = false
+        pendingTtsTasks.clear()
+        val engine = tts
+        tts = null
+        if (engine != null) {
+            try {
+                engine.stop()
+            } catch (_: Throwable) {
+                // Ignore
+            }
+            try {
+                engine.shutdown()
+            } catch (_: Throwable) {
+                // Ignore
+            }
+        }
+    }
+
+    private fun requestTtsAudioFocus(): Boolean {
+        val am = audioManager ?: return true
+        if (hasTtsAudioFocus) return true
+        return try {
+            val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = PlatformAudioAttributes.Builder()
+                    .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
+                    .setContentType(PlatformAudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    audioFocusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN,
+                )
+            }
+            hasTtsAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            hasTtsAudioFocus
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun abandonTtsAudioFocus() {
+        val am = audioManager ?: return
+        if (!hasTtsAudioFocus) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = audioFocusRequest as? AudioFocusRequest
+                if (req != null) {
+                    am.abandonAudioFocusRequest(req)
+                }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusChangeListener)
+            }
+        } catch (_: Throwable) {
+            // Ignore
+        } finally {
+            hasTtsAudioFocus = false
+        }
+    }
+
+    private fun resolveLocaleCandidates(lang: String): List<Locale> {
+        return when (lang.trim().lowercase(Locale.ROOT)) {
+            "ja", "ja-jp", "jp" -> listOf(Locale.JAPAN, Locale.JAPANESE)
+            "de", "de-de" -> listOf(Locale.GERMANY, Locale.GERMAN)
+            "zh", "zh-cn", "zh-hans" -> listOf(Locale.SIMPLIFIED_CHINESE, Locale.CHINESE)
+            else -> listOf(Locale.US, Locale.UK, Locale.ENGLISH)
+        }
+    }
+
+    private fun configureTtsLanguage(engine: TextToSpeech, lang: String): String? {
+        val normalizedLang = when (lang.trim().lowercase(Locale.ROOT)) {
+            "ja", "ja-jp", "jp" -> "ja"
+            "de", "de-de" -> "de"
+            "zh", "zh-cn", "zh-hans" -> "zh"
+            else -> "en"
+        }
+        val candidates = resolveLocaleCandidates(normalizedLang)
+        for (locale in candidates) {
+            val status = try {
+                engine.setLanguage(locale)
+            } catch (_: Throwable) {
+                TextToSpeech.LANG_NOT_SUPPORTED
+            }
+            if (status >= TextToSpeech.LANG_AVAILABLE) {
+                return null
+            }
+        }
+
+        // Try matching any installed voice for the target language family
+        val targetLangCode = candidates.first().language
+        try {
+            val voices = engine.voices
+            if (voices != null) {
+                val matched = voices.firstOrNull { v ->
+                    v.locale?.language.equals(targetLangCode, ignoreCase = true) &&
+                        !v.isNetworkConnectionRequired
+                } ?: voices.firstOrNull { v ->
+                    v.locale?.language.equals(targetLangCode, ignoreCase = true)
+                }
+                if (matched != null) {
+                    engine.voice = matched
+                    return null
+                }
+            }
+        } catch (_: Throwable) {
+            // Some OEM TTS engines throw on engine.voices
+        }
+
+        // Language pack missing on this device: notify UI cleanly while still attempting engine default
+        emitTtsStatus(false, "missing_language_data", normalizedLang)
+        try {
+            engine.setLanguage(candidates.first())
+        } catch (_: Throwable) {
+            // Ignore
+        }
+        return "missing_language_data"
+    }
+
+    private fun buildTtsSpeakParams(): Bundle {
+        return Bundle().apply {
+            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+        }
+    }
+
+    private fun clampSpeechText(raw: String): String {
+        val trimmed = raw.trim()
+        val maxLen = try {
+            max(500, TextToSpeech.getMaxSpeechInputLength() - 64)
+        } catch (_: Throwable) {
+            3800
+        }
+        return if (trimmed.length > maxLen) trimmed.substring(0, maxLen) else trimmed
+    }
+
+    private fun findSegmentIndexForPosition(
+        segments: List<TtsSegmentItem>,
+        paragraphId: String,
+        positionSec: Double,
+    ): Int {
+        if (segments.isEmpty()) return 0
+        val exactTimeIdx = segments.indexOfFirst { seg ->
+            positionSec >= seg.startSec && positionSec < seg.endSec
+        }
+        if (exactTimeIdx >= 0) return exactTimeIdx
+
+        if (positionSec > 0.0) {
+            var nearestIdx = 0
+            for (i in segments.indices) {
+                if (segments[i].startSec <= positionSec) {
+                    nearestIdx = i
+                } else {
+                    break
+                }
+            }
+            return nearestIdx
+        }
+
+        if (paragraphId.isNotBlank()) {
+            val pidIdx = segments.indexOfFirst { it.paragraphId == paragraphId }
+            if (pidIdx >= 0) return pidIdx
+        }
+        return 0
+    }
+
+    private fun advanceInterpolatedTtsPosition() {
+        val seg = ttsSegments.getOrNull(ttsSegmentIndex) ?: return
+        val elapsedSec = max(0.0, (SystemClock.elapsedRealtime() - ttsSegmentStartedAtMs) / 1000.0)
+        val scaledElapsed = elapsedSec * currentPlaybackRate.toDouble()
+        val segCeiling = if (seg.endSec > seg.startSec + 0.15) seg.endSec - 0.1 else seg.endSec
+        val candidate = ttsSegmentStartOffsetSec + scaledElapsed
+        ttsPositionSec = min(segCeiling, max(seg.startSec, candidate))
+    }
+
+    private fun startTtsPlayback(startParagraphId: String, startSec: Double) {
+        if (ttsSegments.isEmpty()) {
+            startSyntheticPlayback(startSec)
+            return
+        }
+        playbackEngine = PlaybackEngine.TTS
+        syntheticMode = false
+        syntheticPlaying = false
+        val exoPlayer = player
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
+
+        ttsSegmentIndex = findSegmentIndexForPosition(ttsSegments, startParagraphId, startSec)
+        val initialSeg = ttsSegments[ttsSegmentIndex]
+        currentParagraphId = initialSeg.paragraphId.ifBlank { currentParagraphId }
+        currentSentenceId = initialSeg.sentenceId
+        ttsPositionSec = max(initialSeg.startSec, startSec)
+        ttsPlaying = true
+
+        promoteFallbackForegroundIfIdle()
+        updateSnapshotOnMain()
+        emitProgress()
+        scheduleProgressTicker()
+        speakCurrentTtsSegment()
+    }
+
+    private fun startSyntheticPlayback(startSec: Double) {
+        stopTtsPlaybackInternal(keepSegments = false)
+        playbackEngine = PlaybackEngine.SYNTHETIC
+        syntheticMode = true
+        syntheticPositionSec = max(0.0, startSec)
+        syntheticPlaying = true
+        val exoPlayer = player
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
+        promoteFallbackForegroundIfIdle()
+        updateSnapshotOnMain()
+        emitProgress()
+        scheduleProgressTicker()
+    }
+
+    private fun speakCurrentTtsSegment() {
+        if (playbackEngine != PlaybackEngine.TTS || !ttsPlaying) return
+        val seg = ttsSegments.getOrNull(ttsSegmentIndex)
+        if (seg == null) {
+            ttsPlaying = false
+            stopProgressTicker()
+            abandonTtsAudioFocus()
+            cancelFallbackForegroundNotification()
+            updateSnapshotOnMain()
+            emitProgress()
+            emitPlaybackComplete(currentArticleId)
+            return
+        }
+
+        currentParagraphId = seg.paragraphId.ifBlank { currentParagraphId }
+        currentSentenceId = seg.sentenceId
+        ttsSegmentStartOffsetSec = max(seg.startSec, min(seg.endSec, ttsPositionSec))
+        ttsSegmentStartedAtMs = SystemClock.elapsedRealtime()
+
+        val gen = ttsGeneration.incrementAndGet()
+        val utteranceId = "seg_${gen}_${ttsSegmentIndex}"
+        activeSegmentUtteranceId = utteranceId
+        val textToSpeak = clampSpeechText(seg.text)
+        if (textToSpeak.isEmpty()) {
+            handleTtsUtteranceFinished(utteranceId)
+            return
+        }
+
+        ensureTtsInitialized { ready ->
+            if (ttsGeneration.get() != gen || playbackEngine != PlaybackEngine.TTS || !ttsPlaying) {
+                return@ensureTtsInitialized
+            }
+            val engine = tts
+            if (!ready || engine == null) {
+                // Fall back to synthetic clock if device truly has no working TTS engine
+                startSyntheticPlayback(ttsPositionSec)
+                return@ensureTtsInitialized
+            }
+            requestTtsAudioFocus()
+            configureTtsLanguage(engine, seg.lang.ifBlank { currentLang })
+            try {
+                engine.setSpeechRate(currentPlaybackRate)
+                val speakRes = engine.speak(
+                    textToSpeak,
+                    TextToSpeech.QUEUE_FLUSH,
+                    buildTtsSpeakParams(),
+                    utteranceId,
+                )
+                if (speakRes == TextToSpeech.ERROR) {
+                    handleTtsUtteranceError(utteranceId)
+                }
+            } catch (_: Throwable) {
+                handleTtsUtteranceError(utteranceId)
+            }
+        }
+    }
+
+    private fun stopTtsPlaybackInternal(keepSegments: Boolean) {
+        ttsGeneration.incrementAndGet()
+        activeSegmentUtteranceId = null
+        ttsPlaying = false
+        try {
+            tts?.stop()
+        } catch (_: Throwable) {
+            // Ignore
+        }
+        if (!keepSegments) {
+            ttsSegments = emptyList()
+            ttsSegmentIndex = 0
+        }
+        abandonTtsAudioFocus()
+    }
+
+    private fun stopOneShotSpeechInternal() {
+        if (oneShotUtteranceId == null) return
+        oneShotUtteranceId = null
+        ttsGeneration.incrementAndGet()
+        try {
+            tts?.stop()
+        } catch (_: Throwable) {
+            // Ignore
+        }
+        if (!ttsPlaying) {
+            abandonTtsAudioFocus()
+        }
+    }
+
+    private fun fallbackToTtsAfterPlayerError() {
+        if (ttsSegments.isNotEmpty()) {
+            val resumeSec = if (snapshotPositionSec > 0.0) snapshotPositionSec else requestedStartSec
+            startTtsPlayback(currentParagraphId, max(0.0, resumeSec))
+        } else {
+            playbackEngine = PlaybackEngine.IDLE
+        }
+    }
+
     fun loadAndPlay(
         articleId: String,
         paragraphId: String,
         filePath: String,
         startSec: Double,
         title: String,
+        lang: String = "en",
+        playbackRate: Float = currentPlaybackRate,
+        segments: List<TtsSegmentItem> = emptyList(),
     ) {
         runOnMain {
             val exoPlayer = player ?: return@runOnMain
+            stopOneShotSpeechInternal()
+            stopTtsPlaybackInternal(keepSegments = false)
+
             currentArticleId = articleId
             currentParagraphId = paragraphId.ifBlank { "p1" }
+            currentSentenceId = ""
             currentTitle = title.ifBlank { "Polyglot Intel" }
+            currentLang = lang.ifBlank { "en" }
+            currentPlaybackRate = clampPlaybackRate(playbackRate)
+            ttsSegments = segments
             val clampedStartSec = max(0.0, startSec)
+            requestedStartSec = clampedStartSec
+            snapshotPositionSec = clampedStartSec
 
             val resolvedUri = resolveMediaUri(applicationContext, articleId, filePath)
             if (resolvedUri == null) {
-                syntheticMode = true
-                syntheticPositionSec = clampedStartSec
-                syntheticPlaying = true
-                exoPlayer.stop()
-                exoPlayer.clearMediaItems()
-                promoteFallbackForegroundIfIdle()
-                updateSnapshotOnMain()
-                emitProgress()
-                scheduleProgressTicker()
+                if (ttsSegments.isNotEmpty()) {
+                    startTtsPlayback(currentParagraphId, clampedStartSec)
+                } else {
+                    startSyntheticPlayback(clampedStartSec)
+                }
                 return@runOnMain
             }
 
+            playbackEngine = PlaybackEngine.EXOPLAYER
             syntheticMode = false
             syntheticPlaying = false
             val metadata = MediaMetadata.Builder()
@@ -262,6 +905,7 @@ class CommuteMediaService : MediaSessionService() {
                 .build()
 
             exoPlayer.setMediaItem(mediaItem, (clampedStartSec * 1000.0).toLong())
+            exoPlayer.setPlaybackSpeed(currentPlaybackRate)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
             exoPlayer.play()
@@ -275,10 +919,19 @@ class CommuteMediaService : MediaSessionService() {
 
     fun pausePlayback() {
         runOnMain {
-            if (syntheticMode) {
-                syntheticPlaying = false
-            } else {
-                player?.pause()
+            when (playbackEngine) {
+                PlaybackEngine.SYNTHETIC -> {
+                    syntheticPlaying = false
+                }
+                PlaybackEngine.TTS -> {
+                    stopTtsPlaybackInternal(keepSegments = true)
+                }
+                PlaybackEngine.EXOPLAYER -> {
+                    player?.pause()
+                }
+                PlaybackEngine.IDLE -> {
+                    player?.pause()
+                }
             }
             stopProgressTicker()
             updateSnapshotOnMain()
@@ -288,11 +941,36 @@ class CommuteMediaService : MediaSessionService() {
 
     fun resumePlayback() {
         runOnMain {
-            if (syntheticMode) {
-                syntheticPlaying = true
-                scheduleProgressTicker()
-            } else {
-                player?.play()
+            stopOneShotSpeechInternal()
+            when (playbackEngine) {
+                PlaybackEngine.SYNTHETIC -> {
+                    syntheticPlaying = true
+                    scheduleProgressTicker()
+                }
+                PlaybackEngine.TTS -> {
+                    if (ttsSegments.isNotEmpty()) {
+                        if (ttsSegmentIndex >= ttsSegments.size) {
+                            ttsSegmentIndex = 0
+                            ttsPositionSec = ttsSegments[0].startSec
+                        }
+                        ttsPlaying = true
+                        promoteFallbackForegroundIfIdle()
+                        scheduleProgressTicker()
+                        speakCurrentTtsSegment()
+                    }
+                }
+                PlaybackEngine.EXOPLAYER -> {
+                    player?.setPlaybackSpeed(currentPlaybackRate)
+                    player?.play()
+                }
+                PlaybackEngine.IDLE -> {
+                    if (ttsSegments.isNotEmpty()) {
+                        startTtsPlayback(currentParagraphId, ttsPositionSec)
+                        return@runOnMain
+                    } else {
+                        player?.play()
+                    }
+                }
             }
             updateSnapshotOnMain()
             emitProgress()
@@ -302,13 +980,125 @@ class CommuteMediaService : MediaSessionService() {
     fun seekToSec(positionSec: Double) {
         runOnMain {
             val clamped = max(0.0, positionSec)
-            if (syntheticMode) {
-                syntheticPositionSec = clamped
-            } else {
-                player?.seekTo((clamped * 1000.0).toLong())
+            when (playbackEngine) {
+                PlaybackEngine.SYNTHETIC -> {
+                    syntheticPositionSec = clamped
+                }
+                PlaybackEngine.TTS -> {
+                    if (ttsSegments.isNotEmpty()) {
+                        val wasPlaying = ttsPlaying
+                        val targetIdx = findSegmentIndexForPosition(ttsSegments, "", clamped)
+                        ttsSegmentIndex = targetIdx
+                        ttsPositionSec = clamped
+                        currentParagraphId = ttsSegments[targetIdx].paragraphId.ifBlank { currentParagraphId }
+                        currentSentenceId = ttsSegments[targetIdx].sentenceId
+                        if (wasPlaying) {
+                            ttsGeneration.incrementAndGet()
+                            activeSegmentUtteranceId = null
+                            try {
+                                tts?.stop()
+                            } catch (_: Throwable) {
+                                // Ignore
+                            }
+                            speakCurrentTtsSegment()
+                        }
+                    } else {
+                        ttsPositionSec = clamped
+                    }
+                }
+                PlaybackEngine.EXOPLAYER, PlaybackEngine.IDLE -> {
+                    player?.seekTo((clamped * 1000.0).toLong())
+                }
             }
             updateSnapshotOnMain()
             emitProgress()
+        }
+    }
+
+    fun setPlaybackRate(rate: Float) {
+        runOnMain {
+            currentPlaybackRate = clampPlaybackRate(rate)
+            when (playbackEngine) {
+                PlaybackEngine.EXOPLAYER -> {
+                    player?.setPlaybackSpeed(currentPlaybackRate)
+                }
+                PlaybackEngine.TTS -> {
+                    if (ttsPlaying) {
+                        ttsGeneration.incrementAndGet()
+                        activeSegmentUtteranceId = null
+                        try {
+                            tts?.stop()
+                        } catch (_: Throwable) {
+                            // Ignore
+                        }
+                        speakCurrentTtsSegment()
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    fun speakOneShot(
+        text: String,
+        lang: String,
+        rate: Float,
+        onResult: (Boolean, String?) -> Unit,
+    ) {
+        runOnMain {
+            val cleaned = clampSpeechText(text)
+            if (cleaned.isEmpty()) {
+                onResult(false, "empty")
+                return@runOnMain
+            }
+
+            // Pause article playback so quick pronunciation never overlaps with narration
+            if (isCurrentlyPlaying()) {
+                pausePlayback()
+            }
+
+            val gen = ttsGeneration.incrementAndGet()
+            val utteranceId = "oneshot_${gen}"
+            oneShotUtteranceId = utteranceId
+            val effectiveRate = clampPlaybackRate(rate)
+
+            ensureTtsInitialized { ready ->
+                if (ttsGeneration.get() != gen) {
+                    onResult(false, "cancelled")
+                    return@ensureTtsInitialized
+                }
+                val engine = tts
+                if (!ready || engine == null) {
+                    onResult(false, "init_failed")
+                    return@ensureTtsInitialized
+                }
+                requestTtsAudioFocus()
+                val langWarning = configureTtsLanguage(engine, lang)
+                try {
+                    engine.setSpeechRate(effectiveRate)
+                    val res = engine.speak(
+                        cleaned,
+                        TextToSpeech.QUEUE_FLUSH,
+                        buildTtsSpeakParams(),
+                        utteranceId,
+                    )
+                    if (res == TextToSpeech.SUCCESS) {
+                        onResult(true, langWarning)
+                    } else {
+                        oneShotUtteranceId = null
+                        onResult(false, "speak_error")
+                    }
+                } catch (_: Throwable) {
+                    oneShotUtteranceId = null
+                    onResult(false, "speak_exception")
+                }
+            }
+        }
+    }
+
+    fun stopOneShotSpeech() {
+        runOnMain {
+            stopOneShotSpeechInternal()
         }
     }
 
@@ -349,24 +1139,34 @@ class CommuteMediaService : MediaSessionService() {
         }
         snapshotArticleId = currentArticleId
         snapshotParagraphId = currentParagraphId
+        snapshotSentenceId = currentSentenceId
         snapshotPositionSec = currentPositionSec()
         snapshotIsPlaying = isCurrentlyPlaying()
+        snapshotEngine = when (playbackEngine) {
+            PlaybackEngine.TTS -> "tts"
+            PlaybackEngine.SYNTHETIC -> "synthetic"
+            else -> "media"
+        }
     }
 
     private fun isCurrentlyPlaying(): Boolean {
-        return if (syntheticMode) {
-            syntheticPlaying
-        } else {
-            player?.isPlaying == true
+        return when (playbackEngine) {
+            PlaybackEngine.SYNTHETIC -> syntheticPlaying
+            PlaybackEngine.TTS -> ttsPlaying
+            PlaybackEngine.EXOPLAYER -> player?.isPlaying == true
+            PlaybackEngine.IDLE -> false
         }
     }
 
     private fun currentPositionSec(): Double {
-        val raw = if (syntheticMode) {
-            syntheticPositionSec
-        } else {
-            val ms = player?.currentPosition ?: 0L
-            ms / 1000.0
+        val raw = when (playbackEngine) {
+            PlaybackEngine.SYNTHETIC -> syntheticPositionSec
+            PlaybackEngine.TTS -> ttsPositionSec
+            PlaybackEngine.EXOPLAYER -> {
+                val ms = player?.currentPosition ?: 0L
+                ms / 1000.0
+            }
+            PlaybackEngine.IDLE -> snapshotPositionSec
         }
         return round(max(0.0, raw) * 100.0) / 100.0
     }
@@ -384,8 +1184,24 @@ class CommuteMediaService : MediaSessionService() {
         updateSnapshotOnMain()
         val pos = snapshotPositionSec
         val playing = snapshotIsPlaying
+        val pid = snapshotParagraphId
+        val sid = snapshotSentenceId
+        val eng = snapshotEngine
         for (listener in listeners) {
-            listener.onPlaybackProgress(snapshotArticleId, pos, playing)
+            listener.onPlaybackProgress(snapshotArticleId, pos, playing, pid, sid, eng)
+        }
+    }
+
+    private fun emitPlaybackComplete(articleId: String) {
+        if (articleId.isBlank()) return
+        for (listener in listeners) {
+            listener.onPlaybackComplete(articleId)
+        }
+    }
+
+    private fun emitTtsStatus(available: Boolean, reason: String, lang: String) {
+        for (listener in listeners) {
+            listener.onTtsStatus(available, reason, lang)
         }
     }
 
@@ -445,13 +1261,18 @@ class CommuteMediaService : MediaSessionService() {
 
     private fun promoteFallbackForegroundIfIdle() {
         val exoPlayer = player
-        if (exoPlayer != null && exoPlayer.mediaItemCount > 0) {
+        if (playbackEngine == PlaybackEngine.EXOPLAYER && exoPlayer != null && exoPlayer.mediaItemCount > 0) {
             return
+        }
+        val statusText = if (playbackEngine == PlaybackEngine.TTS) {
+            "正在朗读"
+        } else {
+            "Commute audio ready"
         }
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_commute_flag)
             .setContentTitle(currentTitle)
-            .setContentText("Commute audio ready")
+            .setContentText(statusText)
             .setOngoing(true)
             .setSilent(true)
             .build()
@@ -558,21 +1379,38 @@ class CommuteMediaService : MediaSessionService() {
                 lastMediaTapMs = nowMs
                 val singleTapAction = Runnable {
                     lastMediaTapMs = 0L
-                    val exoPlayer = player
-                    if (exoPlayer != null && !syntheticMode) {
-                        if (exoPlayer.isPlaying) {
-                            exoPlayer.pause()
-                        } else {
-                            exoPlayer.play()
+                    when (playbackEngine) {
+                        PlaybackEngine.EXOPLAYER -> {
+                            val exoPlayer = player
+                            if (exoPlayer != null) {
+                                if (exoPlayer.isPlaying) {
+                                    exoPlayer.pause()
+                                } else {
+                                    exoPlayer.play()
+                                }
+                            }
                         }
-                    } else if (syntheticMode) {
-                        syntheticPlaying = !syntheticPlaying
-                        if (syntheticPlaying) {
-                            scheduleProgressTicker()
-                        } else {
-                            stopProgressTicker()
+                        PlaybackEngine.TTS -> {
+                            if (ttsPlaying) {
+                                pausePlayback()
+                            } else {
+                                resumePlayback()
+                            }
                         }
-                        emitProgress()
+                        PlaybackEngine.SYNTHETIC -> {
+                            syntheticPlaying = !syntheticPlaying
+                            if (syntheticPlaying) {
+                                scheduleProgressTicker()
+                            } else {
+                                stopProgressTicker()
+                            }
+                            emitProgress()
+                        }
+                        PlaybackEngine.IDLE -> {
+                            if (ttsSegments.isNotEmpty()) {
+                                resumePlayback()
+                            }
+                        }
                     }
                 }
                 pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -606,6 +1444,10 @@ class CommuteMediaService : MediaSessionService() {
 
         fun removeBridgeListener(listener: CommuteBridgeListener) {
             listeners.remove(listener)
+        }
+
+        fun clampPlaybackRate(rate: Float): Float {
+            return if (rate.isFinite()) min(2.0f, max(0.5f, rate)) else 1.0f
         }
 
         fun sanitizePathSegment(raw: String): String {

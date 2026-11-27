@@ -16,6 +16,8 @@ import {
   Check,
   CheckCircle2,
   Languages,
+  Loader2,
+  Plus,
   Sparkles,
   Volume2,
   X,
@@ -26,6 +28,7 @@ import type {
   StudySentence,
   StudyTarget,
 } from "@polyglot-intel/contracts";
+import type { WordLookupResult } from "@/lib/localArticleParser";
 import { useAppStore } from "@/store/useAppStore";
 import { formatTierLabelZh } from "./commuteLabels";
 import {
@@ -35,7 +38,20 @@ import {
   segmentSentenceText,
   sliceByCodePoints,
 } from "./sentenceSegmentation";
-import type { FuriganaDisplayMode } from "./TriLingualRelayPanel";
+import {
+  DE_PHONEME_SAMPLES,
+  type FuriganaDisplayMode,
+} from "./TriLingualRelayPanel";
+
+function isPlaceholderTranslation(text: string | null | undefined): boolean {
+  const trimmed = (text ?? "").trim();
+  if (!trimmed) return true;
+  return (
+    trimmed.startsWith("点击句子下方「译文」") ||
+    trimmed.startsWith("关键词参考：") ||
+    trimmed.startsWith("已保存链接")
+  );
+}
 
 interface ArcCoord {
   id: string;
@@ -59,6 +75,37 @@ export interface SentenceCardProps {
   furiganaMode?: FuriganaDisplayMode;
   defaultXrayActive?: boolean;
   onRequestAudio?: () => void;
+  onOpenStudy?: (params: {
+    paragraphId: string;
+    sentenceId: string;
+    rawText: string;
+  }) => void;
+}
+
+interface PlainToken {
+  text: string;
+  clickable: boolean;
+}
+
+const EN_DE_WORD_RE =
+  /([A-Za-zÀ-ÖØ-öø-ÿÄÖÜäöüß]+(?:['’-][A-Za-zÀ-ÖØ-öø-ÿÄÖÜäöüß]+)*)/g;
+const JA_WORD_RE =
+  /([\u4e00-\u9fff\u3400-\u4dbf]+[\u3040-\u309f]*|[\u30a0-\u30ffー]{2,}|[A-Za-z]{2,})/g;
+
+function tokenizePlainText(text: string, lang: CoreLang): PlainToken[] {
+  if (!text) return [];
+  const regex = lang === "ja" ? JA_WORD_RE : EN_DE_WORD_RE;
+  const parts = text.split(regex);
+  const out: PlainToken[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const chunk = parts[i];
+    if (!chunk) continue;
+    const isMatchedWord = i % 2 === 1;
+    const clickable =
+      isMatchedWord && (lang === "ja" ? chunk.length >= 1 : chunk.length >= 2);
+    out.push({ text: chunk, clickable });
+  }
+  return out;
 }
 
 export function SentenceCard({
@@ -75,12 +122,17 @@ export function SentenceCard({
   furiganaMode = "auto",
   defaultXrayActive = false,
   onRequestAudio,
+  onOpenStudy,
 }: SentenceCardProps) {
   const recordLookup = useAppStore((s) => s.recordLookup);
   const answerMcq = useAppStore((s) => s.answerMcq);
   const slashMastered = useAppStore((s) => s.slashMastered);
   const flagMoment = useAppStore((s) => s.flagMoment);
   const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
+  const speakText = useAppStore((s) => s.speakText);
+  const lookupAnyWord = useAppStore((s) => s.lookupAnyWord);
+  const addWordToLexicalLedger = useAppStore((s) => s.addWordToLexicalLedger);
+  const translateSentence = useAppStore((s) => s.translateSentence);
   const audioPositionSec = useAppStore((s) => s.audioState.positionSec);
   const unlockedKana = useAppStore((s) => s.unlockedKana);
   const unlockedPhonemes = useAppStore((s) => s.unlockedPhonemes);
@@ -94,11 +146,20 @@ export function SentenceCard({
   const [activeTargetLemma, setActiveTargetLemma] = useState<string | null>(
     null
   );
+  const [activeWordLookup, setActiveWordLookup] = useState<{
+    surface: string;
+    loading: boolean;
+    result: WordLookupResult | null;
+    addedToLedger: boolean;
+  } | null>(null);
   const [mcqFeedbackByLemma, setMcqFeedbackByLemma] = useState<
     Record<string, { choice: string; isCorrect: boolean }>
   >({});
   const [activeDiglotIdx, setActiveDiglotIdx] = useState<number | null>(null);
   const [flaggedHere, setFlaggedHere] = useState(false);
+  const [isTranslating, setIsTranslating] = useState(false);
+
+  const lookupReqIdRef = useRef(0);
 
   useEffect(() => {
     setIsXrayActive(defaultXrayActive);
@@ -137,6 +198,26 @@ export function SentenceCard({
     );
   }, [activeTargetLemma, sentence.targets]);
 
+  const needsOnlineTranslation = isPlaceholderTranslation(
+    sentence.zhTranslation
+  );
+
+  const ensureSentenceTranslatedIfEmpty = useCallback(() => {
+    if (!needsOnlineTranslation) {
+      return;
+    }
+    setIsTranslating(true);
+    void translateSentence(articleId, pid, sentence.sid).finally(() => {
+      setIsTranslating(false);
+    });
+  }, [
+    articleId,
+    needsOnlineTranslation,
+    pid,
+    sentence.sid,
+    translateSentence,
+  ]);
+
   // Trigger silent lookup for Tier 1/2 targets when single-sentence translation is opened
   const triggerRevealTranslation = useCallback(() => {
     if (!isTranslationRevealed) {
@@ -154,6 +235,7 @@ export function SentenceCard({
         }
       }
       onSetTranslationRevealed(sentence.sid, true);
+      ensureSentenceTranslatedIfEmpty();
     } else {
       onSetTranslationRevealed(sentence.sid, false);
     }
@@ -167,6 +249,7 @@ export function SentenceCard({
     articleId,
     pid,
     onSetTranslationRevealed,
+    ensureSentenceTranslatedIfEmpty,
   ]);
 
   const openTranslationOnly = useCallback(() => {
@@ -185,6 +268,7 @@ export function SentenceCard({
         }
       }
       onSetTranslationRevealed(sentence.sid, true);
+      ensureSentenceTranslatedIfEmpty();
     }
   }, [
     isTranslationRevealed,
@@ -196,6 +280,7 @@ export function SentenceCard({
     articleId,
     pid,
     onSetTranslationRevealed,
+    ensureSentenceTranslatedIfEmpty,
   ]);
 
   // Gesture handling: Long-press (>=450ms) and Swipe-right (dx >= 48px)
@@ -380,6 +465,7 @@ export function SentenceCard({
     target: StudyTarget
   ) => {
     e.stopPropagation();
+    setActiveWordLookup(null);
     const isOpening = activeTargetLemma !== target.lemma;
     setActiveTargetLemma(isOpening ? target.lemma : null);
 
@@ -405,6 +491,57 @@ export function SentenceCard({
     }
   };
 
+  const handleAnyWordActivate = (
+    e: MouseEvent | KeyboardEvent,
+    surface: string
+  ) => {
+    e.stopPropagation();
+    setActiveTargetLemma(null);
+
+    if (
+      activeWordLookup &&
+      activeWordLookup.surface.toLowerCase() === surface.toLowerCase()
+    ) {
+      setActiveWordLookup(null);
+      return;
+    }
+
+    const reqId = ++lookupReqIdRef.current;
+    setActiveWordLookup({
+      surface,
+      loading: true,
+      result: null,
+      addedToLedger: false,
+    });
+
+    void lookupAnyWord(surface, effectiveCoreLang)
+      .then((res) => {
+        if (lookupReqIdRef.current !== reqId) return;
+        setActiveWordLookup({
+          surface,
+          loading: false,
+          result: res,
+          addedToLedger: res.inLedger,
+        });
+      })
+      .catch(() => {
+        if (lookupReqIdRef.current !== reqId) return;
+        setActiveWordLookup({
+          surface,
+          loading: false,
+          result: {
+            word: surface,
+            lemma: surface,
+            lang: effectiveCoreLang,
+            zhGloss: `暂未查到「${surface}」的词典释义，可加入生词本稍后复习`,
+            inLedger: false,
+            source: "heuristic",
+          },
+          addedToLedger: false,
+        });
+      });
+  };
+
   const handleDiglotClick = (
     e: MouseEvent,
     tok: DiglotToken,
@@ -413,6 +550,7 @@ export function SentenceCard({
     e.stopPropagation();
     setActiveDiglotIdx((prev) => (prev === idx ? null : idx));
     if (tok.lang !== "zh") {
+      void speakText(tok.surface, tok.lang);
       void recordLookup(tok.lang, tok.surface, tok.surface, {
         articleId,
         pid,
@@ -452,6 +590,9 @@ export function SentenceCard({
         morph.activatedKana?.length ||
         morph.activatedPhonemes?.length)
   );
+  const sentenceStartSec = Number.isFinite(sentence.audioStartSec)
+    ? sentence.audioStartSec
+    : paragraphAudioStartSec;
 
   return (
     <div
@@ -519,7 +660,7 @@ export function SentenceCard({
         </div>
       )}
 
-      {/* Continuous book-like prose sentence with subtle LingQ-style underlines */}
+      {/* Continuous book-like prose sentence with subtle LingQ underlines + any-word lookup */}
       <div
         ref={textWrapperRef}
         className="text-[var(--text-primary)] tracking-[0.005em] select-text"
@@ -556,6 +697,7 @@ export function SentenceCard({
           }
 
           if (!seg.target) {
+            const plainTokens = tokenizePlainText(seg.text, effectiveCoreLang);
             return (
               <span
                 key={`${seg.start}-${seg.end}`}
@@ -569,7 +711,28 @@ export function SentenceCard({
                 }
                 className={xrayClasses.join(" ") || undefined}
               >
-                {seg.text}
+                {plainTokens.map((tok, tokIdx) =>
+                  tok.clickable ? (
+                    <span
+                      key={`${seg.start}-${tokIdx}`}
+                      role="button"
+                      tabIndex={0}
+                      data-any-word={tok.text}
+                      onClick={(e) => handleAnyWordActivate(e, tok.text)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleAnyWordActivate(e, tok.text);
+                        }
+                      }}
+                      className="cursor-pointer rounded-sm hover:bg-[var(--bg-subtle)] hover:text-[var(--accent)] transition-colors"
+                    >
+                      {tok.text}
+                    </span>
+                  ) : (
+                    <span key={`${seg.start}-${tokIdx}`}>{tok.text}</span>
+                  )
+                )}
               </span>
             );
           }
@@ -659,11 +822,29 @@ export function SentenceCard({
             句法
           </button>
 
+          {onOpenStudy && (
+            <button
+              type="button"
+              onClick={() =>
+                onOpenStudy({
+                  paragraphId: pid,
+                  sentenceId: sentence.sid,
+                  rawText: sentence.rawText,
+                })
+              }
+              data-testid={`study-sentence-${sentence.sid}`}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)] hover:text-[var(--accent)] hover:border-[var(--accent-border)] transition-colors cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />
+              精讲
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
               onRequestAudio?.();
-              void playArticleParagraph(articleId, pid, paragraphAudioStartSec);
+              void playArticleParagraph(articleId, pid, sentenceStartSec);
             }}
             data-testid={`play-sentence-${sentence.sid}`}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)] hover:text-[var(--accent)] transition-colors cursor-pointer"
@@ -697,7 +878,7 @@ export function SentenceCard({
         </div>
       )}
 
-      {/* Lightweight Word Popover */}
+      {/* Lightweight Word Popover for Pre-Annotated Target */}
       {activeTarget && (
         <div
           className="mt-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-md)] space-y-3 text-sm"
@@ -709,6 +890,17 @@ export function SentenceCard({
               <span className="text-base font-semibold text-[var(--text-primary)] truncate">
                 {activeTarget.lemma}
               </span>
+              <button
+                type="button"
+                onClick={() =>
+                  void speakText(activeTarget.lemma, effectiveCoreLang)
+                }
+                data-testid="popover-speak-word-btn"
+                aria-label={`朗读 ${activeTarget.lemma}`}
+                className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--accent)] bg-[var(--accent-soft)] hover:opacity-90 transition-opacity cursor-pointer shrink-0"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+              </button>
               <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)] shrink-0">
                 {formatTierLabelZh(activeTarget.scaffoldTier)}
               </span>
@@ -843,6 +1035,136 @@ export function SentenceCard({
         </div>
       )}
 
+      {/* Lightweight Word Popover for Any Tapped Word */}
+      {activeWordLookup && !activeTarget && (
+        <div
+          className="mt-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-md)] space-y-3 text-sm"
+          data-testid="any-word-popover"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center flex-wrap gap-2 min-w-0">
+              <span className="text-base font-semibold text-[var(--text-primary)]">
+                {activeWordLookup.result?.lemma || activeWordLookup.surface}
+              </span>
+              {(activeWordLookup.result?.phonetic ||
+                activeWordLookup.result?.reading) && (
+                <span className="text-xs text-[var(--text-tertiary)]">
+                  {activeWordLookup.result.phonetic ||
+                    activeWordLookup.result.reading}
+                </span>
+              )}
+              {activeWordLookup.result?.partOfSpeech && (
+                <span className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)]">
+                  {activeWordLookup.result.partOfSpeech}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  void speakText(
+                    activeWordLookup.result?.lemma || activeWordLookup.surface,
+                    effectiveCoreLang
+                  )
+                }
+                data-testid="popover-speak-word-btn"
+                aria-label={`朗读 ${activeWordLookup.surface}`}
+                className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--accent)] bg-[var(--accent-soft)] hover:opacity-90 transition-opacity cursor-pointer shrink-0"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!activeWordLookup.loading && activeWordLookup.result && (
+                activeWordLookup.addedToLedger ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void slashMastered(
+                        effectiveCoreLang,
+                        activeWordLookup.result!.lemma
+                      );
+                      setActiveWordLookup(null);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--success-soft)] border border-[var(--success-border)] text-[var(--success)] text-xs font-medium cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    已掌握
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="add-word-ledger-btn"
+                    onClick={() => {
+                      const res = activeWordLookup.result!;
+                      void addWordToLexicalLedger({
+                        lang: effectiveCoreLang,
+                        lemma: res.lemma,
+                        surfaceForm: activeWordLookup.surface,
+                        meaningZh: res.zhGloss,
+                        phonetic: res.phonetic ?? res.reading,
+                      });
+                      setActiveWordLookup((prev) =>
+                        prev ? { ...prev, addedToLedger: true } : null
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--accent-soft)] hover:opacity-90 border border-[var(--accent-border)] text-[var(--accent)] text-xs font-medium transition-opacity cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    加入生词本
+                  </button>
+                )
+              )}
+              <button
+                type="button"
+                onClick={() => setActiveWordLookup(null)}
+                aria-label="关闭释义"
+                className="w-7 h-7 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {activeWordLookup.loading ? (
+            <div className="flex items-center gap-2 text-xs text-[var(--text-tertiary)] py-1">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>正在查询释义...</span>
+            </div>
+          ) : (
+            activeWordLookup.result && (
+              <div className="space-y-2">
+                <div className="text-[15px] font-medium text-[var(--text-primary)]">
+                  {activeWordLookup.result.zhGloss}
+                </div>
+                {activeWordLookup.result.enDef && (
+                  <div className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                    {activeWordLookup.result.enDef}
+                  </div>
+                )}
+                {activeWordLookup.result.etymologyOrTransfer && (
+                  <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)] leading-relaxed">
+                    助记：{activeWordLookup.result.etymologyOrTransfer}
+                  </div>
+                )}
+                {activeWordLookup.result.falseFriendNote && (
+                  <div className="rounded-xl bg-[var(--danger-soft)] border border-[var(--danger-border)] px-3 py-2 text-xs text-[var(--danger)] flex items-start gap-1.5 leading-relaxed">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>易混词：{activeWordLookup.result.falseFriendNote}</span>
+                  </div>
+                )}
+                {activeWordLookup.addedToLedger && (
+                  <div className="text-xs text-[var(--success)]">
+                    已加入生词本复习计划
+                  </div>
+                )}
+              </div>
+            )
+          )}
+        </div>
+      )}
+
       {/* Diglot Weave Chips */}
       {morph?.diglotTokens && morph.diglotTokens.length > 0 && (
         <div
@@ -890,9 +1212,11 @@ export function SentenceCard({
                   (furiganaMode === "show" ||
                     (furiganaMode === "auto" && !tok.hideFurigana));
                 return (
-                  <span
+                  <button
                     key={`${tok.surface}-${idx}`}
-                    className="px-2 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                    type="button"
+                    onClick={() => void speakText(tok.surface, "ja")}
+                    className="px-2 py-0.5 rounded-md bg-[var(--bg-subtle)] hover:bg-[var(--accent-soft)] text-[var(--text-primary)] cursor-pointer transition-colors"
                   >
                     {showReading ? (
                       <ruby>
@@ -904,7 +1228,7 @@ export function SentenceCard({
                     ) : (
                       tok.surface
                     )}
-                  </span>
+                  </button>
                 );
               })}
             </div>
@@ -917,9 +1241,13 @@ export function SentenceCard({
                   key={`${cs.word}-${idx}`}
                   className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-1.5 flex flex-wrap items-center gap-1.5"
                 >
-                  <span className="font-semibold text-[var(--highlight-ink)]">
+                  <button
+                    type="button"
+                    onClick={() => void speakText(cs.word, "de")}
+                    className="font-semibold text-[var(--highlight-ink)] hover:underline cursor-pointer"
+                  >
                     {cs.word}
-                  </span>
+                  </button>
                   <span className="text-[var(--text-tertiary)]">=</span>
                   <span className="text-[var(--text-primary)]">
                     {cs.parts.join(" · ")}
@@ -982,7 +1310,10 @@ export function SentenceCard({
                   <button
                     key={k}
                     type="button"
-                    onClick={() => toggleKana(k)}
+                    onClick={() => {
+                      toggleKana(k);
+                      void speakText(k, "ja");
+                    }}
                     aria-pressed={active}
                     className={`px-2 py-0.5 rounded-md border text-xs cursor-pointer ${
                       active
@@ -1006,7 +1337,10 @@ export function SentenceCard({
                   <button
                     key={p}
                     type="button"
-                    onClick={() => togglePhoneme(p)}
+                    onClick={() => {
+                      togglePhoneme(p);
+                      void speakText(DE_PHONEME_SAMPLES[p] ?? p, "de");
+                    }}
                     aria-pressed={active}
                     className={`px-2 py-0.5 rounded-md border text-xs cursor-pointer ${
                       active
@@ -1025,13 +1359,29 @@ export function SentenceCard({
 
       {/* Calm Chinese Translation (single-sentence tap/gesture or full bilingual toggle) */}
       {showTranslation && (
-        <p
-          className="mt-2 pl-3 border-l-2 border-[var(--border-strong)] text-[15px] leading-[1.75] text-[var(--text-secondary)]"
+        <div
+          className="mt-2 pl-3 border-l-2 border-[var(--border-strong)] text-[15px] leading-[1.75] text-[var(--text-secondary)] flex items-baseline justify-between gap-2"
           data-testid={`sentence-translation-${sentence.sid}`}
           onClick={(e) => e.stopPropagation()}
         >
-          {sentence.zhTranslation}
-        </p>
+          <span>
+            {isTranslating
+              ? "正在生成中文译文..."
+              : sentence.zhTranslation?.trim()
+              ? sentence.zhTranslation
+              : "暂未获取中文译文，联网后轻点译文可自动翻译"}
+          </span>
+          {needsOnlineTranslation && !isTranslating && (
+            <button
+              type="button"
+              onClick={() => ensureSentenceTranslatedIfEmpty()}
+              data-testid={`translate-sentence-btn-${sentence.sid}`}
+              className="shrink-0 text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+            >
+              翻译
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

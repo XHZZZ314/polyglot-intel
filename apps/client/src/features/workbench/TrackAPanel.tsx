@@ -7,6 +7,10 @@ import type {
   TtsPreviewRequest,
   TtsPreviewResponse,
 } from "@polyglot-intel/contracts";
+import {
+  FALLBACK_OPUS_MEMO_BASE64,
+  nativeAudioBridge,
+} from "@/lib/nativeAudioBridge";
 
 export interface TrackAPanelProps {
   articleId: string | null;
@@ -42,6 +46,7 @@ export function TrackAPanel({
     written?: string;
     spoken?: string;
   }>({});
+  const [ttsHint, setTtsHint] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
@@ -54,6 +59,7 @@ export function TrackAPanel({
         }
         audioRef.current = null;
       }
+      void nativeAudioBridge.stopSpeech?.();
     };
   }, []);
 
@@ -80,12 +86,28 @@ export function TrackAPanel({
     }
   };
 
+  const speakWithDeviceTts = async (
+    text: string,
+    channel: "written" | "spoken"
+  ) => {
+    const rate = channel === "spoken" ? 1.05 : 0.95;
+    const result = await nativeAudioBridge.speakText({
+      text,
+      lang,
+      rate,
+    });
+    if (!result.spoken && result.reason === "missing_language_data") {
+      setTtsHint("当前设备尚未安装该语种的离线语音包，请在系统文字转语音设置中下载。");
+    }
+  };
+
   const handlePlayChannel = async (
     channel: "written" | "spoken",
     text: string
   ) => {
     if (!text.trim()) return;
     setPlayingChannel(channel);
+    setTtsHint(null);
     try {
       const res = await onPreviewTts({
         text,
@@ -96,14 +118,45 @@ export function TrackAPanel({
         ...prev,
         [channel]: `${res.duration_sec.toFixed(1)}s`,
       }));
-      if (typeof Audio !== "undefined") {
-        if (audioRef.current) {
-          try {
-            audioRef.current.pause();
-          } catch {
-            // Ignore pause errors
-          }
+
+      if (audioRef.current) {
+        try {
+          audioRef.current.pause();
+        } catch {
+          // Ignore pause errors
         }
+        audioRef.current = null;
+      }
+      void nativeAudioBridge.stopSpeech?.();
+
+      const hasRealAudio = Boolean(
+        res.audio_base64 &&
+          res.audio_base64 !== FALLBACK_OPUS_MEMO_BASE64 &&
+          res.audio_base64.length > 64
+      );
+      const ttsAvailable = nativeAudioBridge.isTtsAvailable();
+
+      if (hasRealAudio && typeof Audio !== "undefined") {
+        const audio = new Audio(
+          `data:${res.mime_type};base64,${res.audio_base64}`
+        );
+        audioRef.current = audio;
+        audio.onerror = () => {
+          if (ttsAvailable) {
+            void speakWithDeviceTts(text, channel);
+          }
+        };
+        const playPromise = audio.play?.();
+        if (playPromise && typeof playPromise.catch === "function") {
+          playPromise.catch(() => {
+            if (ttsAvailable) {
+              void speakWithDeviceTts(text, channel);
+            }
+          });
+        }
+      } else if (ttsAvailable) {
+        await speakWithDeviceTts(text, channel);
+      } else if (typeof Audio !== "undefined") {
         const audio = new Audio(
           `data:${res.mime_type};base64,${res.audio_base64}`
         );
@@ -238,6 +291,12 @@ export function TrackAPanel({
               </p>
             </div>
           </div>
+
+          {ttsHint && (
+            <div className="rounded-xl border border-[var(--highlight-border)] bg-[var(--highlight-bg)]/70 px-3 py-2 text-xs text-[var(--highlight-ink)]">
+              {ttsHint}
+            </div>
+          )}
 
           {/* Confusable Words / False Friends */}
           {activeCard.false_friends.length > 0 && (

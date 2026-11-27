@@ -124,6 +124,16 @@ export const SEED_ARTICLE_FINANCE_ID = "11111111-1111-4111-8111-111111111101";
 export const SEED_ARTICLE_AI_ID = "11111111-1111-4111-8111-111111111102";
 export const SEED_ARTICLE_DIGEST_ID = "11111111-1111-4111-8111-111111111103";
 export const SEED_ARTICLE_DE_ID = "11111111-1111-4111-8111-111111111104";
+export const SEED_ARTICLE_JA_ID = "11111111-1111-4111-8111-111111111105";
+
+export const SEED_SPARSE_ROUTER_SVG =
+  '<svg viewBox="0 0 520 148" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Block-Sparse KV Router Architecture"><rect x="2" y="2" width="516" height="144" rx="10" fill="#faf8f5" stroke="#d6d3cd" stroke-width="1.5"/><rect x="16" y="48" width="92" height="52" rx="8" fill="#eef4fb" stroke="#3b82f6" stroke-width="1.5"/><text x="62" y="70" text-anchor="middle" fill="#1e3a8a" font-family="sans-serif" font-size="11" font-weight="600">Active Query</text><text x="62" y="87" text-anchor="middle" fill="#475569" font-family="monospace" font-size="10">q_t (1 token)</text><line x1="108" y1="74" x2="144" y2="74" stroke="#64748b" stroke-width="1.5"/><polygon points="144,70 152,74 144,78" fill="#64748b"/><rect x="152" y="34" width="122" height="80" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/><text x="213" y="58" text-anchor="middle" fill="#92400e" font-family="sans-serif" font-size="11" font-weight="600">Block Router</text><text x="213" y="75" text-anchor="middle" fill="#78350f" font-family="sans-serif" font-size="10">Score KV Summaries</text><text x="213" y="96" text-anchor="middle" fill="#b45309" font-family="monospace" font-size="10">Top-20% Kept</text><line x1="274" y1="56" x2="314" y2="44" stroke="#16a34a" stroke-width="1.5"/><polygon points="313,40 321,42 315,48" fill="#16a34a"/><line x1="274" y1="92" x2="314" y2="104" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3"/><rect x="322" y="20" width="180" height="46" rx="8" fill="#ecfdf5" stroke="#16a34a" stroke-width="1.5"/><text x="412" y="40" text-anchor="middle" fill="#166534" font-family="sans-serif" font-size="11" font-weight="600">Fetch Top-k KV Pages</text><text x="412" y="56" text-anchor="middle" fill="#15803d" font-family="monospace" font-size="10">Sparse Softmax (98% Acc)</text><rect x="322" y="82" width="180" height="46" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 3"/><text x="412" y="102" text-anchor="middle" fill="#64748b" font-family="sans-serif" font-size="11">Pruned 80% KV Blocks</text><text x="412" y="118" text-anchor="middle" fill="#94a3b8" font-family="sans-serif" font-size="10">Skipped HBM Reads</text></svg>';
+
+export const SEED_FIGURE_SVG_DATA_URIS: Record<string, string> = {
+  fig_sparse_router: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+    SEED_SPARSE_ROUTER_SVG
+  )}`,
+};
 
 export const SEED_ARTICLES: StudyArticleRow[] = [
   {
@@ -136,7 +146,7 @@ export const SEED_ARTICLES: StudyArticleRow[] = [
     lang: "en",
     domain: "finance",
     title: "Treasury Yield Repricing and Overnight Repo Plumbing",
-    original_url: "https://example.com/finance/treasury-repricing",
+    original_url: "https://www.ft.com/markets",
     pulse_summary_zh: {
       thesis:
         "美债拍卖需求转弱推高长期利率，背后反映的是一级交易商季末承接能力受限，而不只是通胀担忧。",
@@ -226,7 +236,7 @@ export const SEED_ARTICLES: StudyArticleRow[] = [
     lang: "de",
     domain: "politics",
     title: "Europäische Industriepolitik zwischen Subvention und Haushaltsdisziplin",
-    original_url: "https://example.com/politics/eu-industriepolitik",
+    original_url: "https://www.faz.net/aktuell/wirtschaft/",
     pulse_summary_zh: {
       thesis:
         "德国在半导体产业补贴与“债务刹车”财政纪律之间面临现实权衡，也折射出欧盟内部竞争的新课题。",
@@ -245,6 +255,36 @@ export const SEED_ARTICLES: StudyArticleRow[] = [
     published_at: HOURS_AGO(8),
     expires_at: HOURS_FROM_NOW(64),
     created_at: HOURS_AGO(8),
+  },
+  {
+    id: SEED_ARTICLE_JA_ID,
+    user_id: DEFAULT_USER_ID,
+    source_id: null,
+    same_event_cluster_id: "cluster-ust-liquidity-01",
+    funnel_stage: "L2_BUNDLE",
+    ingest_origin: "auto_feed",
+    lang: "ja",
+    domain: "finance",
+    title: "日銀の追加利上げ検討と長期金利・円相場の行方",
+    original_url: "https://www.boj.or.jp/",
+    pulse_summary_zh: {
+      thesis:
+        "随着日本春季加薪向服务价格传导，日本央行正审慎评估进一步加息节奏，同时市场也在重新定价国债收益率与日元汇率。",
+      causal_chain: [
+        "春季劳资谈判带动中小企业跟进加薪，服务类通胀趋于稳固",
+        "日本央行逐步缩减国债购买规模，引导利率回归市场化定价",
+        "日美利差收窄预期升温，推动套息头寸调整与长期金利上行",
+      ],
+      worth_reading_reason: "地道日语金融精读样本，内置假名注音、动词拆解与常见易混词提示。",
+    },
+    r2_bundle_key: `users/${DEFAULT_USER_ID}/bundles/${SEED_ARTICLE_JA_ID}/bundle.v1.json`,
+    r2_audio_key: `users/${DEFAULT_USER_ID}/bundles/${SEED_ARTICLE_JA_ID}/narration.opus`,
+    audio_duration_sec: 144,
+    is_pinned: false,
+    read_status: "unread",
+    published_at: HOURS_AGO(4),
+    expires_at: HOURS_FROM_NOW(68),
+    created_at: HOURS_AGO(4),
   },
 ];
 
@@ -403,6 +443,35 @@ const DE_S15 =
 const FIN_DE_HEADLINE =
   "Die Anleiherenditen sind nach der Auktion deutlich gestiegen";
 
+// --- Japanese Finance & Macro Article Sentences (4 paragraphs, 12 sentences) ---
+const JA_S1 =
+  "日本銀行は物価と賃金の好循環が続いているかを見極めつつ、追加利上げの時期を慎重に検討している。";
+const JA_S2 =
+  "今年の春闘では大企業だけでなく中小企業にも賃上げが広がり、サービス価格への転嫁が進んだ。";
+const JA_S3 =
+  "これを受けて債券市場では、政策金利が段階的に引き上げられるとの見方が強まっている。";
+
+const JA_S4 =
+  "長期金利の指標となる十年物国債の利回りは、日銀による国債買い入れの減額方針を織り込みながら上昇した。";
+const JA_S5 =
+  "国内の生命保険会社や銀行は、海外債券から円建て国債へ資金を戻す動きを徐々に増やしている。";
+const JA_S6 =
+  "一方で急激な金利上昇は住宅ローンや企業の借入コストを押し上げるため、金融機関は慎重な手当てを進めている。";
+
+const JA_S7 =
+  "為替市場では日米の金利差縮小が意識され、円安に傾いていた投機筋の持ち高調整が相次いだ。";
+const JA_S8 =
+  "低金利の円で借りて海外の高利回り資産を買う円キャリー取引は、利上げ観測が強まると急速に巻き戻されやすい。";
+const JA_S9 =
+  "東京株式市場でも為替の振れ幅が大きくなる局面では、輸出関連株を中心に値動きが不安定になりやすい。";
+
+const JA_S10 =
+  "エコノミストの間では、金融政策の正常化を急ぎすぎれば個人消費の回復を冷やすとの懸念も根強い。";
+const JA_S11 =
+  "それでも物価目標の安定的な達成が視野に入る中、市場との対話を保ちながら金利機能を取り戻す課題が続く。";
+const JA_S12 =
+  "投資家にとって日銀の会合声明と国債入札の結果を併せて読み解くことが、日本市場の転換点を見抜く鍵となる。";
+
 export const SEED_BUNDLES_BY_ID: Record<string, StudyBundle> = {
   [SEED_ARTICLE_FINANCE_ID]: {
     bundleVersion: "1.0",
@@ -414,7 +483,7 @@ export const SEED_BUNDLES_BY_ID: Record<string, StudyBundle> = {
     sourceMeta: {
       publisher: "Financial Times",
       publishedAt: HOURS_AGO(2),
-      originalUrl: "https://example.com/finance/treasury-repricing",
+      originalUrl: "https://www.ft.com/markets",
       hasLocalPdf: false,
     },
     executivePulse: {
@@ -1360,7 +1429,7 @@ export const SEED_BUNDLES_BY_ID: Record<string, StudyBundle> = {
             kind: "figure",
             label: "Figure 1: Block-Sparse KV Router Architecture",
             r2ImageKey: `users/${DEFAULT_USER_ID}/bundles/${SEED_ARTICLE_AI_ID}/figures/fig_sparse_router.webp`,
-            svgFormula: null,
+            svgFormula: SEED_SPARSE_ROUTER_SVG,
             audioIntuitionZh:
               "图1展示路由头先对KV块做粗粒度打分，只把前20%高相关块送入精算，从而绕过显存墙。",
           },
@@ -2435,7 +2504,7 @@ export const SEED_BUNDLES_BY_ID: Record<string, StudyBundle> = {
     sourceMeta: {
       publisher: "FAZ",
       publishedAt: HOURS_AGO(8),
-      originalUrl: "https://example.com/politics/eu-industriepolitik",
+      originalUrl: "https://www.faz.net/aktuell/wirtschaft/",
       hasLocalPdf: false,
     },
     executivePulse: {
@@ -3236,6 +3305,517 @@ export const SEED_BUNDLES_BY_ID: Record<string, StudyBundle> = {
     ],
     triLingualRelayAttach: null,
   },
+  [SEED_ARTICLE_JA_ID]: {
+    bundleVersion: "1.0",
+    articleId: SEED_ARTICLE_JA_ID,
+    lang: "ja",
+    renderMode: "FULL_ARTICLE",
+    domain: "finance",
+    title: "日銀の追加利上げ検討と長期金利・円相場の行方",
+    sourceMeta: {
+      publisher: "日本銀行・東京市場解説",
+      publishedAt: HOURS_AGO(4),
+      originalUrl: "https://www.boj.or.jp/",
+      hasLocalPdf: false,
+    },
+    executivePulse: {
+      coreThesis:
+        "日本春季加薪向服务价格传导增强了加息预期，推动日本长期国债收益率走高，并引发日元套息交易头寸调整。",
+      causalChain: [
+        "中小企业跟进加薪，服务类通胀粘性抬升",
+        "日本央行审慎评估追加加息并缩减购债规模",
+        "日美利差收窄预期带动债市重估与日元波动",
+      ],
+      knownConceptsFolded: ["boj_policy", "yen_carry"],
+    },
+    audioTrack: {
+      r2Key: `users/${DEFAULT_USER_ID}/bundles/${SEED_ARTICLE_JA_ID}/narration.opus`,
+      durationSec: 144,
+    },
+    paragraphs: [
+      {
+        pid: "p1",
+        isFoldedL1Concept: false,
+        foldedSummaryZh: null,
+        audioStartSec: 0,
+        audioEndSec: 36,
+        sentences: [
+          {
+            sid: "s1",
+            audioStartSec: 0,
+            audioEndSec: 12,
+            rawText: JA_S1,
+            zhTranslation:
+              "日本央行一边观察物价与薪资的良性循环是否持续，一边审慎评估进一步加息的时机。",
+            xray: {
+              subjectRanges: [spanOf(JA_S1, "日本銀行")],
+              verbRanges: [spanOf(JA_S1, "検討している")],
+              objectRanges: [spanOf(JA_S1, "追加利上げの時期")],
+              dimClauseRanges: [
+                spanOf(JA_S1, "物価と賃金の好循環が続いているかを見極めつつ"),
+              ],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "追加利上げ",
+                charRange: spanOf(JA_S1, "追加利上げ"),
+                scaffoldTier: 1,
+                inlineGloss: "进一步加息；再次上调利率",
+                mcqChoices: ["进一步加息", "维持零利率"],
+                etymologyOrTransfer: "利（利息）+ 上げ（上调），日本宏观新闻超高频词",
+                falseFriendNote: null,
+              },
+              {
+                lemma: "検討",
+                charRange: spanOf(JA_S1, "検討"),
+                scaffoldTier: 0,
+                inlineGloss: "研究、评估、商讨方案",
+                mcqChoices: [],
+                etymologyOrTransfer: "政策声明中常见，表示正在认真研判而非认错",
+                falseFriendNote: "不是中文“检讨认错”，而是研究讨论方案",
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "日本銀行", reading: "にっぽんぎんこう", gloss: "日本央行", hideFurigana: false },
+                { surface: "は", reading: null, gloss: "主题助词", hideFurigana: true },
+                { surface: "追加利上げ", reading: "ついかりあげ", gloss: "进一步加息", hideFurigana: false },
+                { surface: "検討している", reading: "けんとうしている", gloss: "正在评估", hideFurigana: false },
+              ],
+              verbLego: [
+                {
+                  surface: "検討している",
+                  bricks: ["検討", "する", "て(连接)", "いる(进行)"],
+                  meaningZh: "正在持续研究评估",
+                },
+              ],
+              falseFriends: [
+                {
+                  term: "検討",
+                  misleadingZh: "检讨 / 认错",
+                  actualMeaning: "研究、评估、讨论方案",
+                },
+              ],
+              activatedKana: ["け", "ん", "と", "う", "り", "あ"],
+            },
+          },
+          {
+            sid: "s2",
+            audioStartSec: 12,
+            audioEndSec: 24,
+            rawText: JA_S2,
+            zhTranslation:
+              "今年的春季劳资谈判中，加薪不仅覆盖大企业，也扩散至中小企业，并进一步向服务价格传导。",
+            xray: {
+              subjectRanges: [spanOf(JA_S2, "賃上げ")],
+              verbRanges: [spanOf(JA_S2, "広がり"), spanOf(JA_S2, "進んだ")],
+              objectRanges: [],
+              dimClauseRanges: [spanOf(JA_S2, "今年の春闘では")],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "春闘",
+                charRange: spanOf(JA_S2, "春闘"),
+                scaffoldTier: 0,
+                inlineGloss: "春季劳资谈判（决定日本年度加薪幅度）",
+                mcqChoices: [],
+                etymologyOrTransfer: "春季生活闘争的简称，每年 3 月公布关键涨幅",
+                falseFriendNote: null,
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "春闘", reading: "しゅんとう", gloss: "春季劳资谈判", hideFurigana: false },
+                { surface: "賃上げ", reading: "ちんあげ", gloss: "加薪", hideFurigana: false },
+                { surface: "転嫁", reading: "てんか", gloss: "成本向价格传导", hideFurigana: false },
+              ],
+              activatedKana: ["し", "ん", "と", "う", "ち"],
+            },
+          },
+          {
+            sid: "s3",
+            audioStartSec: 24,
+            audioEndSec: 36,
+            rawText: JA_S3,
+            zhTranslation:
+              "受此影响，债券市场认为政策利率将分阶段上调的预期正在升温。",
+            xray: {
+              subjectRanges: [spanOf(JA_S3, "見方")],
+              verbRanges: [spanOf(JA_S3, "強まっている")],
+              objectRanges: [],
+              dimClauseRanges: [spanOf(JA_S3, "これを受けて債券市場では")],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "政策金利",
+                charRange: spanOf(JA_S3, "政策金利"),
+                scaffoldTier: 2,
+                inlineGloss: "政策利率；基准利率",
+                mcqChoices: [],
+                etymologyOrTransfer: "金利即利率，并非字面“黄金利润”",
+                falseFriendNote: null,
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "債券市場", reading: "さいけんしじょう", gloss: "债券市场", hideFurigana: false },
+                { surface: "政策金利", reading: "せいさくきんり", gloss: "政策利率", hideFurigana: false },
+              ],
+              activatedKana: ["さ", "い", "け", "き"],
+            },
+          },
+        ],
+        inlineAssets: [],
+      },
+      {
+        pid: "p2",
+        isFoldedL1Concept: false,
+        foldedSummaryZh: null,
+        audioStartSec: 36,
+        audioEndSec: 72,
+        sentences: [
+          {
+            sid: "s4",
+            audioStartSec: 36,
+            audioEndSec: 48,
+            rawText: JA_S4,
+            zhTranslation:
+              "作为长期利率风向标的十年期国债收益率，在消化日本央行缩减购债计划的同时逐步走高。",
+            xray: {
+              subjectRanges: [spanOf(JA_S4, "十年物国債の利回り")],
+              verbRanges: [spanOf(JA_S4, "上昇した")],
+              objectRanges: [],
+              dimClauseRanges: [
+                spanOf(JA_S4, "日銀による国債買い入れの減額方針を織り込みながら"),
+              ],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "織り込む",
+                charRange: spanOf(JA_S4, "織り込み"),
+                scaffoldTier: 1,
+                inlineGloss: "（市场）提前消化并计入价格",
+                mcqChoices: ["提前计入定价", "完全忽略"],
+                etymologyOrTransfer: "对应英文 price in，财经报道高频动词",
+                falseFriendNote: null,
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "利回り", reading: "りまわり", gloss: "收益率", hideFurigana: false },
+                { surface: "織り込み", reading: "おりこみ", gloss: "计入定价", hideFurigana: false },
+              ],
+              activatedKana: ["り", "ま", "わ", "お", "こ"],
+            },
+          },
+          {
+            sid: "s5",
+            audioStartSec: 48,
+            audioEndSec: 60,
+            rawText: JA_S5,
+            zhTranslation:
+              "日本国内的人寿保险公司与商业银行正逐步增加将资金从海外债券回流至日元国债的配置。",
+            xray: {
+              subjectRanges: [spanOf(JA_S5, "国内の生命保険会社や銀行")],
+              verbRanges: [spanOf(JA_S5, "増やしている")],
+              objectRanges: [spanOf(JA_S5, "動き")],
+              dimClauseRanges: [spanOf(JA_S5, "海外債券から円建て国債へ資金を戻す")],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "円建て",
+                charRange: spanOf(JA_S5, "円建て"),
+                scaffoldTier: 1,
+                inlineGloss: "以日元计价的",
+                mcqChoices: ["日元计价", "美元结算"],
+                etymologyOrTransfer: "～建て 表示计价货币，如 ドル建て（美元计价）",
+                falseFriendNote: null,
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "円建て", reading: "えんだて", gloss: "日元计价", hideFurigana: false },
+                { surface: "国債", reading: "こくさい", gloss: "国债", hideFurigana: false },
+              ],
+              activatedKana: ["え", "ん", "こ", "く", "さ", "い"],
+            },
+          },
+          {
+            sid: "s6",
+            audioStartSec: 60,
+            audioEndSec: 72,
+            rawText: JA_S6,
+            zhTranslation:
+              "另一方面，利率过快抬升会推高房贷与企业融资成本，因此金融机构正审慎做好资金拨备安排。",
+            xray: {
+              subjectRanges: [spanOf(JA_S6, "金融機関")],
+              verbRanges: [spanOf(JA_S6, "進めている")],
+              objectRanges: [spanOf(JA_S6, "慎重な手当て")],
+              dimClauseRanges: [
+                spanOf(JA_S6, "一方で急激な金利上昇は住宅ローンや企業の借入コストを押し上げるため"),
+              ],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "手当て",
+                charRange: spanOf(JA_S6, "手当て"),
+                scaffoldTier: 0,
+                inlineGloss: "资金筹措、拨备或应对安排",
+                mcqChoices: [],
+                etymologyOrTransfer: "商业与银行语境常指资金拨备或流动性应对",
+                falseFriendNote: "此处并非“治疗包扎”，而是资金与风险拨备",
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "金融機関", reading: "きんゆうきかん", gloss: "金融机构", hideFurigana: false },
+                { surface: "手当て", reading: "てあて", gloss: "资金拨备安排", hideFurigana: false },
+              ],
+              falseFriends: [
+                {
+                  term: "手当て",
+                  misleadingZh: "手动操作 / 治病",
+                  actualMeaning: "资金拨备、流动性应对措施",
+                },
+              ],
+              activatedKana: ["て", "あ", "き", "ん", "ゆ"],
+            },
+          },
+        ],
+        inlineAssets: [],
+      },
+      {
+        pid: "p3",
+        isFoldedL1Concept: false,
+        foldedSummaryZh: null,
+        audioStartSec: 72,
+        audioEndSec: 108,
+        sentences: [
+          {
+            sid: "s7",
+            audioStartSec: 72,
+            audioEndSec: 84,
+            rawText: JA_S7,
+            zhTranslation:
+              "外汇市场开始聚焦日美利差收窄，此前押注日元贬值的投机头寸接连平仓调整。",
+            xray: {
+              subjectRanges: [spanOf(JA_S7, "投機筋の持ち高調整")],
+              verbRanges: [spanOf(JA_S7, "相次いだ")],
+              objectRanges: [],
+              dimClauseRanges: [spanOf(JA_S7, "為替市場では日米の金利差縮小が意識され")],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "持ち高",
+                charRange: spanOf(JA_S7, "持ち高"),
+                scaffoldTier: 1,
+                inlineGloss: "头寸；持仓规模",
+                mcqChoices: ["交易持仓头寸", "最高股价"],
+                etymologyOrTransfer: "对应英文 position，常见 持ち高調整（调仓平仓）",
+                falseFriendNote: null,
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "為替市場", reading: "かわせしじょう", gloss: "外汇市场", hideFurigana: false },
+                { surface: "持ち高", reading: "もちだか", gloss: "持仓头寸", hideFurigana: false },
+              ],
+              activatedKana: ["か", "わ", "せ", "も", "ち"],
+            },
+          },
+          {
+            sid: "s8",
+            audioStartSec: 84,
+            audioEndSec: 96,
+            rawText: JA_S8,
+            zhTranslation:
+              "借入低息日元买入海外高收益资产的日元套息交易，一旦加息预期升温就极易迅速平仓反转。",
+            xray: {
+              subjectRanges: [spanOf(JA_S8, "円キャリー取引")],
+              verbRanges: [spanOf(JA_S8, "巻き戻されやすい")],
+              objectRanges: [],
+              dimClauseRanges: [spanOf(JA_S8, "利上げ観測が強まると")],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "巻き戻す",
+                charRange: spanOf(JA_S8, "巻き戻され"),
+                scaffoldTier: 0,
+                inlineGloss: "（套息或杠杆头寸）平仓反转、回吐",
+                mcqChoices: [],
+                etymologyOrTransfer: "对应英文 unwind，原义把磁带倒带卷回",
+                falseFriendNote: null,
+              },
+            ],
+            jaDeMorphology: {
+              verbLego: [
+                {
+                  surface: "巻き戻されやすい",
+                  bricks: ["巻き戻す", "れる(被动)", "やすい(容易)"],
+                  meaningZh: "容易被迫平仓反转",
+                },
+              ],
+              activatedKana: ["ま", "き", "も", "や", "す", "い"],
+            },
+          },
+          {
+            sid: "s9",
+            audioStartSec: 96,
+            audioEndSec: 108,
+            rawText: JA_S9,
+            zhTranslation:
+              "在东京股市中，每当汇率波动放大时，以出口板块为核心的股价走势也容易陷入震荡。",
+            xray: {
+              subjectRanges: [spanOf(JA_S9, "値動き")],
+              verbRanges: [spanOf(JA_S9, "不安定になりやすい")],
+              objectRanges: [],
+              dimClauseRanges: [spanOf(JA_S9, "為替の振れ幅が大きくなる局面では")],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "振れ幅",
+                charRange: spanOf(JA_S9, "振れ幅"),
+                scaffoldTier: 2,
+                inlineGloss: "波动幅度；震荡区间",
+                mcqChoices: [],
+                etymologyOrTransfer: "来自 振れる（摆动）+ 幅（幅度）",
+                falseFriendNote: null,
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "輸出関連株", reading: "ゆしゅつかんれんかぶ", gloss: "出口概念股", hideFurigana: false },
+                { surface: "値動き", reading: "ねうごき", gloss: "价格波动", hideFurigana: false },
+              ],
+              activatedKana: ["ゆ", "し", "つ", "ね", "う"],
+            },
+          },
+        ],
+        inlineAssets: [],
+      },
+      {
+        pid: "p4",
+        isFoldedL1Concept: false,
+        foldedSummaryZh: null,
+        audioStartSec: 108,
+        audioEndSec: 144,
+        sentences: [
+          {
+            sid: "s10",
+            audioStartSec: 108,
+            audioEndSec: 120,
+            rawText: JA_S10,
+            zhTranslation:
+              "经济学界中依然普遍担忧，若货币政策正常化操之过急，可能会冷却居民消费的复苏势头。",
+            xray: {
+              subjectRanges: [spanOf(JA_S10, "懸念")],
+              verbRanges: [spanOf(JA_S10, "根強い")],
+              objectRanges: [],
+              dimClauseRanges: [spanOf(JA_S10, "金融政策の正常化を急ぎすぎれば個人消費の回復を冷やすとの")],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "根強い",
+                charRange: spanOf(JA_S10, "根強い"),
+                scaffoldTier: 1,
+                inlineGloss: "根深蒂固的；依然普遍存在的",
+                mcqChoices: ["根深蒂固的", "转瞬即逝的"],
+                etymologyOrTransfer: "根（根基）+ 強い（强），常搭配 懸念が根強い",
+                falseFriendNote: null,
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "個人消費", reading: "こじんしょうひ", gloss: "居民消费", hideFurigana: false },
+                { surface: "懸念", reading: "けねん", gloss: "担忧", hideFurigana: false },
+              ],
+              activatedKana: ["こ", "し", "け", "ね", "ん"],
+            },
+          },
+          {
+            sid: "s11",
+            audioStartSec: 120,
+            audioEndSec: 132,
+            rawText: JA_S11,
+            zhTranslation:
+              "即便如此，在稳定实现通胀目标逐步进入视野之际，如何在与市场保持沟通的同时恢复利率调节功能仍是持续课题。",
+            xray: {
+              subjectRanges: [spanOf(JA_S11, "課題")],
+              verbRanges: [spanOf(JA_S11, "続く")],
+              objectRanges: [],
+              dimClauseRanges: [spanOf(JA_S11, "物価目標の安定的な達成が視野に入る中")],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "視野に入る",
+                charRange: spanOf(JA_S11, "視野に入る"),
+                scaffoldTier: 2,
+                inlineGloss: "进入视野；变得触手可及",
+                mcqChoices: [],
+                etymologyOrTransfer: "日语新闻常用表达，指政策目标开始具备实现条件",
+                falseFriendNote: null,
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "物価目標", reading: "ぶっかもくひょう", gloss: "通胀目标", hideFurigana: false },
+                { surface: "対話", reading: "たいわ", gloss: "沟通对话", hideFurigana: false },
+              ],
+              activatedKana: ["た", "い", "わ", "し", "や"],
+            },
+          },
+          {
+            sid: "s12",
+            audioStartSec: 132,
+            audioEndSec: 144,
+            rawText: JA_S12,
+            zhTranslation:
+              "对投资者而言，将日本央行会议声明与国债拍卖结果结合起来研读，正是看清日本市场拐点的关键。",
+            xray: {
+              subjectRanges: [
+                spanOf(JA_S12, "日銀の会合声明と国債入札の結果を併せて読み解くこと"),
+              ],
+              verbRanges: [spanOf(JA_S12, "鍵となる")],
+              objectRanges: [],
+              dimClauseRanges: [spanOf(JA_S12, "投資家にとって")],
+              syntaxArcs: [],
+            },
+            targets: [
+              {
+                lemma: "読み解く",
+                charRange: spanOf(JA_S12, "読み解く"),
+                scaffoldTier: 1,
+                inlineGloss: "深入解读；读懂背后的逻辑",
+                mcqChoices: ["深入解读", "草草浏览"],
+                etymologyOrTransfer: "読む（阅读）+ 解く（解开），适合精读语境",
+                falseFriendNote: null,
+              },
+            ],
+            jaDeMorphology: {
+              bunsetsuTokens: [
+                { surface: "投資家", reading: "とうしか", gloss: "投资者", hideFurigana: false },
+                { surface: "読み解く", reading: "よみとく", gloss: "深入解读", hideFurigana: false },
+              ],
+              activatedKana: ["と", "う", "し", "か", "よ", "み"],
+            },
+          },
+        ],
+        inlineAssets: [],
+      },
+    ],
+    triLingualRelayAttach: null,
+  },
 };
 
 export const SEED_LEXICAL_LEDGER: LexicalLedgerRow[] = [
@@ -3551,3 +4131,144 @@ export const SEED_DASHBOARD_METRICS: DashboardMetricsResponse = {
     total_phonemes: 24,
   },
 };
+
+export interface DynamicDashboardInput {
+  articles: StudyArticleRow[];
+  lexicalLedger: LexicalLedgerRow[];
+  dossiers: DossierRow[];
+  thesisCards: ThesisCardRow[];
+  unlockedKana: string[];
+  unlockedPhonemes: string[];
+  baseline?: DashboardMetricsResponse;
+}
+
+const SEED_BASELINE_TIER3 = SEED_LEXICAL_LEDGER.filter(
+  (l) => l.scaffold_tier === 3
+).length;
+const SEED_BASELINE_REPS = SEED_LEXICAL_LEDGER.reduce(
+  (acc, l) => acc + l.reps,
+  0
+);
+const SEED_BASELINE_LAPSES = SEED_LEXICAL_LEDGER.reduce(
+  (acc, l) => acc + l.lapses,
+  0
+);
+const SEED_BASELINE_COMPLETED = SEED_ARTICLES.filter(
+  (a) => a.read_status === "completed" || a.read_status === "fluency_loop"
+).length;
+const SEED_ARTICLE_IDS = new Set(SEED_ARTICLES.map((a) => a.id));
+const SEED_CARD_IDS = new Set(SEED_THESIS_CARDS.map((c) => c.id));
+
+/**
+ * Dynamically recomputes Dashboard metrics from live app state.
+ * Preserves exact baseline values (`96.1%`, `7.4/千词`, `212 词/分`, and heatmap counts)
+ * on initial seed state, then evolves smoothly as the user reads articles, reviews FSRS cards,
+ * masters words, unlocks kana/phonemes, and purifies notes.
+ */
+export function computeDynamicDashboardMetrics(
+  input: DynamicDashboardInput
+): DashboardMetricsResponse {
+  const base = input.baseline ?? SEED_DASHBOARD_METRICS;
+  const audit = computeTransferAudit(input.lexicalLedger, base.transfer_audit);
+
+  const curTier3 = input.lexicalLedger.filter((l) => l.scaffold_tier === 3).length;
+  const curReps = input.lexicalLedger.reduce((acc, l) => acc + Math.max(0, l.reps), 0);
+  const curLapses = input.lexicalLedger.reduce(
+    (acc, l) => acc + Math.max(0, l.lapses),
+    0
+  );
+  const curCompleted = input.articles.filter(
+    (a) => a.read_status === "completed" || a.read_status === "fluency_loop"
+  ).length;
+  const extraArticles = input.articles.filter((a) => !SEED_ARTICLE_IDS.has(a.id));
+  const extraCards = input.thesisCards.filter((c) => !SEED_CARD_IDS.has(c.id));
+
+  const masteredDelta = curTier3 - SEED_BASELINE_TIER3;
+  const repsDelta = Math.max(0, curReps - SEED_BASELINE_REPS);
+  const lapsesDelta = Math.max(0, curLapses - SEED_BASELINE_LAPSES);
+  const completedDelta = curCompleted - SEED_BASELINE_COMPLETED;
+
+  const baseEscape = base.escape_curve.map((pt) => ({ ...pt }));
+  if (baseEscape.length > 0) {
+    const last = baseEscape[baseEscape.length - 1];
+    const covShift =
+      masteredDelta * 0.45 +
+      completedDelta * 0.3 +
+      repsDelta * 0.08 -
+      lapsesDelta * 0.15;
+    last.coverage_pct = Number(
+      Math.max(50, Math.min(99.8, last.coverage_pct + covShift)).toFixed(1)
+    );
+    last.articles_sampled = Math.max(
+      1,
+      last.articles_sampled + Math.max(0, completedDelta) + extraArticles.length
+    );
+  }
+
+  const baseScissors = base.scissors_metrics.map((pt) => ({ ...pt }));
+  if (baseScissors.length > 0) {
+    const last = baseScissors[baseScissors.length - 1];
+    const scaffoldShift =
+      -masteredDelta * 0.35 - repsDelta * 0.05 + lapsesDelta * 0.12;
+    const wpmShift =
+      completedDelta * 3 + masteredDelta * 2 + Math.floor(repsDelta * 0.8);
+    last.scaffolds_per_1k = Number(
+      Math.max(1.0, Math.min(25.0, last.scaffolds_per_1k + scaffoldShift)).toFixed(1)
+    );
+    last.reading_wpm = Math.max(80, Math.min(420, Math.round(last.reading_wpm + wpmShift)));
+  }
+
+  // Clone heatmap & increment dynamically for new user articles / thesis cards / completed reading
+  const cellMap = new Map<string, DashboardMetricsResponse["concept_heatmap"][number]>();
+  for (const cell of base.concept_heatmap) {
+    const k = `${cell.lang}:${cell.domain}:${cell.depth_level}`;
+    cellMap.set(k, { ...cell });
+  }
+
+  const bumpCell = (
+    lang: "en" | "ja" | "de",
+    domain: "finance" | "politics" | "ai",
+    depth: 1 | 2 | 3,
+    delta = 1
+  ) => {
+    const k = `${lang}:${domain}:${depth}`;
+    const existing = cellMap.get(k);
+    if (existing) {
+      existing.count = Math.max(0, existing.count + delta);
+    } else {
+      cellMap.set(k, { lang, domain, depth_level: depth, count: Math.max(0, delta) });
+    }
+  };
+
+  for (const art of extraArticles) {
+    const lg = art.lang === "ja" || art.lang === "de" ? art.lang : "en";
+    const depth: 1 | 2 | 3 = art.read_status === "completed" ? 2 : 1;
+    bumpCell(lg, art.domain, depth, 1);
+  }
+
+  const articlesById = new Map(input.articles.map((a) => [a.id, a]));
+  const dossiersById = new Map(input.dossiers.map((d) => [d.id, d]));
+  for (const card of extraCards) {
+    const srcArt = card.source_article_id
+      ? articlesById.get(card.source_article_id)
+      : undefined;
+    const srcDossier = dossiersById.get(card.dossier_id);
+    const lg =
+      srcArt?.lang === "ja" || srcArt?.lang === "de" ? srcArt.lang : "en";
+    const dom = srcDossier?.domain ?? srcArt?.domain ?? "finance";
+    bumpCell(lg, dom, 3, 1);
+  }
+
+  return {
+    escape_curve: baseEscape,
+    scissors_metrics: baseScissors,
+    concept_heatmap: Array.from(cellMap.values()),
+    transfer_audit: audit,
+    kana_phonics_matrix: {
+      unlocked_kana: Array.from(new Set(input.unlockedKana)),
+      unlocked_phonemes: Array.from(new Set(input.unlockedPhonemes)),
+      total_kana: 92,
+      total_phonemes: 24,
+    },
+  };
+}

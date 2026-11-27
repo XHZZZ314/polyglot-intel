@@ -32,6 +32,10 @@ import type {
   TtsPreviewRequest,
   TtsPreviewResponse,
 } from "@polyglot-intel/contracts";
+import {
+  getEffectiveWorkerUrl,
+  isWorkerReachableConfigured,
+} from "./appSettings";
 import { USER_ID } from "./supabase";
 
 export const DEFAULT_WORKER_API_URL = "http://127.0.0.1:8787";
@@ -47,6 +51,8 @@ export function isApiOfflineSimulated(): boolean {
 }
 
 export function getWorkerBaseUrl(): string {
+  const effective = getEffectiveWorkerUrl();
+  if (effective) return effective;
   const raw = import.meta.env.VITE_WORKER_API_URL?.trim() || DEFAULT_WORKER_API_URL;
   return raw.replace(/\/+$/, "");
 }
@@ -107,6 +113,13 @@ interface ApiFetchOptions {
 async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise<T> {
   if (offlineSimulatedFlag) {
     throw new ApiError("Simulated offline mode active", undefined, true);
+  }
+  if (!isWorkerReachableConfigured()) {
+    throw new ApiError(
+      "Standalone mode: no worker server configured",
+      undefined,
+      true
+    );
   }
 
   const method = options.method ?? "GET";
@@ -400,6 +413,7 @@ export function postTtsPreview(
   return apiFetch<TtsPreviewResponse>("/api/tts/preview", {
     method: "POST",
     body: req,
+    timeoutMs: 2500,
   });
 }
 
@@ -485,6 +499,14 @@ export function getMediaUrl(r2Key: string): string {
 export async function fetchMediaBytes(r2Key: string): Promise<Uint8Array> {
   if (offlineSimulatedFlag) {
     throw new ApiError("Simulated offline mode active", undefined, true);
+  }
+  const r2Endpoint = import.meta.env.VITE_R2_PUBLIC_OR_SIGNED_ENDPOINT?.trim();
+  if (!r2Endpoint && !isWorkerReachableConfigured()) {
+    throw new ApiError(
+      "Standalone mode: no media endpoint configured",
+      undefined,
+      true
+    );
   }
   const url = getMediaUrl(r2Key);
   const controller = new AbortController();

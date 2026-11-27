@@ -12,6 +12,7 @@ export const PENDING_WORKBENCH_ANCHOR_KEY = "polyglot:pending_workbench_anchor";
 export interface PendingWorkbenchAnchor {
   articleId: string;
   paragraphId: string;
+  openStudySheet?: boolean;
 }
 
 export interface DomainChipConfig {
@@ -346,6 +347,9 @@ export function readPendingWorkbenchAnchor(): PendingWorkbenchAnchor | null {
       return {
         articleId: parsed.articleId,
         paragraphId: parsed.paragraphId,
+        ...(typeof parsed.openStudySheet === "boolean"
+          ? { openStudySheet: parsed.openStudySheet }
+          : {}),
       };
     }
     return null;

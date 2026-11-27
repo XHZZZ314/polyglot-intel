@@ -2,10 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
   BookMarked,
+  Check,
   Clock,
+  Copy,
   Download,
   Eye,
   FileText,
+  Plus,
   Scale,
   X,
 } from "lucide-react";
@@ -14,11 +17,24 @@ import type {
   DossierRow,
   StudyArticleRow,
 } from "@polyglot-intel/contracts";
-import type { ExportMarkdownResult } from "@/lib/markdownExporter";
+import {
+  buildDossierMarkdown,
+  copyMarkdownToClipboard,
+  type ExportMarkdownResult,
+} from "@/lib/markdownExporter";
 import { useAppStore } from "@/store/useAppStore";
+import { PurifyModal } from "@/features/workbench/PurifyModal";
 import { writePendingWorkbenchAnchor } from "@/features/workbench/types";
 import { DossierTimeline } from "./DossierTimeline";
 import { SteelmanWall } from "./SteelmanWall";
+
+const EMPTY_NOTE_DRAFT = {
+  coreClaim: "",
+  causalDominoes: [] as string[],
+  counterSteelman: "",
+  keyForeignExpressions: [] as string[],
+  lemmas: [] as string[],
+};
 
 export interface DossiersViewProps {
   onJumpToParagraph?: (articleId: string, paragraphId: string) => void;
@@ -48,6 +64,8 @@ export function DossiersView({
   const dossiers = useAppStore((s) => s.dossiers);
   const thesisCards = useAppStore((s) => s.thesisCards);
   const articles = useAppStore((s) => s.articles);
+  const activeArticleId = useAppStore((s) => s.activeArticleId);
+  const purifyToDossier = useAppStore((s) => s.purifyToDossier);
   const exportDossierMarkdown = useAppStore((s) => s.exportDossierMarkdown);
   const reviewThesisCard = useAppStore((s) => s.reviewThesisCard);
   const selectArticle = useAppStore((s) => s.selectArticle);
@@ -65,6 +83,8 @@ export function DossiersView({
     null
   );
   const [showMarkdownPreview, setShowMarkdownPreview] = useState(false);
+  const [copiedMarkdown, setCopiedMarkdown] = useState(false);
+  const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
 
   const filteredDossiers = useMemo(() => {
     if (domainFilter === "all") return dossiers;
@@ -135,6 +155,19 @@ export function DossiersView({
     }
   };
 
+  const handleCopyMarkdown = async (markdownOverride?: string) => {
+    const content =
+      markdownOverride ??
+      exportResult?.markdown ??
+      (activeDossier
+        ? buildDossierMarkdown(activeDossier, activeCards, articlesById)
+        : "");
+    if (!content) return;
+    await copyMarkdownToClipboard(content);
+    setCopiedMarkdown(true);
+    setTimeout(() => setCopiedMarkdown(false), 1800);
+  };
+
   const handleJumpToSource = async (
     articleId: string,
     paragraphAnchor: string
@@ -167,16 +200,25 @@ export function DossiersView({
             mobileShowDetail ? "hidden lg:flex" : "flex"
           }`}
         >
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <BookMarked className="w-4 h-4 text-[var(--accent)]" />
               <h1 className="text-xl lg:text-lg font-semibold text-[var(--text-primary)] tracking-tight">
                 专题笔记
               </h1>
+              <span className="text-xs text-[var(--text-tertiary)] tabular-nums">
+                {filteredDossiers.length} 个
+              </span>
             </div>
-            <span className="text-xs text-[var(--text-tertiary)] tabular-nums">
-              {filteredDossiers.length} 个专题
-            </span>
+            <button
+              type="button"
+              data-testid="create-note-btn"
+              onClick={() => setIsCreateModalOpen(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent)] hover:text-white text-xs font-medium transition-colors cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>新建笔记</span>
+            </button>
           </div>
 
           {/* Domain Filter Pills */}
@@ -364,16 +406,31 @@ export function DossiersView({
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    data-testid="export-markdown-btn"
-                    disabled={isExporting}
-                    onClick={() => void handleExport()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] disabled:opacity-50 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>{isExporting ? "导出中..." : "导出 Markdown"}</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="copy-markdown-btn"
+                      onClick={() => void handleCopyMarkdown()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                    >
+                      {copiedMarkdown ? (
+                        <Check className="w-3.5 h-3.5 text-[var(--success)]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedMarkdown ? "已复制" : "复制 Markdown"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="export-markdown-btn"
+                      disabled={isExporting}
+                      onClick={() => void handleExport()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] disabled:opacity-50 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{isExporting ? "导出中..." : "导出 Markdown"}</span>
+                    </button>
+                  </div>
                 </div>
               </header>
 
@@ -404,6 +461,20 @@ export function DossiersView({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
+                        onClick={() =>
+                          void handleCopyMarkdown(exportResult.markdown)
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                      >
+                        {copiedMarkdown ? (
+                          <Check className="w-3.5 h-3.5 text-[var(--success)]" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedMarkdown ? "已复制" : "复制全文"}</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setShowMarkdownPreview((v) => !v)}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                       >
@@ -423,6 +494,21 @@ export function DossiersView({
                       </button>
                     </div>
                   </div>
+
+                  {exportResult.nativeSavedPath && (
+                    <div
+                      data-testid="native-saved-path"
+                      className="text-xs text-[var(--text-secondary)]"
+                    >
+                      已保存至本机文件：
+                      <code
+                        style={{ fontFamily: "var(--font-mono)" }}
+                        className="ml-1 text-[var(--text-primary)]"
+                      >
+                        {exportResult.nativeSavedPath}
+                      </code>
+                    </div>
+                  )}
 
                   {showMarkdownPreview && (
                     <pre
@@ -453,12 +539,37 @@ export function DossiersView({
               )}
             </>
           ) : (
-            <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-12 text-center text-sm text-[var(--text-tertiary)]">
-              从左侧选择一个专题，或在阅读时保存笔记。
+            <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-12 text-center space-y-3">
+              <p className="text-sm text-[var(--text-tertiary)]">
+                从左侧选择一个专题，或新建一条阅读笔记。
+              </p>
+              <button
+                type="button"
+                onClick={() => setIsCreateModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--accent-soft)] hover:bg-[var(--accent)] text-[var(--accent)] hover:text-white text-xs font-medium transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>新建笔记</span>
+              </button>
             </div>
           )}
         </section>
       </div>
+
+      <PurifyModal
+        isOpen={isCreateModalOpen}
+        articleId={activeArticleId ?? articles[0]?.id ?? "manual-note"}
+        paragraphAnchor="p1"
+        domain={
+          activeDossier?.domain ??
+          (domainFilter !== "all" ? domainFilter : "finance")
+        }
+        dossiers={dossiers}
+        initialDraft={EMPTY_NOTE_DRAFT}
+        onPurify={purifyToDossier}
+        onClose={() => setIsCreateModalOpen(false)}
+        onGoToDossiers={() => setIsCreateModalOpen(false)}
+      />
     </div>
   );
 }

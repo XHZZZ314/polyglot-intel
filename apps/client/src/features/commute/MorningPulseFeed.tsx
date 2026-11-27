@@ -1,6 +1,16 @@
-import { useMemo, useState } from "react";
-import { Bookmark, Check, Pin, Play, Plus } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  Bookmark,
+  Check,
+  Mic,
+  Pin,
+  Play,
+  Plus,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import type { PulseSummaryZh, StudyArticleRow } from "@polyglot-intel/contracts";
+import { writePendingWorkbenchAnchor } from "@/features/workbench/types";
 import { useAppStore } from "@/store/useAppStore";
 import {
   formatDomainZh,
@@ -44,12 +54,18 @@ const LANG_FILTERS: Array<{ id: Exclude<FeedFilter, "flags">; label: string }> =
 export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
   const articles = useAppStore((s) => s.articles);
   const commuteFlags = useAppStore((s) => s.commuteFlags);
+  const localVoiceMemos = useAppStore((s) => s.localVoiceMemos);
   const selectArticle = useAppStore((s) => s.selectArticle);
   const setCommuteSubView = useAppStore((s) => s.setCommuteSubView);
   const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
+  const playVoiceMemo = useAppStore((s) => s.playVoiceMemo);
   const resolveFlag = useAppStore((s) => s.resolveFlag);
+  const pullLiveNews = useAppStore((s) => s.pullLiveNews);
 
   const [filter, setFilter] = useState<FeedFilter>("all");
+  const [isPullingNews, setIsPullingNews] = useState(false);
+  const [pullToast, setPullToast] = useState<string | null>(null);
+  const [playingMemoFlagId, setPlayingMemoFlagId] = useState<string | null>(null);
 
   const activeArticles = useMemo(
     () => articles.filter((a) => a.funnel_stage !== "COLD_ARCHIVE"),
@@ -60,6 +76,13 @@ export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
     () => commuteFlags.filter((f) => f.inbox_status !== "resolved"),
     [commuteFlags]
   );
+
+  // Return cleanly to the article feed once the last unresolved flag is completed
+  useEffect(() => {
+    if (filter === "flags" && unresolvedFlags.length === 0) {
+      setFilter("all");
+    }
+  }, [filter, unresolvedFlags.length]);
 
   const articlesById = useMemo(
     () => new Map(articles.map((a) => [a.id, a])),
@@ -94,57 +117,126 @@ export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
     setCommuteSubView("reader");
   };
 
+  const handleOpenFlagArticle = async (articleId: string, paragraphId: string) => {
+    writePendingWorkbenchAnchor({
+      articleId,
+      paragraphId,
+      openStudySheet: true,
+    });
+    await handleOpenArticle(articleId);
+  };
+
+  const handlePullLiveNews = async () => {
+    if (isPullingNews) return;
+    setIsPullingNews(true);
+    setPullToast(null);
+    try {
+      const langParam =
+        filter === "en" || filter === "ja" || filter === "de" ? filter : "all";
+      const res = await pullLiveNews(langParam);
+      setPullToast(res.message);
+    } catch {
+      setPullToast("拉取外刊失败，请检查网络后重试");
+    } finally {
+      setIsPullingNews(false);
+    }
+  };
+
+  const handlePlayFlagMemo = async (flagId: string) => {
+    setPlayingMemoFlagId(flagId);
+    try {
+      await playVoiceMemo(flagId);
+    } finally {
+      setPlayingMemoFlagId((curr) => (curr === flagId ? null : curr));
+    }
+  };
+
   return (
     <div
       className="max-w-[740px] mx-auto px-5 py-5 pb-24 space-y-6"
       data-testid="morning-pulse-feed"
     >
-      {/* Language Filter Pills & Saved Highlights Pill */}
-      <div
-        className="flex flex-wrap items-center gap-2"
-        role="tablist"
-        aria-label="语言筛选"
-      >
-        {LANG_FILTERS.map((item) => {
-          const active = filter === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              data-testid={`feed-filter-${item.id}`}
-              onClick={() => setFilter(item.id)}
-              className={`px-3.5 py-1.5 rounded-full text-[13px] font-medium transition-colors cursor-pointer ${
-                active
-                  ? "bg-[var(--text-primary)] text-[var(--text-inverse)]"
-                  : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              {item.label}
-            </button>
-          );
-        })}
+      {/* Language Filter Pills, Live News Pull & Saved Highlights Pill */}
+      <div className="space-y-2.5">
+        <div
+          className="flex flex-wrap items-center gap-2"
+          role="tablist"
+          aria-label="语言筛选"
+        >
+          {LANG_FILTERS.map((item) => {
+            const active = filter === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`feed-filter-${item.id}`}
+                onClick={() => setFilter(item.id)}
+                className={`px-3.5 py-1.5 rounded-full text-[13px] font-medium transition-colors cursor-pointer ${
+                  active
+                    ? "bg-[var(--text-primary)] text-[var(--text-inverse)]"
+                    : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
 
-        {unresolvedFlags.length > 0 && (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={filter === "flags"}
-            data-testid="feed-filter-flags"
-            onClick={() =>
-              setFilter((prev) => (prev === "flags" ? "all" : "flags"))
-            }
-            className={`ml-auto inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-[13px] font-medium transition-colors cursor-pointer ${
-              filter === "flags"
-                ? "bg-[var(--highlight-ink)] text-white"
-                : "bg-[var(--highlight-bg)] text-[var(--highlight-ink)] hover:opacity-90"
-            }`}
+          <div className="ml-auto flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={isPullingNews}
+              onClick={() => void handlePullLiveNews()}
+              data-testid="pull-live-news-btn"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-55 transition-colors cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${isPullingNews ? "animate-spin" : ""}`}
+              />
+              <span>{isPullingNews ? "拉取中" : "拉取外刊"}</span>
+            </button>
+
+            {unresolvedFlags.length > 0 && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filter === "flags"}
+                data-testid="feed-filter-flags"
+                onClick={() =>
+                  setFilter((prev) => (prev === "flags" ? "all" : "flags"))
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[13px] font-medium transition-colors cursor-pointer ${
+                  filter === "flags"
+                    ? "bg-[var(--highlight-ink)] text-white"
+                    : "bg-[var(--highlight-bg)] text-[var(--highlight-ink)] hover:opacity-90"
+                }`}
+              >
+                <Bookmark className="w-3.5 h-3.5" />
+                <span>待回顾</span>
+                <span className="tabular-nums">{unresolvedFlags.length}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {pullToast && (
+          <div
+            role="status"
+            data-testid="pull-news-feedback"
+            className="rounded-xl bg-[var(--accent-soft)] border border-[var(--accent-border)] px-3.5 py-2 text-xs text-[var(--accent)] flex items-center justify-between gap-2"
           >
-            <Bookmark className="w-3.5 h-3.5" />
-            <span>待回顾</span>
-            <span className="tabular-nums">{unresolvedFlags.length}</span>
-          </button>
+            <span>{pullToast}</span>
+            <button
+              type="button"
+              onClick={() => setPullToast(null)}
+              aria-label="关闭提示"
+              className="p-0.5 rounded hover:bg-[var(--bg-surface)]/50 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         )}
       </div>
 
@@ -162,14 +254,20 @@ export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
           ) : (
             unresolvedFlags.map((flag) => {
               const art = articlesById.get(flag.article_id);
+              const hasLocalMemo = Boolean(localVoiceMemos[flag.id]);
               return (
                 <div
                   key={flag.id}
                   className="py-4 flex items-start justify-between gap-4"
                 >
                   <div
-                    className="min-w-0 flex-1 cursor-pointer space-y-1"
-                    onClick={() => void handleOpenArticle(flag.article_id)}
+                    className="min-w-0 flex-1 cursor-pointer space-y-1.5"
+                    onClick={() =>
+                      void handleOpenFlagArticle(
+                        flag.article_id,
+                        flag.paragraph_id
+                      )
+                    }
                   >
                     <div className="text-xs text-[var(--text-tertiary)]">
                       {art ? art.title : "已收藏文章"}
@@ -179,6 +277,24 @@ export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
                         flag.voice_memo_transcript ??
                         "已标记该处段落，点击回到原文继续阅读"}
                     </p>
+                    {hasLocalMemo && (
+                      <button
+                        type="button"
+                        data-testid={`play-flag-memo-${flag.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handlePlayFlagMemo(flag.id);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium hover:opacity-90 transition-opacity cursor-pointer"
+                      >
+                        <Mic className="w-3 h-3" />
+                        <span>
+                          {playingMemoFlagId === flag.id
+                            ? "正在播放..."
+                            : "播放语音"}
+                        </span>
+                      </button>
+                    )}
                   </div>
                   <button
                     type="button"

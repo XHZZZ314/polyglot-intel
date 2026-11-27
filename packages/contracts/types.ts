@@ -653,6 +653,17 @@ export interface DashboardMetricsResponse {
 // 4. Capacitor NativeAudioBridge Plugin Contract (PROJECT.md §4)
 // ---------------------------------------------------------------------------
 
+export type TtsLang = CoreLang | "zh";
+
+export interface TtsSegment {
+  paragraphId: string;
+  sentenceId?: string;
+  text: string;
+  lang: TtsLang;
+  startSec: number;
+  endSec: number;
+}
+
 export interface DoubleTapFlagEvent {
   articleId: string;
   paragraphId: string;
@@ -662,8 +673,21 @@ export interface DoubleTapFlagEvent {
 
 export interface PlaybackProgressEvent {
   articleId: string;
+  paragraphId?: string;
+  sentenceId?: string;
   positionSec: number;
   isPlaying: boolean;
+  engine?: "media" | "tts" | "synthetic";
+}
+
+export interface PlaybackCompleteEvent {
+  articleId: string;
+}
+
+export interface TtsStatusEvent {
+  available: boolean;
+  reason?: "ready" | "missing_language_data" | "init_failed" | "unsupported";
+  lang?: TtsLang;
 }
 
 export interface NativeAudioBridgePlugin {
@@ -673,19 +697,30 @@ export interface NativeAudioBridgePlugin {
     filePath: string;
     startSec?: number;
     title?: string;
+    lang?: TtsLang;
+    playbackRate?: number;
+    ttsSegments?: TtsSegment[];
   }): Promise<void>;
   pause(): Promise<void>;
   resume(): Promise<void>;
   seekTo(options: { positionSec: number }): Promise<void>;
   getPosition(): Promise<{ positionSec: number; isPlaying: boolean }>;
+  setPlaybackRate?(options: { rate: number }): Promise<void>;
+  speakText?(options: {
+    text: string;
+    lang: TtsLang;
+    rate?: number;
+  }): Promise<{ spoken: boolean; reason?: string }>;
+  stopSpeech?(): Promise<void>;
   startVoiceMemo(options: {
     flagId: string;
     maxDurationSec: number;
-  }): Promise<{ started: boolean }>;
+  }): Promise<{ started: boolean; error?: string }>;
   stopVoiceMemo(): Promise<{
     filePath: string;
     base64Data: string;
     durationSec: number;
+    mimeType?: string;
   }>;
   addListener(
     eventName: "onDoubleTapFlag",
@@ -694,5 +729,13 @@ export interface NativeAudioBridgePlugin {
   addListener(
     eventName: "onPlaybackProgress",
     listenerFunc: (event: PlaybackProgressEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: "onPlaybackComplete",
+    listenerFunc: (event: PlaybackCompleteEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: "onTtsStatus",
+    listenerFunc: (event: TtsStatusEvent) => void
   ): Promise<{ remove: () => Promise<void> }>;
 }

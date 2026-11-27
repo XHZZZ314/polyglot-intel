@@ -1,15 +1,32 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  BookmarkPlus,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
+  FileText,
   Headphones,
   MoreHorizontal,
   Sparkles,
+  X,
 } from "lucide-react";
-import type { CoreLang, StudyTarget } from "@polyglot-intel/contracts";
+import type {
+  CommuteFlagRow,
+  CoreLang,
+  StudyArticleRow,
+  StudyTarget,
+} from "@polyglot-intel/contracts";
+import { DualTrackWarRoom, type StudyDrawerTab } from "@/features/workbench/DualTrackWarRoom";
+import { PurifyModal } from "@/features/workbench/PurifyModal";
+import {
+  clearPendingWorkbenchAnchor,
+  parsePrewarmedBlueCard,
+  parsePrewarmedGoldCard,
+  readPendingWorkbenchAnchor,
+} from "@/features/workbench/types";
 import {
   useReadingPrefs,
   type ReaderFontFamily,
@@ -28,6 +45,7 @@ export interface SyntaxXRayReaderProps {
   audioDockOpen?: boolean;
   onToggleAudioDock?: () => void;
   onOpenAudioDock?: () => void;
+  onNavigateNotes?: () => void;
 }
 
 const FONT_SIZE_OPTIONS: Array<{ id: ReaderFontSize; label: string }> = [
@@ -47,20 +65,41 @@ const FURIGANA_OPTIONS: Array<{ id: FuriganaDisplayMode; label: string }> = [
   { id: "hide", label: "隐藏" },
 ];
 
+function isSafeHttpUrl(url: string | null | undefined): url is string {
+  return typeof url === "string" && /^https?:\/\//i.test(url.trim());
+}
+
 export function SyntaxXRayReader({
   audioDockOpen = false,
   onToggleAudioDock,
   onOpenAudioDock,
+  onNavigateNotes,
 }: SyntaxXRayReaderProps = {}) {
   const activeBundle = useAppStore((s) => s.activeBundle);
   const activeArticleId = useAppStore((s) => s.activeArticleId);
   const articles = useAppStore((s) => s.articles);
   const audioState = useAppStore((s) => s.audioState);
+  const ttsNotice = useAppStore((s) => s.ttsNotice);
+  const clearTtsNotice = useAppStore((s) => s.clearTtsNotice);
   const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
   const pauseAudio = useAppStore((s) => s.pauseAudio);
   const recordParagraphPass = useAppStore((s) => s.recordParagraphPass);
-  const setArticleReadStatus = useAppStore((s) => s.setArticleReadStatus);
+  const toggleArticleReadStatus = useAppStore((s) => s.toggleArticleReadStatus);
+  const toggleArticleFluencyLoop = useAppStore((s) => s.toggleArticleFluencyLoop);
   const setCommuteSubView = useAppStore((s) => s.setCommuteSubView);
+  const selectArticle = useAppStore((s) => s.selectArticle);
+  const setDesktopTab = useAppStore((s) => s.setDesktopTab);
+
+  // Study Drawer & Note Purify state
+  const commuteFlags = useAppStore((s) => s.commuteFlags);
+  const resolveFlag = useAppStore((s) => s.resolveFlag);
+  const trackAResults = useAppStore((s) => s.trackAResults);
+  const trackBThreads = useAppStore((s) => s.trackBThreads);
+  const runTrackA = useAppStore((s) => s.runTrackA);
+  const runTrackB = useAppStore((s) => s.runTrackB);
+  const previewTts = useAppStore((s) => s.previewTts);
+  const dossiers = useAppStore((s) => s.dossiers);
+  const purifyToDossier = useAppStore((s) => s.purifyToDossier);
 
   const { prefs, setTheme, setFontSize, setFontFamily } = useReadingPrefs();
 
@@ -82,21 +121,65 @@ export function SyntaxXRayReader({
   const [moreOpen, setMoreOpen] = useState(false);
   const [scrollProgress, setScrollProgress] = useState(0);
 
+  // Mobile Study Bottom Sheet & PurifyModal
+  const [studySheetOpen, setStudySheetOpen] = useState(false);
+  const [studySheetTab, setStudySheetTab] = useState<StudyDrawerTab>("trackA");
+  const [activeFlagId, setActiveFlagId] = useState<string | null>(null);
+  const [highlightedParagraphId, setHighlightedParagraphId] = useState<
+    string | null
+  >(null);
+  const [selectedSentenceId, setSelectedSentenceId] = useState<string | null>(
+    null
+  );
+  const [selectedText, setSelectedText] = useState("");
+  const [isPurifyOpen, setIsPurifyOpen] = useState(false);
+
   const paragraphRefs = useRef<Record<string, HTMLElement | null>>({});
   const topBarRef = useRef<HTMLDivElement | null>(null);
+
+  const articlesById = useMemo(() => {
+    const map: Record<string, StudyArticleRow> = {};
+    for (const art of articles) {
+      map[art.id] = art;
+    }
+    return map;
+  }, [articles]);
 
   const activeArticle = useMemo(
     () => articles.find((a) => a.id === activeArticleId) ?? null,
     [articles, activeArticleId]
   );
 
-  // Close Aa / More popovers on Escape or outside click
+  const activeFlag = useMemo(
+    () => commuteFlags.find((f) => f.id === activeFlagId) ?? null,
+    [commuteFlags, activeFlagId]
+  );
+
+  const prewarmedBlueCard = useMemo(
+    () => parsePrewarmedBlueCard(activeFlag?.prewarmed_blue_card),
+    [activeFlag]
+  );
+  const prewarmedGoldCard = useMemo(
+    () => parsePrewarmedGoldCard(activeFlag?.prewarmed_gold_card),
+    [activeFlag]
+  );
+
+  const currentArticleFlags = useMemo(() => {
+    const aid = activeBundle?.articleId ?? activeArticleId;
+    if (!aid) return [];
+    return commuteFlags.filter((f) => f.article_id === aid);
+  }, [commuteFlags, activeBundle?.articleId, activeArticleId]);
+
+  // Close Aa / More / Study Sheet on Escape or outside click
   useEffect(() => {
-    if (!appearanceOpen && !moreOpen) return;
+    if (!appearanceOpen && !moreOpen && !studySheetOpen) return;
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setAppearanceOpen(false);
         setMoreOpen(false);
+        if (!isPurifyOpen) {
+          setStudySheetOpen(false);
+        }
       }
     };
     const handleMouseDown = (e: MouseEvent) => {
@@ -111,7 +194,7 @@ export function SyntaxXRayReader({
       window.removeEventListener("keydown", handleKey);
       document.removeEventListener("mousedown", handleMouseDown);
     };
-  }, [appearanceOpen, moreOpen]);
+  }, [appearanceOpen, moreOpen, studySheetOpen, isPurifyOpen]);
 
   // Auto-collapse single-sentence translation on article or paragraph change
   useEffect(() => {
@@ -145,7 +228,63 @@ export function SyntaxXRayReader({
     setAppearanceOpen(false);
     setMoreOpen(false);
     setScrollProgress(0);
+    setHighlightedParagraphId(null);
+    setActiveFlagId(null);
+    setSelectedSentenceId(null);
+    setSelectedText("");
   }, [activeBundle?.articleId]);
+
+  // Consume pending anchor (e.g. from Notes -> 查看原文 or 待回顾 flag tap)
+  useEffect(() => {
+    const pending = readPendingWorkbenchAnchor();
+    if (!pending) return;
+
+    if (
+      pending.articleId &&
+      pending.articleId !== activeBundle?.articleId
+    ) {
+      if (pending.articleId !== useAppStore.getState().activeArticleId) {
+        void selectArticle(pending.articleId);
+      }
+      return;
+    }
+
+    clearPendingWorkbenchAnchor();
+    setHighlightedParagraphId(pending.paragraphId);
+    setExpandedFoldedPids((prev) => ({
+      ...prev,
+      [pending.paragraphId]: true,
+    }));
+
+    const matchingFlag = useAppStore
+      .getState()
+      .commuteFlags.find(
+        (f) =>
+          f.article_id === pending.articleId &&
+          f.paragraph_id === pending.paragraphId
+      );
+    if (matchingFlag) {
+      setActiveFlagId(matchingFlag.id);
+      setSelectedSentenceId(matchingFlag.sentence_id ?? null);
+      setSelectedText(matchingFlag.selected_text ?? "");
+      if (
+        pending.openStudySheet === true &&
+        (matchingFlag.prewarmed_blue_card || matchingFlag.prewarmed_gold_card)
+      ) {
+        setStudySheetTab(
+          matchingFlag.track_hint === "track_b_domain" ? "trackB" : "trackA"
+        );
+        setStudySheetOpen(true);
+      }
+    }
+  }, [activeBundle?.articleId, selectArticle]);
+
+  // Scroll to highlighted anchor paragraph when jumped from Notes or Flags
+  useEffect(() => {
+    if (!highlightedParagraphId || !activeBundle) return;
+    const el = paragraphRefs.current[highlightedParagraphId];
+    el?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+  }, [highlightedParagraphId, activeBundle]);
 
   const isAudioActiveOrSeeked =
     audioState.isPlaying || audioState.positionSec > 0;
@@ -163,6 +302,49 @@ export function SyntaxXRayReader({
     audioState.articleId,
     audioState.paragraphId,
     isAudioActiveOrSeeked,
+  ]);
+
+  const purifyDraft = useMemo(() => {
+    const scopeId = activeBundle?.articleId ?? activeArticleId ?? "global";
+    const threadEntries = Object.entries(trackBThreads)
+      .filter(([k]) => k.startsWith(`${scopeId}:`))
+      .flatMap(([, items]) => items);
+    const latestTrackB = threadEntries[threadEntries.length - 1]?.response;
+    const goldSource = latestTrackB ?? prewarmedGoldCard;
+    const activePara =
+      activeBundle?.paragraphs.find((p) => p.pid === highlightedParagraphId) ??
+      activeBundle?.paragraphs[0];
+    const targetLemmas =
+      activePara?.sentences.flatMap((s) => s.targets.map((t) => t.lemma)) ?? [];
+
+    const exprs = new Set<string>();
+    if (selectedText.trim()) exprs.add(selectedText.trim());
+    if (prewarmedBlueCard?.written_text) {
+      exprs.add(prewarmedBlueCard.written_text);
+    }
+    for (const lemma of targetLemmas.slice(0, 3)) {
+      exprs.add(lemma);
+    }
+
+    return {
+      coreClaim:
+        activeBundle?.executivePulse.coreThesis ?? activeArticle?.title ?? "",
+      causalDominoes: goldSource?.causal_points.length
+        ? goldSource.causal_points
+        : activeBundle?.executivePulse.causalChain ?? [],
+      counterSteelman: goldSource?.steelman_counter ?? "",
+      keyForeignExpressions: Array.from(exprs),
+      lemmas: targetLemmas,
+    };
+  }, [
+    activeBundle,
+    activeArticleId,
+    activeArticle,
+    highlightedParagraphId,
+    trackBThreads,
+    prewarmedGoldCard,
+    prewarmedBlueCard,
+    selectedText,
   ]);
 
   if (!activeBundle) {
@@ -194,6 +376,13 @@ export function SyntaxXRayReader({
       p.sentences.some((s) => Boolean(s.jaDeMorphology?.bunsetsuTokens?.length))
     );
 
+  const safeExternalUrl = isSafeHttpUrl(activeBundle.sourceMeta.originalUrl)
+    ? activeBundle.sourceMeta.originalUrl
+    : null;
+  const isLocalPdfSource =
+    activeBundle.sourceMeta.hasLocalPdf ||
+    Boolean(activeBundle.sourceMeta.originalUrl?.startsWith("local-pdf://"));
+
   const audioProgressPct =
     isCurrentArticleAudio && audioState.durationSec > 0
       ? Math.min(
@@ -220,6 +409,19 @@ export function SyntaxXRayReader({
   const handleParagraphPass = async (pid: string, targets: StudyTarget[]) => {
     await recordParagraphPass(activeBundle.articleId, pid, targets);
     setPassedPids((prev) => ({ ...prev, [pid]: true }));
+  };
+
+  const handleSelectFlagInSheet = async (flag: CommuteFlagRow) => {
+    setActiveFlagId(flag.id);
+    setHighlightedParagraphId(flag.paragraph_id);
+    setSelectedSentenceId(flag.sentence_id ?? null);
+    setSelectedText(flag.selected_text ?? "");
+    setStudySheetTab(
+      flag.track_hint === "track_b_domain" ? "trackB" : "trackA"
+    );
+    if (flag.article_id !== activeBundle.articleId) {
+      await selectArticle(flag.article_id);
+    }
   };
 
   const readerFontStyle =
@@ -300,13 +502,33 @@ export function SyntaxXRayReader({
               data-testid="reader-appearance-btn"
               aria-label="阅读设置"
               aria-expanded={appearanceOpen}
-              className={`h-9 px-2.5 rounded-lg flex items-center justify-center text-sm font-semibold transition-colors cursor-pointer ${
+              className={`h-9 px-2 rounded-lg flex items-center justify-center text-sm font-semibold transition-colors cursor-pointer ${
                 appearanceOpen
                   ? "bg-[var(--bg-muted)] text-[var(--text-primary)]"
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
               }`}
             >
               Aa
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setAppearanceOpen(false);
+                setMoreOpen(false);
+                setStudySheetOpen((v) => !v);
+              }}
+              data-testid="reader-study-btn"
+              aria-label="精讲助手"
+              aria-expanded={studySheetOpen}
+              className={`h-9 px-2.5 rounded-lg inline-flex items-center gap-1 text-xs font-medium transition-colors cursor-pointer ${
+                studySheetOpen
+                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>精讲</span>
             </button>
 
             <button
@@ -468,13 +690,13 @@ export function SyntaxXRayReader({
           {/* Overflow Menu Popover */}
           {moreOpen && (
             <div
-              className="absolute right-4 top-[54px] z-40 w-44 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-md)] space-y-0.5"
+              className="absolute right-4 top-[54px] z-40 w-48 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-md)] space-y-0.5"
               data-testid="reader-more-popover"
             >
               <button
                 type="button"
                 onClick={() => {
-                  void setArticleReadStatus(activeBundle.articleId, "completed");
+                  void toggleArticleReadStatus(activeBundle.articleId);
                   setMoreOpen(false);
                 }}
                 data-testid="more-mark-completed"
@@ -497,10 +719,7 @@ export function SyntaxXRayReader({
               <button
                 type="button"
                 onClick={() => {
-                  void setArticleReadStatus(
-                    activeBundle.articleId,
-                    "fluency_loop"
-                  );
+                  void toggleArticleFluencyLoop(activeBundle.articleId);
                   setMoreOpen(false);
                 }}
                 data-testid="more-add-fluency"
@@ -519,6 +738,33 @@ export function SyntaxXRayReader({
                     : "加入听单"}
                 </span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsPurifyOpen(true);
+                  setMoreOpen(false);
+                }}
+                data-testid="more-save-note"
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+              >
+                <BookmarkPlus className="w-4 h-4 text-[var(--accent)]" />
+                <span>保存为笔记</span>
+              </button>
+
+              {safeExternalUrl && (
+                <a
+                  href={safeExternalUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={() => setMoreOpen(false)}
+                  data-testid="more-original-url"
+                  className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:bg-[var(--bg-subtle)] transition-colors"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>原文链接</span>
+                </a>
+              )}
             </div>
           )}
         </div>
@@ -535,16 +781,53 @@ export function SyntaxXRayReader({
         </div>
       </div>
 
+      {/* Dismissible Quiet TTS Language-Pack Notice */}
+      {ttsNotice && (
+        <div className="max-w-[680px] mx-auto px-5 pt-4">
+          <div
+            role="status"
+            data-testid="reader-tts-notice"
+            className="rounded-xl border border-[var(--highlight-border)] bg-[var(--highlight-bg)] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[var(--highlight-ink)]"
+          >
+            <span>{ttsNotice}</span>
+            <button
+              type="button"
+              onClick={clearTtsNotice}
+              aria-label="关闭语音提示"
+              className="p-1 rounded-md hover:bg-[var(--bg-surface)]/50 transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Centered Book-Like Editorial Column (max-w-[680px]) */}
       <article className="max-w-[680px] mx-auto px-5 pt-7 pb-28">
         {/* Clean Editorial Header */}
         <header className="space-y-2.5">
-          <div className="flex items-center gap-1.5 text-xs text-[var(--text-tertiary)]">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-tertiary)]">
             <span>{activeBundle.sourceMeta.publisher}</span>
             <span>·</span>
             <span>{formatDomainZh(activeBundle.domain)}</span>
             <span>·</span>
             <span>{formatLangZh(activeBundle.lang)}</span>
+            {safeExternalUrl ? (
+              <a
+                href={safeExternalUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="ml-auto inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--accent)] transition-colors"
+              >
+                <span>原文链接</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            ) : isLocalPdfSource ? (
+              <span className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[11px]">
+                <FileText className="w-3 h-3" />
+                本地 PDF
+              </span>
+            ) : null}
           </div>
 
           <h1
@@ -595,6 +878,7 @@ export function SyntaxXRayReader({
               isCurrentArticleAudio &&
               isAudioActiveOrSeeked &&
               audioState.paragraphId === para.pid;
+            const isFlagHighlighted = highlightedParagraphId === para.pid;
             const isFoldedExpanded = Boolean(expandedFoldedPids[para.pid]);
             const isFoldedCollapsed =
               para.isFoldedL1Concept && !isFoldedExpanded;
@@ -608,9 +892,13 @@ export function SyntaxXRayReader({
                   paragraphRefs.current[para.pid] = el;
                 }}
                 data-pid={para.pid}
+                data-paragraph-id={para.pid}
                 data-active-audio={isAudioActive ? "true" : "false"}
+                data-flag-highlighted={isFlagHighlighted ? "true" : "false"}
                 className={`group relative transition-all ${
-                  isAudioActive
+                  isFlagHighlighted
+                    ? "border-l-2 border-[var(--highlight-ink)] bg-[var(--highlight-bg)]/20 rounded-r-lg pl-4 -ml-4 py-1"
+                    : isAudioActive
                     ? "border-l-2 border-[var(--accent)] pl-4 -ml-4"
                     : ""
                 }`}
@@ -662,6 +950,14 @@ export function SyntaxXRayReader({
                         furiganaMode={furiganaMode}
                         defaultXrayActive={globalXrayDefault}
                         onRequestAudio={onOpenAudioDock}
+                        onOpenStudy={({ paragraphId, sentenceId, rawText }) => {
+                          setActiveFlagId(null);
+                          setHighlightedParagraphId(paragraphId);
+                          setSelectedSentenceId(sentenceId);
+                          setSelectedText(rawText);
+                          setStudySheetTab("trackA");
+                          setStudySheetOpen(true);
+                        }}
                       />
                     ))}
 
@@ -701,11 +997,11 @@ export function SyntaxXRayReader({
 
         {/* Clean End-of-Article Footer */}
         <footer className="mt-10 pt-6 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() =>
-                void setArticleReadStatus(activeBundle.articleId, "completed")
+                void toggleArticleReadStatus(activeBundle.articleId)
               }
               data-testid="footer-mark-completed"
               className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium border transition-colors cursor-pointer ${
@@ -721,10 +1017,7 @@ export function SyntaxXRayReader({
             <button
               type="button"
               onClick={() =>
-                void setArticleReadStatus(
-                  activeBundle.articleId,
-                  "fluency_loop"
-                )
+                void toggleArticleFluencyLoop(activeBundle.articleId)
               }
               data-testid="footer-add-fluency"
               className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium border transition-colors cursor-pointer ${
@@ -739,6 +1032,16 @@ export function SyntaxXRayReader({
                 : "加入听单"}
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setIsPurifyOpen(true)}
+            data-testid="footer-save-note"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium bg-[var(--bg-subtle)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] text-[var(--text-primary)] transition-colors cursor-pointer"
+          >
+            <BookmarkPlus className="w-3.5 h-3.5" />
+            保存为笔记
+          </button>
         </footer>
 
         {/* Collapsible Related Japanese / German Reading */}
@@ -750,6 +1053,66 @@ export function SyntaxXRayReader({
           />
         )}
       </article>
+
+      {/* Sleek Mobile Study Bottom Sheet hosting DualTrackWarRoom */}
+      {studySheetOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="精讲助手"
+          data-testid="mobile-study-sheet"
+          onClick={() => setStudySheetOpen(false)}
+          className="fixed inset-0 z-40 flex flex-col justify-end bg-[var(--bg-overlay)] backdrop-blur-[2px]"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[680px] mx-auto max-h-[85vh] rounded-t-2xl border-t border-x border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-sheet)] overflow-hidden flex flex-col [&>aside]:!w-full [&>aside]:!border-l-0 [&>aside]:!static [&>aside]:!h-auto [&>aside]:max-h-[85vh]"
+            style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
+          >
+            <DualTrackWarRoom
+              articleId={activeBundle.articleId}
+              lang={effectiveCoreLang}
+              domain={activeBundle.domain}
+              sentenceId={selectedSentenceId}
+              selectedText={selectedText}
+              onChangeSelectedText={setSelectedText}
+              prewarmedBlueCard={prewarmedBlueCard}
+              prewarmedGoldCard={prewarmedGoldCard}
+              trackAResults={trackAResults}
+              trackBThreads={trackBThreads}
+              onRunTrackA={runTrackA}
+              onRunTrackB={runTrackB}
+              onPreviewTts={previewTts}
+              onOpenPurifyModal={() => setIsPurifyOpen(true)}
+              onClose={() => setStudySheetOpen(false)}
+              activeTab={studySheetTab}
+              onTabChange={setStudySheetTab}
+              articleFlags={currentArticleFlags}
+              articlesById={articlesById}
+              activeFlagId={activeFlagId}
+              onSelectFlag={handleSelectFlagInSheet}
+              onResolveFlag={resolveFlag}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Save as Note Card Modal */}
+      <PurifyModal
+        isOpen={isPurifyOpen}
+        articleId={activeBundle.articleId}
+        paragraphAnchor={highlightedParagraphId ?? "p1"}
+        domain={activeBundle.domain}
+        dossiers={dossiers}
+        initialDraft={purifyDraft}
+        onPurify={purifyToDossier}
+        onClose={() => setIsPurifyOpen(false)}
+        onGoToDossiers={() => {
+          setStudySheetOpen(false);
+          setDesktopTab("dossiers");
+          onNavigateNotes?.();
+        }}
+      />
     </div>
   );
 }

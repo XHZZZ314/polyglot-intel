@@ -12,6 +12,14 @@ import {
 } from "@/features/dashboard";
 import { DossiersView } from "@/features/dossiers";
 import {
+  loadAppSettings,
+  resetAppSettings,
+} from "@/lib/appSettings";
+import {
+  loadPersistedLocalState,
+} from "@/lib/localPersistence";
+import { nativeAudioBridge } from "@/lib/nativeAudioBridge";
+import {
   createMemoryMagazineBackend,
   resetMagazineBackend,
   setMagazineBackend,
@@ -20,7 +28,13 @@ import {
   DE_PHONEMES_24_CATALOG,
   KANA_92_CATALOG,
   KANA_92_METADATA,
+  SEED_ARTICLES,
+  SEED_BUNDLES_BY_ID,
+  SEED_COMMUTE_FLAGS,
   SEED_DASHBOARD_METRICS,
+  SEED_DOSSIERS,
+  SEED_LEXICAL_LEDGER,
+  SEED_THESIS_CARDS,
 } from "@/lib/seedData";
 import { useAppStore } from "@/store/useAppStore";
 
@@ -37,6 +51,7 @@ function setViewportWidth(width: number) {
 
 describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive App (F20)", () => {
   beforeEach(() => {
+    resetAppSettings();
     resetMagazineBackend();
     setMagazineBackend(createMemoryMagazineBackend());
     useAppStore.getState().resetStoreForTesting();
@@ -45,6 +60,7 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
   });
 
   afterEach(() => {
+    resetAppSettings();
     vi.restoreAllMocks();
   });
 
@@ -616,5 +632,349 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
     expect(screen.getByTestId("kpi-reading-speed")).toHaveTextContent("0 词/分");
     expect(screen.getByTestId("kpi-mastered-vocab")).toHaveTextContent("0 / 0");
     expect(screen.getByTestId("kpi-memory-days")).toHaveTextContent("0.0 天");
+  });
+
+  it("navigates cleanly from ReviewHub 查看原文 to Reading reader on both desktop and mobile", async () => {
+    setViewportWidth(1280);
+    await act(async () => {
+      render(<App />);
+    });
+
+    // Desktop: Review tab -> Thesis cards -> 查看原文 -> opens Workbench reader
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("nav-tab-review"));
+    });
+    expect(screen.getByTestId("review-hub")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("review-tab-thesis"));
+    });
+    const sourceBtnDesktop = screen.getByRole("button", { name: /查看原文/ });
+    await act(async () => {
+      fireEvent.click(sourceBtnDesktop);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("app-root")).toHaveAttribute(
+        "data-active-tab",
+        "read"
+      );
+      expect(screen.getByTestId("workbench-view")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("review-hub")).not.toBeInTheDocument();
+
+    // Mobile: Review tab -> Thesis cards -> 查看原文 -> opens Commute reader directly
+    setViewportWidth(390);
+    await waitFor(() => {
+      expect(screen.getByTestId("app-root")).toHaveAttribute(
+        "data-effective-mode",
+        "mobile"
+      );
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("nav-tab-review"));
+    });
+    expect(screen.getByTestId("review-hub")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("review-tab-thesis"));
+    });
+    const sourceBtnMobile = screen.getByRole("button", { name: /查看原文/ });
+    await act(async () => {
+      fireEvent.click(sourceBtnMobile);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("app-root")).toHaveAttribute(
+        "data-active-tab",
+        "read"
+      );
+      expect(screen.getByTestId("commute-view")).toBeInTheDocument();
+    });
+    expect(useAppStore.getState().commuteSubView).toBe("reader");
+  });
+
+  it("exposes collapsible Connection & AI Settings in Sync Popover, persists locally, tests Worker connection, and emits zero forbidden copy", async () => {
+    setViewportWidth(1280);
+    await act(async () => {
+      render(<App />);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("sync-settings-btn"));
+    });
+    expect(screen.getByTestId("sync-settings-popover")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("connection-settings-body")
+    ).not.toBeInTheDocument();
+
+    // Expand Connection & AI Settings
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("connection-settings-toggle"));
+    });
+    const settingsBody = screen.getByTestId("connection-settings-body");
+    expect(settingsBody).toBeInTheDocument();
+    expect(screen.getByTestId("connection-mode-badge")).toBeInTheDocument();
+
+    // Verify zero forbidden strings or banned jargon in expanded settings popover
+    const popoverText = (
+      screen.getByTestId("sync-settings-popover").textContent ?? ""
+    ).toLowerCase();
+    for (const bad of ["登录", "注册", "计费", "内容广场", "stripe", "作战室", "活卷宗"]) {
+      expect(popoverText).not.toContain(bad);
+    }
+
+    // Configure Worker URL + Gemini AI provider and save
+    const urlInput = screen.getByLabelText("自定义服务地址");
+    fireEvent.change(urlInput, {
+      target: { value: "https://worker.example.com/" },
+    });
+
+    const providerSelect = screen.getByLabelText("AI 解析引擎");
+    fireEvent.change(providerSelect, { target: { value: "gemini" } });
+
+    const keyInput = screen.getByLabelText("AI 密钥");
+    fireEvent.change(keyInput, { target: { value: "test-local-key-123" } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("save-app-settings-btn"));
+    });
+
+    const saved = loadAppSettings();
+    expect(saved.workerUrl).toBe("https://worker.example.com");
+    expect(saved.aiProvider).toBe("gemini");
+    expect(saved.aiApiKey).toBe("test-local-key-123");
+
+    // Test Worker connection against mocked /health response
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: "ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("test-worker-btn"));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("worker-test-result")).toHaveTextContent(
+        /连接成功/
+      );
+    });
+  });
+
+  it("speaks Japanese Kana and German phoneme sample words via TTS on click and renders dismissible ttsNotice in DashboardView", async () => {
+    const speakSpy = vi
+      .spyOn(nativeAudioBridge, "speakText")
+      .mockResolvedValue({ spoken: true });
+
+    await act(async () => {
+      render(<DashboardView />);
+    });
+
+    // Expand Kana/Phonics accordion
+    fireEvent.click(screen.getByTestId("kana-phonics-toggle"));
+
+    // Click Hiragana "か" -> speaks "か" in "ja"
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("kana-cell-か"));
+    });
+    expect(speakSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "か", lang: "ja" })
+    );
+
+    // Switch to Katakana and click "カ" -> speaks "カ" in "ja"
+    fireEvent.click(screen.getByTestId("phonics-tab-katakana"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("kana-cell-カ"));
+    });
+    expect(speakSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "カ", lang: "ja" })
+    );
+
+    // Switch to German Phonics and click "sch" -> speaks example word "Schule" in "de"
+    fireEvent.click(screen.getByTestId("phonics-tab-german"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("phoneme-cell-sch"));
+    });
+    expect(speakSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "Schule", lang: "de" })
+    );
+
+    // Dismissible TTS notice banner appears when ttsNotice is set
+    act(() => {
+      useAppStore.setState({
+        ttsNotice: "系统缺少日语离线语音包，请在系统设置中下载。",
+      });
+    });
+    expect(screen.getByTestId("dashboard-tts-notice")).toHaveTextContent(
+      "系统缺少日语离线语音包"
+    );
+    fireEvent.click(screen.getByLabelText("关闭语音提示"));
+    expect(screen.queryByTestId("dashboard-tts-notice")).not.toBeInTheDocument();
+  });
+
+  it("persists local mutations across simulated app restarts and reactively updates DashboardView metrics", async () => {
+    const backend = createMemoryMagazineBackend();
+    setMagazineBackend(backend);
+    useAppStore.getState().resetStoreForTesting();
+    useAppStore.getState().setOfflineSimulated(true);
+    await useAppStore.getState().initializeApp();
+
+    const baselineTotalLemmas =
+      useAppStore.getState().dashboardMetrics.transfer_audit.total_lemmas;
+    const baselineMastered =
+      useAppStore.getState().dashboardMetrics.transfer_audit.tier3_mastered;
+
+    // 1. Multi-paragraph bookmarklet import creates real paragraphs/sentences locally
+    const imported = await useAppStore.getState().ingestBookmarklet({
+      url: "https://example.com/treasury-liquidity",
+      title: "Treasury Liquidity Deep Dive",
+      content_text:
+        "Primary dealers faced tightening collateral constraints this quarter. Repo rates widened across overnight tenors.\n\nCentral bank liquidity facilities stepped in to stabilize funding markets. Market depth recovered steadily after auction settlement.",
+      lang: "en",
+      domain: "finance",
+    });
+    expect(imported.bundle.paragraphs.length).toBeGreaterThanOrEqual(2);
+    expect(
+      imported.bundle.paragraphs.reduce((acc, p) => acc + p.sentences.length, 0)
+    ).toBeGreaterThanOrEqual(4);
+
+    // 2. Toggle read status & fluency loop cleanly
+    await useAppStore
+      .getState()
+      .toggleArticleReadStatus(imported.article.id);
+    expect(
+      useAppStore
+        .getState()
+        .articles.find((a) => a.id === imported.article.id)?.read_status
+    ).toBe("completed");
+    await useAppStore
+      .getState()
+      .toggleArticleFluencyLoop(imported.article.id);
+    expect(
+      useAppStore
+        .getState()
+        .articles.find((a) => a.id === imported.article.id)?.read_status
+    ).toBe("fluency_loop");
+
+    // 3. Add a new word and master it -> dynamic dashboard metrics update immediately
+    await useAppStore.getState().addWordToLexicalLedger({
+      lang: "de",
+      lemma: "Zinswende",
+      surfaceForm: "Zinswende",
+      meaningZh: "利率转向",
+    });
+    await useAppStore.getState().slashMastered("de", "Zinswende");
+    useAppStore.getState().toggleKana("ん");
+
+    const updatedAudit = useAppStore.getState().dashboardMetrics.transfer_audit;
+    expect(updatedAudit.total_lemmas).toBeGreaterThan(baselineTotalLemmas);
+    expect(updatedAudit.tier3_mastered).toBeGreaterThan(baselineMastered);
+
+    // Verify snapshot was persisted to local_app_state.v1.json (toggleKana persists asynchronously)
+    await waitFor(async () => {
+      const persisted = await loadPersistedLocalState(backend);
+      expect(persisted).not.toBeNull();
+      expect(persisted?.articles.some((a) => a.id === imported.article.id)).toBe(
+        true
+      );
+      expect(
+        persisted?.lexicalLedger.some(
+          (row) => row.lemma === "Zinswende" && row.scaffold_tier === 3
+        )
+      ).toBe(true);
+      expect(persisted?.unlockedKana).toContain("ん");
+    });
+
+    // 4. Simulate full cold restart (wipe in-memory Zustand store to seeds WITHOUT wiping filesystem backend)
+    useAppStore.setState({
+      articles: [...SEED_ARTICLES],
+      activeArticleId: SEED_ARTICLES[0]?.id ?? null,
+      bundlesById: structuredClone(SEED_BUNDLES_BY_ID),
+      activeBundle: structuredClone(SEED_BUNDLES_BY_ID[SEED_ARTICLES[0].id]),
+      lexicalLedger: [...SEED_LEXICAL_LEDGER],
+      dossiers: [...SEED_DOSSIERS],
+      thesisCards: [...SEED_THESIS_CARDS],
+      commuteFlags: [...SEED_COMMUTE_FLAGS],
+      unlockedKana: [...SEED_DASHBOARD_METRICS.kana_phonics_matrix.unlocked_kana],
+      unlockedPhonemes: [
+        ...SEED_DASHBOARD_METRICS.kana_phonics_matrix.unlocked_phonemes,
+      ],
+      dashboardMetrics: structuredClone(SEED_DASHBOARD_METRICS),
+    });
+
+    await useAppStore.getState().initializeApp();
+
+    const restored = useAppStore.getState();
+    expect(
+      restored.articles.find((a) => a.id === imported.article.id)?.read_status
+    ).toBe("fluency_loop");
+    expect(restored.bundlesById[imported.article.id]?.paragraphs.length).toBe(
+      imported.bundle.paragraphs.length
+    );
+    expect(
+      restored.lexicalLedger.find((r) => r.lemma === "Zinswende")?.scaffold_tier
+    ).toBe(3);
+    expect(restored.unlockedKana).toContain("ん");
+    expect(restored.dashboardMetrics.transfer_audit.tier3_mastered).toBe(
+      updatedAudit.tier3_mastered
+    );
+  });
+
+  it("uses instant seed:// TTS playback and skips nonexistent remote R2 asset fetches for built-in seed articles when online", async () => {
+    const loadAndPlaySpy = vi
+      .spyOn(nativeAudioBridge, "loadAndPlay")
+      .mockResolvedValue(undefined);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    useAppStore.getState().setOfflineSimulated(false);
+
+    // 1. Playing a built-in seed article always passes seed:// even when online (zero R2 404 stall)
+    const seedArticle = SEED_ARTICLES[0];
+    await useAppStore.getState().playArticleParagraph(seedArticle.id, "p1", 0);
+    expect(loadAndPlaySpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        articleId: seedArticle.id,
+        filePath: `seed://${seedArticle.id}/narration.opus`,
+      })
+    );
+
+    // 2. Non-seed articles with real r2_audio_key still receive the remote media URL when online
+    const customArticleId = "99999999-9999-4999-8999-999999999999";
+    const customR2Key = `users/00000000-0000-0000-0000-000000000001/articles/${customArticleId}/narration.opus`;
+    useAppStore.setState((prev) => ({
+      articles: [
+        {
+          ...seedArticle,
+          id: customArticleId,
+          r2_audio_key: customR2Key,
+        },
+        ...prev.articles,
+      ],
+      bundlesById: {
+        ...prev.bundlesById,
+        [customArticleId]: {
+          ...SEED_BUNDLES_BY_ID[seedArticle.id],
+          articleId: customArticleId,
+        },
+      },
+    }));
+    await useAppStore
+      .getState()
+      .playArticleParagraph(customArticleId, "p1", 0);
+    const secondCallArg = loadAndPlaySpy.mock.calls[1]?.[0];
+    expect(secondCallArg?.filePath).toContain(customR2Key);
+    expect(secondCallArg?.filePath.startsWith("seed://")).toBe(false);
+
+    // 3. syncOfflineMagazine skips remote R2 media fetches for built-in seed articles (zero 404/CORS spam)
+    useAppStore.getState().resetStoreForTesting();
+    useAppStore.getState().setOfflineSimulated(false);
+    fetchSpy.mockClear();
+    await useAppStore.getState().syncOfflineMagazine();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(useAppStore.getState().storageTelemetry.articleCount).toBeGreaterThan(
+      0
+    );
   });
 });

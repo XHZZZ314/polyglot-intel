@@ -1,11 +1,13 @@
 import { useMemo, useState } from "react";
-import { Check, Clock, Flag, Mic, Sparkles } from "lucide-react";
+import { Check, Clock, Flag, Mic, Play, Sparkles } from "lucide-react";
 import type {
   CommuteFlagRow,
   InboxStatus,
   StudyArticleRow,
   TrackHint,
 } from "@polyglot-intel/contracts";
+import type { LocalVoiceMemoRecord } from "@/lib/localPersistence";
+import { useAppStore } from "@/store/useAppStore";
 import { formatParagraphNumber, formatTimeSec } from "./types";
 
 export interface DeepDiveInboxProps {
@@ -14,6 +16,8 @@ export interface DeepDiveInboxProps {
   activeFlagId: string | null;
   onSelectFlag: (flag: CommuteFlagRow) => void | Promise<void>;
   onResolveFlag: (flagId: string) => void | Promise<void>;
+  localVoiceMemos?: Record<string, LocalVoiceMemoRecord>;
+  onPlayVoiceMemo?: (flagId: string) => void | Promise<boolean>;
   compact?: boolean;
 }
 
@@ -56,14 +60,33 @@ export function DeepDiveInbox({
   activeFlagId,
   onSelectFlag,
   onResolveFlag,
+  localVoiceMemos: propLocalVoiceMemos,
+  onPlayVoiceMemo: propOnPlayVoiceMemo,
   compact = false,
 }: DeepDiveInboxProps) {
+  const storeLocalVoiceMemos = useAppStore((s) => s.localVoiceMemos);
+  const storePlayVoiceMemo = useAppStore((s) => s.playVoiceMemo);
+  const localVoiceMemos = propLocalVoiceMemos ?? storeLocalVoiceMemos;
+  const onPlayVoiceMemo = propOnPlayVoiceMemo ?? storePlayVoiceMemo;
+
   const [filter, setFilter] = useState<FilterOption>("all");
+  const [playingMemoFlagId, setPlayingMemoFlagId] = useState<string | null>(
+    null
+  );
 
   const filteredFlags = useMemo(() => {
     if (filter === "all") return flags;
     return flags.filter((f) => f.inbox_status === filter);
   }, [flags, filter]);
+
+  const handlePlayMemo = async (flagId: string) => {
+    setPlayingMemoFlagId(flagId);
+    try {
+      await onPlayVoiceMemo(flagId);
+    } finally {
+      setPlayingMemoFlagId((curr) => (curr === flagId ? null : curr));
+    }
+  };
 
   return (
     <section
@@ -183,10 +206,37 @@ export function DeepDiveInbox({
                     </p>
                   )}
 
-                  {flag.voice_memo_transcript && (
-                    <div className="inline-flex items-start gap-2 rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
-                      <Mic className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[var(--highlight-ink)]" />
-                      <span>{flag.voice_memo_transcript}</span>
+                  {(flag.voice_memo_transcript || localVoiceMemos?.[flag.id]) && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {flag.voice_memo_transcript && (
+                        <div className="inline-flex items-start gap-2 rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+                          <Mic className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[var(--highlight-ink)]" />
+                          <span>{flag.voice_memo_transcript}</span>
+                        </div>
+                      )}
+                      {localVoiceMemos?.[flag.id] && (
+                        <button
+                          type="button"
+                          data-testid={`play-voice-memo-${flag.id}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handlePlayMemo(flag.id);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)] hover:brightness-95 transition-all cursor-pointer"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                          <span>
+                            {playingMemoFlagId === flag.id
+                              ? "正在播放..."
+                              : `播放语音 (${Math.max(
+                                  1,
+                                  Math.round(
+                                    localVoiceMemos[flag.id].durationSec || 1
+                                  )
+                                )}s)`}
+                          </span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
