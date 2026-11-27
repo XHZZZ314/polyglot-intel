@@ -7,10 +7,16 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 from typing import Any, Iterator, Sequence
 import uuid
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover
+    httpx = None  # type: ignore[assignment]
 
 from config import DEFAULT_USER_ID, UserCognitiveProfile, WorkerSettings, get_settings
 from schemas import (
@@ -1555,10 +1561,12 @@ class LiveSupabaseStore(DatabaseStore):
         settings: WorkerSettings | None = None,
     ) -> None:
         cfg = settings or get_settings()
+        self._httpx_client: Any | None = None
         if client is not None:
             self._client = client
         else:
-            url = supabase_url or cfg.supabase_url
+            raw_url = supabase_url or cfg.supabase_url
+            url = re.sub(r"/rest/v1/?$", "", raw_url.strip()).rstrip("/") if raw_url else ""
             key = supabase_key or cfg.supabase_service_role_key or cfg.supabase_anon_key
             if not url or not key:
                 raise ValueError(
@@ -1566,11 +1574,17 @@ class LiveSupabaseStore(DatabaseStore):
                 )
             if create_supabase_sdk_client is None:
                 raise RuntimeError("supabase package is not installed in current Python env.")
-            opts = (
-                ClientOptions(postgrest_client_timeout=30)
-                if ClientOptions is not None
-                else None
-            )
+            if ClientOptions is not None:
+                if httpx is not None:
+                    self._httpx_client = httpx.Client(http2=False, timeout=30.0)
+                    opts = ClientOptions(
+                        postgrest_client_timeout=30,
+                        httpx_client=self._httpx_client,
+                    )
+                else:
+                    opts = ClientOptions(postgrest_client_timeout=30)
+            else:
+                opts = None
             self._client = create_supabase_sdk_client(url, key, options=opts)
 
         self._dedup_lock = threading.RLock()
@@ -1602,6 +1616,12 @@ class LiveSupabaseStore(DatabaseStore):
     def close(self) -> None:
         with self._dedup_lock:
             self._dedup_conn.close()
+        if self._httpx_client is not None:
+            try:
+                self._httpx_client.close()
+            except Exception:
+                pass
+            self._httpx_client = None
 
     @staticmethod
     def _dump_row(row: Any, *, exclude_none_timestamps: tuple[str, ...] = ()) -> dict[str, Any]:
