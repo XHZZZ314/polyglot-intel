@@ -82,6 +82,69 @@ const FURIGANA_OPTIONS: Array<{ id: FuriganaMode; label: string }> = [
   { id: "hide", label: "隐藏" },
 ];
 
+interface ModelOptionItem {
+  id: string;
+  label: string;
+  provider?: string;
+}
+
+const CUSTOM_MODEL_SENTINEL = "__custom__";
+
+const DEFAULT_SLOT_MODEL_CATALOG: Record<string, ModelOptionItem[]> = {
+  fast: [
+    { id: "gemini-3.5-flash", label: "Gemini 3.5 Flash", provider: "antigravity" },
+    { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", provider: "antigravity" },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash (API)", provider: "gemini_api" },
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (API)", provider: "gemini_api" },
+    { id: "gpt-4o-mini", label: "GPT-4o mini (OpenAI 兼容)", provider: "openai_compat" },
+    { id: "gpt-4o", label: "GPT-4o (OpenAI 兼容)", provider: "openai_compat" },
+    { id: "deepseek-chat", label: "DeepSeek Chat (OpenAI 兼容)", provider: "openai_compat" },
+    { id: "deepseek-reasoner", label: "DeepSeek Reasoner (OpenAI 兼容)", provider: "openai_compat" },
+  ],
+  batch: [
+    { id: "gemini-3.5-flash", label: "Gemini 3.5 Flash", provider: "antigravity" },
+    { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", provider: "antigravity" },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash (API)", provider: "gemini_api" },
+    { id: "gpt-4o-mini", label: "GPT-4o mini (OpenAI 兼容)", provider: "openai_compat" },
+    { id: "gpt-4o", label: "GPT-4o (OpenAI 兼容)", provider: "openai_compat" },
+    { id: "deepseek-chat", label: "DeepSeek Chat (OpenAI 兼容)", provider: "openai_compat" },
+  ],
+  deep: [
+    { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", provider: "antigravity" },
+    { id: "gemini-3.5-flash", label: "Gemini 3.5 Flash", provider: "antigravity" },
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (API)", provider: "gemini_api" },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash (API)", provider: "gemini_api" },
+    { id: "gpt-4o", label: "GPT-4o (OpenAI 兼容)", provider: "openai_compat" },
+    { id: "deepseek-reasoner", label: "DeepSeek Reasoner (OpenAI 兼容)", provider: "openai_compat" },
+    { id: "deepseek-chat", label: "DeepSeek Chat (OpenAI 兼容)", provider: "openai_compat" },
+  ],
+  tts: [
+    { id: "gemini-3.8-flash-tts", label: "Gemini 3.8 Flash TTS", provider: "gemini_api" },
+    { id: "gemini-2.5-flash-preview-tts", label: "Gemini 2.5 Flash TTS", provider: "gemini_api" },
+    { id: "edge-tts", label: "Edge TTS（免费兜底）", provider: "edge_tts" },
+  ],
+  transcribe: [
+    { id: "gemini-3.5-transcribe", label: "Gemini 3.5 Transcribe", provider: "gemini_api" },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash 语音", provider: "gemini_api" },
+    { id: "whisper-1", label: "Whisper-1 (OpenAI 兼容)", provider: "openai_compat" },
+  ],
+};
+
+const BYOK_MODEL_PRESETS: Record<Exclude<AiProviderKind, "none">, ModelOptionItem[]> = {
+  gemini: [
+    { id: "gemini-2.5-flash", label: "gemini-2.5-flash（默认推荐）" },
+    { id: "gemini-2.5-pro", label: "gemini-2.5-pro" },
+    { id: "gemini-3.5-flash", label: "gemini-3.5-flash" },
+    { id: "gemini-4-hydrogen", label: "gemini-4-hydrogen" },
+  ],
+  openai: [
+    { id: "gpt-4o-mini", label: "gpt-4o-mini（默认推荐）" },
+    { id: "gpt-4o", label: "gpt-4o" },
+    { id: "deepseek-chat", label: "deepseek-chat" },
+    { id: "deepseek-reasoner", label: "deepseek-reasoner" },
+  ],
+};
+
 const MODEL_ROUTE_SLOTS: Array<{
   slot: string;
   label: string;
@@ -186,12 +249,11 @@ export function SettingsConsole({
     tts: "gemini_api",
     transcribe: "gemini_api",
   });
-  const [discoveredModels, setDiscoveredModels] = useState<string[]>([
-    "gemini-3.5-flash",
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash-tts",
-    "gemini-3.5-transcribe",
-  ]);
+  const [discoveredCatalog, setDiscoveredCatalog] = useState<
+    Record<string, ModelOptionItem[]>
+  >(DEFAULT_SLOT_MODEL_CATALOG);
+  const [customSlotMode, setCustomSlotMode] = useState<Record<string, boolean>>({});
+  const [customByokModelMode, setCustomByokModelMode] = useState<boolean>(false);
   const [workerOpenAiBaseUrl, setWorkerOpenAiBaseUrl] = useState("");
   const [approveOpenAiBaseUrl, setApproveOpenAiBaseUrl] = useState(false);
   const [isSavingRoutes, setIsSavingRoutes] = useState(false);
@@ -257,17 +319,42 @@ export function SettingsConsole({
         }
       }
       if (modRes.status === "fulfilled" && modRes.value) {
-        const ids: string[] = [];
+        const nextCatalog: Record<string, ModelOptionItem[]> = {
+          fast: [...DEFAULT_SLOT_MODEL_CATALOG.fast],
+          batch: [...DEFAULT_SLOT_MODEL_CATALOG.batch],
+          deep: [...DEFAULT_SLOT_MODEL_CATALOG.deep],
+          tts: [...DEFAULT_SLOT_MODEL_CATALOG.tts],
+          transcribe: [...DEFAULT_SLOT_MODEL_CATALOG.transcribe],
+        };
+        const appendUnique = (slot: string, item: ModelOptionItem) => {
+          const list = nextCatalog[slot];
+          if (!list) return;
+          if (!list.some((existing) => existing.id === item.id)) {
+            list.push(item);
+          }
+        };
         const providers = modRes.value.providers as
-          | Record<string, Array<{ id?: string }>>
+          | Record<
+              string,
+              Array<{ id?: string; label?: string; slots?: string[] }>
+            >
           | undefined;
         if (providers && typeof providers === "object") {
-          for (const entries of Object.values(providers)) {
-            if (Array.isArray(entries)) {
-              for (const entry of entries) {
-                if (typeof entry?.id === "string" && entry.id.trim()) {
-                  ids.push(entry.id.trim());
-                }
+          for (const [providerKey, entries] of Object.entries(providers)) {
+            if (!Array.isArray(entries)) continue;
+            for (const entry of entries) {
+              const id = typeof entry?.id === "string" ? entry.id.trim() : "";
+              if (!id) continue;
+              const label =
+                typeof entry?.label === "string" && entry.label.trim()
+                  ? entry.label.trim()
+                  : id;
+              const slots =
+                Array.isArray(entry?.slots) && entry.slots.length > 0
+                  ? entry.slots
+                  : ["fast", "batch", "deep"];
+              for (const s of slots) {
+                appendUnique(s, { id, label, provider: providerKey });
               }
             }
           }
@@ -275,12 +362,15 @@ export function SettingsConsole({
         const custom = modRes.value.custom_models;
         if (Array.isArray(custom)) {
           for (const m of custom) {
-            if (typeof m === "string" && m.trim()) ids.push(m.trim());
+            if (typeof m === "string" && m.trim()) {
+              const id = m.trim();
+              for (const s of ["fast", "batch", "deep", "tts", "transcribe"]) {
+                appendUnique(s, { id, label: `${id}（自定义）` });
+              }
+            }
           }
         }
-        if (ids.length > 0) {
-          setDiscoveredModels(Array.from(new Set(ids)));
-        }
+        setDiscoveredCatalog(nextCatalog);
       }
       if (statusRes.status === "fulfilled" && statusRes.value) {
         setWorkerStatus(statusRes.value);
@@ -898,42 +988,90 @@ export function SettingsConsole({
                 </span>
               </div>
 
-              {/* 5 Purpose Slots (freely editable via discovered list or custom model ID) */}
+              {/* 5 Purpose Slots (native mobile-friendly select + custom model ID input) */}
               <div className="space-y-1.5">
-                <datalist id="yudu-discovered-models">
-                  {discoveredModels.map((m) => (
-                    <option key={m} value={m} />
-                  ))}
-                </datalist>
-                {MODEL_ROUTE_SLOTS.map((item) => (
-                  <div
-                    key={item.slot}
-                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px]"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-[var(--text-primary)] truncate">
-                        {item.label}
+                {MODEL_ROUTE_SLOTS.map((item) => {
+                  const options =
+                    discoveredCatalog[item.slot] ??
+                    DEFAULT_SLOT_MODEL_CATALOG[item.slot] ??
+                    [];
+                  const currentVal = slotModels[item.slot] ?? item.defaultModel;
+                  const inPresetList = options.some((opt) => opt.id === currentVal);
+                  const isCustom = Boolean(customSlotMode[item.slot]) || !inPresetList;
+                  return (
+                    <div
+                      key={item.slot}
+                      className="px-2.5 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px] space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-medium text-[var(--text-primary)] truncate">
+                            {item.label}
+                          </div>
+                          <div className="text-[10px] text-[var(--text-tertiary)]">
+                            {item.note}
+                          </div>
+                        </div>
+                        <select
+                          aria-label={`${item.label}模型`}
+                          data-testid={`ai-slot-input-${item.slot}`}
+                          value={isCustom ? CUSTOM_MODEL_SENTINEL : currentVal}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === CUSTOM_MODEL_SENTINEL) {
+                              setCustomSlotMode((prev) => ({
+                                ...prev,
+                                [item.slot]: true,
+                              }));
+                              return;
+                            }
+                            setCustomSlotMode((prev) => ({
+                              ...prev,
+                              [item.slot]: false,
+                            }));
+                            setSlotModels((prev) => ({
+                              ...prev,
+                              [item.slot]: val,
+                            }));
+                            const matched = options.find((opt) => opt.id === val);
+                            if (matched?.provider) {
+                              setSlotProviders((prev) => ({
+                                ...prev,
+                                [item.slot]: matched.provider!,
+                              }));
+                            }
+                          }}
+                          className="w-[162px] shrink-0 font-mono text-[10px] px-2 py-1.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                        >
+                          {options.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                          <option value={CUSTOM_MODEL_SENTINEL}>
+                            自定义模型 ID...
+                          </option>
+                        </select>
                       </div>
-                      <div className="text-[10px] text-[var(--text-tertiary)]">
-                        {item.note}
-                      </div>
+                      {isCustom && (
+                        <input
+                          type="text"
+                          aria-label={`${item.label}自定义模型 ID`}
+                          data-testid={`ai-slot-custom-input-${item.slot}`}
+                          value={currentVal}
+                          onChange={(e) =>
+                            setSlotModels((prev) => ({
+                              ...prev,
+                              [item.slot]: e.target.value,
+                            }))
+                          }
+                          placeholder="输入任意自定义模型 ID"
+                          className="w-full font-mono text-[10px] px-2 py-1 rounded-md bg-[var(--bg-canvas)] border border-[var(--accent-border)] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                        />
+                      )}
                     </div>
-                    <input
-                      type="text"
-                      list="yudu-discovered-models"
-                      aria-label={`${item.label}模型`}
-                      data-testid={`ai-slot-input-${item.slot}`}
-                      value={slotModels[item.slot] ?? item.defaultModel}
-                      onChange={(e) =>
-                        setSlotModels((prev) => ({
-                          ...prev,
-                          [item.slot]: e.target.value,
-                        }))
-                      }
-                      className="w-[152px] shrink-0 font-mono text-[10px] px-2 py-1 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    />
-                  </div>
-                ))}
+                  );
+                })}
 
                 {workerConfigured && !isOfflineSimulated && (
                   <div className="pt-1 space-y-2">
@@ -978,6 +1116,12 @@ export function SettingsConsole({
                       </button>
                     </div>
                   </div>
+                )}
+
+                {(!workerConfigured || isOfflineSimulated) && (
+                  <p className="text-[10px] leading-relaxed text-[var(--text-tertiary)] pt-0.5">
+                    以上 5 个槽位用于个人计算节点后台调度；手机独立直连 AI 请在下方「连接与 AI 设置」选择模型。
+                  </p>
                 )}
               </div>
 
@@ -1067,9 +1211,22 @@ export function SettingsConsole({
                       <select
                         aria-label="AI 解析引擎"
                         value={draftAiProvider}
-                        onChange={(e) =>
-                          setDraftAiProvider(e.target.value as AiProviderKind)
-                        }
+                        onChange={(e) => {
+                          const nextProvider = e.target.value as AiProviderKind;
+                          setDraftAiProvider(nextProvider);
+                          setCustomByokModelMode(false);
+                          if (nextProvider === "none") {
+                            setDraftAiModel("");
+                          } else {
+                            const nextPresets = BYOK_MODEL_PRESETS[nextProvider];
+                            if (
+                              draftAiModel.trim() &&
+                              !nextPresets.some((p) => p.id === draftAiModel.trim())
+                            ) {
+                              setDraftAiModel(nextPresets[0]?.id ?? "");
+                            }
+                          }
+                        }}
                         className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                       >
                         <option value="none">不使用（优先走个人节点或离线）</option>
@@ -1099,18 +1256,66 @@ export function SettingsConsole({
                             }
                             className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
                           />
-                          <input
-                            type="text"
-                            aria-label="AI 模型名称"
-                            value={draftAiModel}
-                            onChange={(e) => setDraftAiModel(e.target.value)}
-                            placeholder={
-                              draftAiProvider === "gemini"
-                                ? "模型（可选，默认 gemini-3.5-flash）"
-                                : "模型（可选，如 deepseek-chat / gpt-4o-mini）"
-                            }
-                            className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
-                          />
+                          {(() => {
+                            const presets =
+                              BYOK_MODEL_PRESETS[
+                                draftAiProvider as Exclude<AiProviderKind, "none">
+                              ] ?? [];
+                            const trimmedDraft = draftAiModel.trim();
+                            const matchesPreset =
+                              !trimmedDraft ||
+                              presets.some((p) => p.id === trimmedDraft);
+                            const showCustomByok =
+                              customByokModelMode || !matchesPreset;
+                            const selectVal = showCustomByok
+                              ? CUSTOM_MODEL_SENTINEL
+                              : trimmedDraft || presets[0]?.id || "";
+                            return (
+                              <div className="space-y-1.5">
+                                <select
+                                  aria-label="AI 模型选择"
+                                  data-testid="byok-model-select"
+                                  value={selectVal}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val === CUSTOM_MODEL_SENTINEL) {
+                                      setCustomByokModelMode(true);
+                                      return;
+                                    }
+                                    setCustomByokModelMode(false);
+                                    setDraftAiModel(val);
+                                  }}
+                                  className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                                >
+                                  {presets.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.label}
+                                    </option>
+                                  ))}
+                                  <option value={CUSTOM_MODEL_SENTINEL}>
+                                    自定义模型 ID...
+                                  </option>
+                                </select>
+                                {showCustomByok && (
+                                  <input
+                                    type="text"
+                                    aria-label="AI 模型名称"
+                                    data-testid="byok-model-custom-input"
+                                    value={draftAiModel}
+                                    onChange={(e) =>
+                                      setDraftAiModel(e.target.value)
+                                    }
+                                    placeholder={
+                                      draftAiProvider === "gemini"
+                                        ? "输入自定义 Gemini 模型 ID（如 gemini-2.5-flash）"
+                                        : "输入自定义模型 ID（如 deepseek-chat / gpt-4o-mini）"
+                                    }
+                                    className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--accent-border)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
+                                  />
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       )}
                     </div>

@@ -734,6 +734,18 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
     const providerSelect = screen.getByLabelText("AI 解析引擎");
     fireEvent.change(providerSelect, { target: { value: "gemini" } });
 
+    const byokModelSelect = screen.getByTestId("byok-model-select");
+    expect(byokModelSelect.tagName).toBe("SELECT");
+    expect(byokModelSelect.querySelectorAll("option").length).toBeGreaterThan(2);
+    fireEvent.change(byokModelSelect, { target: { value: "gemini-2.5-pro" } });
+
+    // Verify 5-slot model route uses native <select> with multiple models + custom option
+    const fastSlotSelect = screen.getByTestId("ai-slot-input-fast");
+    expect(fastSlotSelect.tagName).toBe("SELECT");
+    expect(fastSlotSelect.querySelectorAll("option").length).toBeGreaterThan(4);
+    fireEvent.change(fastSlotSelect, { target: { value: "__custom__" } });
+    expect(screen.getByTestId("ai-slot-custom-input-fast")).toBeInTheDocument();
+
     const keyInput = screen.getByLabelText("AI 密钥");
     fireEvent.change(keyInput, { target: { value: "test-local-key-123" } });
 
@@ -745,6 +757,7 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
     expect(saved.workerUrl).toBe("https://worker.example.com");
     expect(saved.aiProvider).toBe("gemini");
     expect(saved.aiApiKey).toBe("test-local-key-123");
+    expect(saved.aiModel).toBe("gemini-2.5-pro");
 
     // Test Worker connection against mocked /health response
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
