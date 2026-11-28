@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Cloud,
   CloudOff,
+  Copy,
   Cpu,
   Laptop,
+  Play,
   Radio,
   RefreshCw,
   Server,
@@ -14,6 +17,8 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
+import type { WorkerStatusResponse } from "@polyglot-intel/contracts";
+import * as api from "@/lib/api";
 import {
   testWorkerConnection,
   useAppSettings,
@@ -166,6 +171,34 @@ export function SettingsConsole({
     useState<WorkerConnectionTestResult | null>(null);
   const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
 
+  // M5 Live Worker AI Routing, Nodes, Jobs & Private Podcast RSS state
+  const [slotModels, setSlotModels] = useState<Record<string, string>>({
+    fast: "gemini-3.5-flash",
+    batch: "gemini-3.5-flash",
+    deep: "gemini-4-hydrogen",
+    tts: "gemini-3.8-flash-tts",
+    transcribe: "gemini-3.5-transcribe",
+  });
+  const [discoveredModels, setDiscoveredModels] = useState<string[]>([
+    "gemini-3.5-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash-tts",
+    "gemini-3.5-transcribe",
+  ]);
+  const [workerOpenAiBaseUrl, setWorkerOpenAiBaseUrl] = useState("");
+  const [approveOpenAiBaseUrl, setApproveOpenAiBaseUrl] = useState(false);
+  const [isSavingRoutes, setIsSavingRoutes] = useState(false);
+  const [routeSaveFeedback, setRouteSaveFeedback] = useState<string | null>(null);
+  const [workerStatus, setWorkerStatus] = useState<WorkerStatusResponse | null>(null);
+  const [dailyJobMessage, setDailyJobMessage] = useState<string | null>(null);
+  const [isTriggeringDaily, setIsTriggeringDaily] = useState(false);
+  const [podcastInfo, setPodcastInfo] = useState<{
+    feed_url: string;
+    token_preview: string;
+  } | null>(null);
+  const [podcastCopied, setPodcastCopied] = useState(false);
+  const [isRotatingPodcast, setIsRotatingPodcast] = useState(false);
+
   const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -175,6 +208,72 @@ export function SettingsConsole({
     setDraftAiApiKey(appSettings.aiApiKey);
     setDraftAiModel(appSettings.aiModel);
   }, [appSettings]);
+
+  // Fetch live Worker AI config, discovered models, node status & podcast URL ONLY when open & connected
+  useEffect(() => {
+    if (!open || !workerConfigured || isOfflineSimulated) return;
+    let cancelled = false;
+
+    void Promise.allSettled([
+      api.fetchWorkerAiConfig(),
+      api.fetchWorkerModels(),
+      api.fetchWorkerStatus(),
+      api.fetchWorkerPodcastUrl(),
+    ]).then(([cfgRes, modRes, statusRes, podRes]) => {
+      if (cancelled) return;
+      if (cfgRes.status === "fulfilled" && cfgRes.value) {
+        const routes = cfgRes.value.routes as
+          | Record<string, { model?: string }>
+          | undefined;
+        if (routes && typeof routes === "object") {
+          setSlotModels((prev) => {
+            const next = { ...prev };
+            for (const slot of ["fast", "batch", "deep", "tts", "transcribe"]) {
+              const m = routes[slot]?.model;
+              if (typeof m === "string" && m.trim()) next[slot] = m.trim();
+            }
+            return next;
+          });
+        }
+        const openai = cfgRes.value.openai_compat as
+          | { base_url?: string }
+          | undefined;
+        if (openai?.base_url) {
+          setWorkerOpenAiBaseUrl(openai.base_url);
+        }
+      }
+      if (modRes.status === "fulfilled" && modRes.value) {
+        const raw = modRes.value.models;
+        if (Array.isArray(raw)) {
+          const ids = raw
+            .map((item) =>
+              typeof item === "string"
+                ? item
+                : typeof (item as { id?: unknown })?.id === "string"
+                ? ((item as { id: string }).id)
+                : ""
+            )
+            .filter(Boolean);
+          if (ids.length > 0) {
+            setDiscoveredModels(Array.from(new Set(ids)));
+          }
+        }
+      }
+      if (statusRes.status === "fulfilled" && statusRes.value) {
+        setWorkerStatus(statusRes.value);
+      }
+      if (podRes.status === "fulfilled" && podRes.value?.feed_url) {
+        setPodcastInfo({
+          feed_url: podRes.value.feed_url,
+          token_preview: podRes.value.token_preview,
+        });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, workerConfigured, isOfflineSimulated]);
 
   useEffect(() => {
     if (!open) return;
@@ -290,6 +389,84 @@ export function SettingsConsole({
       setWorkerTestResult(result);
     } finally {
       setIsTestingWorker(false);
+    }
+  };
+
+  const handleSaveWorkerAiRoutes = async () => {
+    if (!workerConfigured || isOfflineSimulated) {
+      setRouteSaveFeedback("请先连接个人计算节点后再写入云端路由。");
+      return;
+    }
+    setIsSavingRoutes(true);
+    setRouteSaveFeedback(null);
+    try {
+      const payload: Record<string, unknown> = {
+        routes: Object.fromEntries(
+          Object.entries(slotModels).map(([slot, model]) => [
+            slot,
+            { model: model.trim() },
+          ])
+        ),
+      };
+      if (workerOpenAiBaseUrl.trim()) {
+        payload.openai_base_url = workerOpenAiBaseUrl.trim();
+        payload.approve_openai_base_url = approveOpenAiBaseUrl;
+      }
+      await api.updateWorkerAiConfig(payload);
+      setRouteSaveFeedback("5 个模型路由槽位已更新到个人计算节点");
+    } catch (err) {
+      setRouteSaveFeedback(
+        err instanceof Error ? err.message : "保存模型路由失败"
+      );
+    } finally {
+      setIsSavingRoutes(false);
+    }
+  };
+
+  const handleTriggerDailyPipeline = async () => {
+    if (!workerConfigured || isOfflineSimulated) return;
+    setIsTriggeringDaily(true);
+    setDailyJobMessage(null);
+    try {
+      const accepted = await api.triggerDailyPipeline();
+      setDailyJobMessage(
+        accepted.already_running
+          ? `今日采集已在运行中 (${accepted.job_id.slice(0, 8)})`
+          : `已启动今日采集任务 (${accepted.job_id.slice(0, 8)})`
+      );
+      const refreshed = await api.fetchWorkerStatus().catch(() => null);
+      if (refreshed) setWorkerStatus(refreshed);
+    } catch (err) {
+      setDailyJobMessage(
+        err instanceof Error ? err.message : "触发今日采集失败"
+      );
+    } finally {
+      setIsTriggeringDaily(false);
+    }
+  };
+
+  const handleCopyPodcastUrl = async () => {
+    if (!podcastInfo?.feed_url) return;
+    try {
+      await navigator.clipboard?.writeText(podcastInfo.feed_url);
+      setPodcastCopied(true);
+      setTimeout(() => setPodcastCopied(false), 2000);
+    } catch {
+      setPodcastCopied(false);
+    }
+  };
+
+  const handleRotatePodcastToken = async () => {
+    if (!workerConfigured || isOfflineSimulated) return;
+    setIsRotatingPodcast(true);
+    try {
+      const res = await api.rotateWorkerPodcastToken();
+      setPodcastInfo({
+        feed_url: res.feed_url,
+        token_preview: res.token_preview,
+      });
+    } finally {
+      setIsRotatingPodcast(false);
     }
   };
 
@@ -619,8 +796,8 @@ export function SettingsConsole({
                 </p>
               )}
 
-              {/* Private Podcast RSS Info Card */}
-              <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1">
+              {/* Private Podcast RSS Info & Live Token Controls */}
+              <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="font-medium text-[var(--text-secondary)]">
                     私有播客 RSS（近 72h 音频）
@@ -629,10 +806,48 @@ export function SettingsConsole({
                     独立公开桶隔离
                   </span>
                 </div>
-                <p className="text-[11px] leading-relaxed text-[var(--text-tertiary)]">
-                  连接个人计算节点后可一键复制或轮换专属订阅链接，支持 Apple
-                  Podcasts / Pocket Casts 通勤订阅。
-                </p>
+                {podcastInfo ? (
+                  <div className="space-y-1.5">
+                    <div
+                      data-testid="podcast-feed-url"
+                      className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-1.5 font-mono text-[10px] text-[var(--text-secondary)] truncate"
+                    >
+                      {podcastInfo.feed_url}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="copy-podcast-url-btn"
+                        onClick={() => void handleCopyPodcastUrl()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium cursor-pointer"
+                      >
+                        {podcastCopied ? (
+                          <Check className="w-3 h-3" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{podcastCopied ? "已复制" : "复制订阅链接"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="rotate-podcast-token-btn"
+                        disabled={isRotatingPodcast}
+                        onClick={() => void handleRotatePodcastToken()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${isRotatingPodcast ? "animate-spin" : ""}`}
+                        />
+                        <span>轮换私有令牌</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[11px] leading-relaxed text-[var(--text-tertiary)]">
+                    连接个人计算节点后可一键复制或轮换专属订阅链接，支持 Apple
+                    Podcasts / Pocket Casts 通勤订阅。
+                  </p>
+                )}
               </div>
             </section>
 
@@ -656,8 +871,13 @@ export function SettingsConsole({
                 </span>
               </div>
 
-              {/* 5 Purpose Slots Summary */}
+              {/* 5 Purpose Slots (freely editable via discovered list or custom model ID) */}
               <div className="space-y-1.5">
+                <datalist id="yudu-discovered-models">
+                  {discoveredModels.map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
                 {MODEL_ROUTE_SLOTS.map((item) => (
                   <div
                     key={item.slot}
@@ -671,11 +891,67 @@ export function SettingsConsole({
                         {item.note}
                       </div>
                     </div>
-                    <span className="shrink-0 font-mono text-[10px] px-2 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
-                      {item.defaultModel}
-                    </span>
+                    <input
+                      type="text"
+                      list="yudu-discovered-models"
+                      aria-label={`${item.label}模型`}
+                      data-testid={`ai-slot-input-${item.slot}`}
+                      value={slotModels[item.slot] ?? item.defaultModel}
+                      onChange={(e) =>
+                        setSlotModels((prev) => ({
+                          ...prev,
+                          [item.slot]: e.target.value,
+                        }))
+                      }
+                      className="w-[152px] shrink-0 font-mono text-[10px] px-2 py-1 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
                   </div>
                 ))}
+
+                {workerConfigured && !isOfflineSimulated && (
+                  <div className="pt-1 space-y-2">
+                    <input
+                      type="url"
+                      aria-label="节点 OpenAI 兼容地址"
+                      value={workerOpenAiBaseUrl}
+                      onChange={(e) => setWorkerOpenAiBaseUrl(e.target.value)}
+                      placeholder="可选：节点级 OpenAI 兼容 base_url"
+                      className="w-full rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    {workerOpenAiBaseUrl.trim() && (
+                      <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={approveOpenAiBaseUrl}
+                          onChange={(e) =>
+                            setApproveOpenAiBaseUrl(e.target.checked)
+                          }
+                        />
+                        <span>我确认将此接口加入本机可信地址白名单</span>
+                      </label>
+                    )}
+                    <div className="flex items-center justify-between gap-2">
+                      {routeSaveFeedback ? (
+                        <span className="text-[11px] text-[var(--accent)] truncate">
+                          {routeSaveFeedback}
+                        </span>
+                      ) : (
+                        <span className="text-[10px] text-[var(--text-tertiary)]">
+                          支持选择已发现模型或手填任意模型 ID
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="save-worker-routes-btn"
+                        disabled={isSavingRoutes}
+                        onClick={() => void handleSaveWorkerAiRoutes()}
+                        className="shrink-0 px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        {isSavingRoutes ? "保存中..." : "应用 5 槽位"}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Collapsible Connection & Local Fallback AI Settings (preserves contract!) */}
@@ -852,46 +1128,112 @@ export function SettingsConsole({
               </div>
 
               <div className="space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Server className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-                    <div className="min-w-0">
-                      <div className="font-medium text-[var(--text-primary)] truncate">
-                        Mac mini 主节点
+                {workerStatus?.nodes && workerStatus.nodes.length > 0 ? (
+                  workerStatus.nodes.map((node) => (
+                    <div
+                      key={node.node_id}
+                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Laptop className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                        <div className="min-w-0">
+                          <div className="font-medium text-[var(--text-primary)] truncate">
+                            {node.display_name}
+                          </div>
+                          <div className="text-[10px] text-[var(--text-tertiary)]">
+                            优先级 {node.priority} · {node.node_id}
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-[10px] text-[var(--text-tertiary)]">
-                        优先级 10 · 7×24 常驻
-                      </div>
+                      <span
+                        className={`shrink-0 text-[10px] px-2 py-0.5 rounded-full ${
+                          node.status === "online" || node.status === "busy"
+                            ? "bg-[var(--success-soft)] text-[var(--success)]"
+                            : "bg-[var(--bg-subtle)] text-[var(--text-tertiary)]"
+                        }`}
+                      >
+                        {node.status === "online"
+                          ? "在线"
+                          : node.status === "busy"
+                          ? "运行中"
+                          : "离线"}
+                      </span>
                     </div>
-                  </div>
-                  <span className="shrink-0 text-[10px] px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-tertiary)]">
-                    待接入
-                  </span>
-                </div>
+                  ))
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Server className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
+                        <div className="min-w-0">
+                          <div className="font-medium text-[var(--text-primary)] truncate">
+                            Mac mini 主节点
+                          </div>
+                          <div className="text-[10px] text-[var(--text-tertiary)]">
+                            优先级 10 · 7×24 常驻
+                          </div>
+                        </div>
+                      </div>
+                      <span className="shrink-0 text-[10px] px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-tertiary)]">
+                        待接入
+                      </span>
+                    </div>
 
-                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Laptop className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
-                    <div className="min-w-0">
-                      <div className="font-medium text-[var(--text-primary)] truncate">
-                        Windows 笔记本节点
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Laptop className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                        <div className="min-w-0">
+                          <div className="font-medium text-[var(--text-primary)] truncate">
+                            Windows 笔记本节点
+                          </div>
+                          <div className="text-[10px] text-[var(--text-tertiary)]">
+                            优先级 20 · 唤醒补跑
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-[10px] text-[var(--text-tertiary)]">
-                        优先级 20 · 唤醒补跑
-                      </div>
+                      <span
+                        className={`shrink-0 text-[10px] px-2 py-0.5 rounded-full ${
+                          workerConfigured
+                            ? "bg-[var(--success-soft)] text-[var(--success)]"
+                            : "bg-[var(--bg-subtle)] text-[var(--text-tertiary)]"
+                        }`}
+                      >
+                        {workerConfigured ? "已配置" : "独立模式"}
+                      </span>
                     </div>
-                  </div>
-                  <span
-                    className={`shrink-0 text-[10px] px-2 py-0.5 rounded-full ${
-                      workerConfigured
-                        ? "bg-[var(--success-soft)] text-[var(--success)]"
-                        : "bg-[var(--bg-subtle)] text-[var(--text-tertiary)]"
-                    }`}
-                  >
-                    {workerConfigured ? "已配置" : "独立模式"}
-                  </span>
-                </div>
+                  </>
+                )}
               </div>
+
+              {workerConfigured && !isOfflineSimulated && (
+                <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-[var(--text-secondary)]">
+                      活跃任务：{workerStatus?.active_jobs?.length ?? 0} 个
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="trigger-daily-pipeline-btn"
+                      disabled={isTriggeringDaily}
+                      onClick={() => void handleTriggerDailyPipeline()}
+                      className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-[var(--accent-solid)] hover:bg-[var(--accent-solid-hover)] text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      <Play className="w-3 h-3 fill-current" />
+                      <span>
+                        {isTriggeringDaily ? "启动中..." : "立即运行今日采集"}
+                      </span>
+                    </button>
+                  </div>
+                  {dailyJobMessage && (
+                    <p
+                      data-testid="daily-job-feedback"
+                      className="text-[11px] text-[var(--accent)] bg-[var(--accent-soft)] rounded-lg px-2.5 py-1"
+                    >
+                      {dailyJobMessage}
+                    </p>
+                  )}
+                </div>
+              )}
 
               <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5 text-[11px] text-[var(--text-secondary)]">
                 <div className="flex items-center justify-between">

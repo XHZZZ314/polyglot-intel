@@ -4,6 +4,7 @@ import {
   type CoreLang,
   type DossierPurifyRequest,
   type DossierRow,
+  type ErrorCategoryTag,
   type FsrsRating,
   type LexicalLedgerRow,
   type OutboxEvent,
@@ -373,6 +374,70 @@ export function createStudySlice(
       }
     },
 
+    recordSelfInfer: async (
+      lang: CoreLang,
+      lemma: string,
+      isCorrect: boolean
+    ) => {
+      const nowIso = new Date().toISOString();
+      const rating: FsrsRating = isCorrect ? 3 : 1;
+      let updatedRow: LexicalLedgerRow | null = null;
+
+      set((prev) => {
+        const res = applyOptimisticLexicalUpdate(
+          prev.lexicalLedger,
+          lang,
+          lemma,
+          { rating, isLapse: !isCorrect }
+        );
+        updatedRow = res.updatedRow;
+        const nextBundles = updateBundleTargetsForLemma(
+          prev.bundlesById,
+          lang,
+          lemma,
+          res.newTier
+        );
+        return {
+          lexicalLedger: res.nextLedger,
+          bundlesById: nextBundles,
+          activeBundle: prev.activeArticleId
+            ? nextBundles[prev.activeArticleId] ?? null
+            : null,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            lexicalLedger: res.nextLedger,
+          }),
+        };
+      });
+
+      await ctx.enqueueFsrsEvent({
+        event_id: makeUuid(),
+        kind: isCorrect ? "self_infer_correct" : "self_infer_wrong",
+        lang,
+        lemma,
+        rating,
+        is_correct: isCorrect,
+        created_at: nowIso,
+      });
+      await ctx.persistCurrentState();
+      if (updatedRow && !get().isOfflineSimulated) {
+        void upsertLexicalRowToSupabase(updatedRow, USER_ID);
+      }
+    },
+
+    recordPreTeachSeen: async (lang: CoreLang, lemma: string) => {
+      const nowIso = new Date().toISOString();
+      await ctx.enqueueFsrsEvent({
+        event_id: makeUuid(),
+        kind: "pre_teach_seen",
+        lang,
+        lemma,
+        same_day_pre_taught: true,
+        created_at: nowIso,
+      });
+      await ctx.persistCurrentState();
+    },
+
     slashMastered: async (lang: CoreLang, lemma: string) => {
       const nowIso = new Date().toISOString();
       let updatedRow: LexicalLedgerRow | null = null;
@@ -421,7 +486,8 @@ export function createStudySlice(
     reviewLexicalCard: async (
       lang: CoreLang,
       lemma: string,
-      rating: FsrsRating
+      rating: FsrsRating,
+      opts?: { errorCategoryTag?: ErrorCategoryTag | null }
     ) => {
       const nowIso = new Date().toISOString();
       let updatedRow: LexicalLedgerRow | null = null;
@@ -433,7 +499,14 @@ export function createStudySlice(
           lemma,
           { rating, isLapse: rating === 1 }
         );
-        updatedRow = res.updatedRow;
+        updatedRow = opts?.errorCategoryTag
+          ? { ...res.updatedRow, error_category_tag: opts.errorCategoryTag }
+          : res.updatedRow;
+        const nextLedger = opts?.errorCategoryTag
+          ? res.nextLedger.map((r) =>
+              r.id === updatedRow!.id ? updatedRow! : r
+            )
+          : res.nextLedger;
         const nextBundles = updateBundleTargetsForLemma(
           prev.bundlesById,
           lang,
@@ -441,14 +514,14 @@ export function createStudySlice(
           res.newTier
         );
         return {
-          lexicalLedger: res.nextLedger,
+          lexicalLedger: nextLedger,
           bundlesById: nextBundles,
           activeBundle: prev.activeArticleId
             ? nextBundles[prev.activeArticleId] ?? null
             : null,
           dashboardMetrics: buildDynamicMetricsFromSlice({
             ...prev,
-            lexicalLedger: res.nextLedger,
+            lexicalLedger: nextLedger,
           }),
         };
       });
@@ -459,6 +532,7 @@ export function createStudySlice(
         lang,
         lemma,
         rating,
+        error_category_tag: opts?.errorCategoryTag ?? null,
         created_at: nowIso,
       });
       await ctx.persistCurrentState();
@@ -705,6 +779,31 @@ export function createStudySlice(
 
       const telemetry = await getStorageTelemetry();
       set({ storageTelemetry: telemetry });
+      await ctx.persistCurrentState();
+    },
+
+    retryFlag: async (flagId: string) => {
+      set((prev) => ({
+        commuteFlags: prev.commuteFlags.map((f) =>
+          f.id === flagId
+            ? { ...f, inbox_status: "pending", last_error: null }
+            : f
+        ),
+      }));
+      if (!get().isOfflineSimulated) {
+        if (isWorkerReachableConfigured()) {
+          await api
+            .updateCommuteFlagStatus(flagId, "pending", USER_ID)
+            .catch(() => undefined);
+          void api.runFlagPrewarmer(USER_ID).catch(() => undefined);
+        } else {
+          await updateCommuteFlagStatusInSupabase(
+            flagId,
+            "pending",
+            USER_ID
+          ).catch(() => undefined);
+        }
+      }
       await ctx.persistCurrentState();
     },
 

@@ -500,6 +500,84 @@ export const SEED_BUNDLES_BY_ID: Record<string, StudyBundle> = {
       r2Key: `users/${DEFAULT_USER_ID}/bundles/${SEED_ARTICLE_FINANCE_ID}/narration.opus`,
       durationSec: 196,
     },
+    aiMeta: {
+      provider: "gemini",
+      model: "gemini-3.5-flash",
+      purpose: "batch",
+      latencyMs: 1420,
+      isFallback: false,
+      fallbackReason: null,
+    },
+    coverageSummary: {
+      estimatedCoveragePct: 95.4,
+      coverageIsEstimated: true,
+      explicitSampleSize: 12,
+      difficultyBand: "i_plus_1",
+      unknownTokenCount: 14,
+      totalContentTokens: 304,
+    },
+    continuityDiff: {
+      previousArticleId: SEED_ARTICLE_DIGEST_ID,
+      previousTitle: "每日晨读：美债波动如何传导至东京与欧洲市场",
+      eventClusterId: "cluster-ust-liquidity-01",
+      whatChangedZh: "相比早间速览，本文进一步拆解了一级交易商季末资产负债表约束如何放大美债拍卖尾差。",
+      isSameEvent: true,
+    },
+    preReadingPrimer: {
+      schemaContextZh:
+        "美债收益率突然走高未必代表通胀失控，季末监管考核与隔夜回购资金趋紧常常是背后的结构性推手。",
+      predictionQuestion:
+        "为什么大型银行宁可要求更深的价格折让，也不愿在季末多接一级拍卖的国债库存？",
+      preTeachBlockers: [
+        {
+          lemma: "tail",
+          zhGloss: "（国债拍卖）尾部利差",
+          whyBlockerZh: "全文主线的触发词：指最高中标利率高于发行前市场预期的幅度。",
+          exampleL2: "The auction cleared with a wider tail than dealers anticipated.",
+          pronunciationHint: "/teɪl/",
+        },
+        {
+          lemma: "repo",
+          zhGloss: "隔夜回购融资",
+          whyBlockerZh: "机构用国债作抵押借入短期现金的核心通道，决定杠杆资金成本。",
+          exampleL2: "Overnight repo funding tightened into quarter-end.",
+          pronunciationHint: "/ˈriːpoʊ/",
+        },
+      ],
+      primerAudioKey: null,
+      primerDurationSec: 38,
+      primerTranscriptZh:
+        "欢迎来到 40 秒读前导听。这篇文章讲的是美债拍卖遇冷背后的市场管道问题。阅读前先记住两个词：tail 在债市指拍卖尾差，repo 指隔夜回购融资。读的时候留意银行在季末为什么收缩仓位。",
+    },
+    postReadingLoop: {
+      comprehensionChecks: [
+        {
+          questionZh: "根据文章分析，此次美债拍卖引发收益率跳升的最直接结构性原因是什么？",
+          options: [
+            "市场通胀预期在午后突然失控",
+            "季末资本考核限制了一级交易商承接新债的能力",
+          ],
+          answerIndex: 1,
+          explanationZh:
+            "文中指出市场隐含通胀指标几乎未动，真正推高收益率的是供给扩容与交易商季末仓位受限之间的错配。",
+        },
+      ],
+      shadowingSentenceIds: ["s1", "s2"],
+      transferPromptZh:
+        "如果下次看到某国长债收益率在季末或缴税日大幅跳升，你会先核对哪两个指标来区分通胀预期与流动性挤压？",
+    },
+    ephemeralGlossary: [
+      {
+        term: "off-the-run",
+        zhGloss: "非活跃老券（较早期发行的国债）",
+        category: "jargon",
+      },
+      {
+        term: "standing repo facility",
+        zhGloss: "美联储常备回购便利工具",
+        category: "proper_noun",
+      },
+    ],
     paragraphs: [
       {
         pid: "p1",
@@ -555,6 +633,10 @@ export const SEED_BUNDLES_BY_ID: Record<string, StudyBundle> = {
               },
             ],
             jaDeMorphology: null,
+            plainL2Paraphrase:
+              "Government bond yields rose quickly because buyers demanded higher rates at the auction than banks expected.",
+            rhetoricRole: "claim",
+            translationStatus: "ready",
           },
           {
             sid: "s3",
@@ -618,6 +700,8 @@ export const SEED_BUNDLES_BY_ID: Record<string, StudyBundle> = {
                 mcqChoices: [],
                 etymologyOrTransfer: "100 个基点等于 1%，利率报道高频词",
                 falseFriendNote: null,
+                triageRole: "SELF_INFER",
+                inferHint: "Context clue: small unit used to measure tiny jumps in ten-year bond yields (100 = 1%).",
               },
             ],
             jaDeMorphology: null,

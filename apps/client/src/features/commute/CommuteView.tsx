@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { BookOpen, FileText, Headphones, Layers } from "lucide-react";
 import { useAppStore, type CommuteSubView } from "@/store/useAppStore";
+import { CommuteBlindMode } from "./CommuteBlindMode";
 import { CommuteHotzone } from "./CommuteHotzone";
 import { FluencyLoopPlayer } from "./FluencyLoopPlayer";
 import { FsrsFastDeck } from "./FsrsFastDeck";
@@ -37,6 +38,7 @@ export function CommuteView({
   const isRecordingMemo = useAppStore((s) => s.isRecordingMemo);
 
   const [audioDockOpen, setAudioDockOpen] = useState(false);
+  const [blindModeOpen, setBlindModeOpen] = useState(false);
 
   const headerRef = useRef<HTMLElement | null>(null);
   const [headerHeight, setHeaderHeight] = useState(
@@ -142,7 +144,10 @@ export function CommuteView({
       {/* Main Content */}
       <main>
         {effectiveView === "feed" && (
-          <MorningPulseFeed onOpenImport={onOpenImport} />
+          <MorningPulseFeed
+            onOpenImport={onOpenImport}
+            onOpenBlindCommute={() => setBlindModeOpen(true)}
+          />
         )}
         {effectiveView === "reader" && (
           <SyntaxXRayReader
@@ -183,7 +188,14 @@ export function CommuteView({
               }
             : undefined
         }
+        onOpenBlindCommute={() => setBlindModeOpen(true)}
         onClose={() => setAudioDockOpen(false)}
+      />
+
+      {/* Full-Screen Oversized Blind Commute Listening Mode */}
+      <CommuteBlindMode
+        open={blindModeOpen}
+        onClose={() => setBlindModeOpen(false)}
       />
     </div>
   );

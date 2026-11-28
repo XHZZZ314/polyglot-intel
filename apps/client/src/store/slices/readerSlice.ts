@@ -606,7 +606,8 @@ export function createReaderSlice(
     translateSentence: async (
       articleId: string,
       paragraphId: string,
-      sentenceId: string
+      sentenceId: string,
+      mode: "fast" | "deep" = "fast"
     ) => {
       const state = get();
       const bundle = state.bundlesById[articleId];
@@ -615,16 +616,39 @@ export function createReaderSlice(
       const sent = para?.sentences.find((s) => s.sid === sentenceId);
       if (!sent) return null;
 
-      if (!isPlaceholderTranslation(sent.zhTranslation)) {
+      if (mode === "fast" && !isPlaceholderTranslation(sent.zhTranslation)) {
         return sent.zhTranslation;
       }
       if (state.isOfflineSimulated) {
         return sent.zhTranslation || null;
       }
 
-      const lang: CoreLang =
-        bundle.lang === "ja" || bundle.lang === "de" ? bundle.lang : "en";
-      const translated = await translateTextOnline(sent.rawText, lang);
+      let translated: string | null = null;
+      let plainParaphrase: string | undefined;
+
+      if (isWorkerReachableConfigured()) {
+        try {
+          const workerRes = await api.postTranslateSentence(articleId, {
+            sentence_id: sentenceId,
+            raw_text: sent.rawText,
+            mode,
+          });
+          if (workerRes.zh_translation?.trim()) {
+            translated = workerRes.zh_translation.trim();
+            if (workerRes.plain_l2_paraphrase?.trim()) {
+              plainParaphrase = workerRes.plain_l2_paraphrase.trim();
+            }
+          }
+        } catch {
+          // Fall through to standalone online translation
+        }
+      }
+
+      if (!translated) {
+        const lang: CoreLang =
+          bundle.lang === "ja" || bundle.lang === "de" ? bundle.lang : "en";
+        translated = await translateTextOnline(sent.rawText, lang);
+      }
       if (!translated) return null;
 
       set((prev) => {
@@ -637,7 +661,16 @@ export function createReaderSlice(
             return {
               ...p,
               sentences: p.sentences.map((s) =>
-                s.sid === sentenceId ? { ...s, zhTranslation: translated } : s
+                s.sid === sentenceId
+                  ? {
+                      ...s,
+                      zhTranslation: translated!,
+                      translationStatus: "ready",
+                      ...(plainParaphrase
+                        ? { plainL2Paraphrase: plainParaphrase }
+                        : {}),
+                    }
+                  : s
               ),
             };
           }),

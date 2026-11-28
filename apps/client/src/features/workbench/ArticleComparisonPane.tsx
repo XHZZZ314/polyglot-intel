@@ -42,6 +42,13 @@ import {
   type TextSegment,
 } from "@/features/commute/sentenceSegmentation";
 import {
+  PostReadConsolidationCard,
+  PreReadWarmupSheet,
+  ReaderLensBar,
+  StruggleLifelinePill,
+  type ReaderLens,
+} from "@/features/reader";
+import {
   DOMAIN_LABELS,
   LANG_LABELS,
   formatDurationLabel,
@@ -95,8 +102,16 @@ export interface ArticleComparisonPaneProps {
   onTranslateSentence?: (
     articleId: string,
     paragraphId: string,
-    sentenceId: string
+    sentenceId: string,
+    mode?: "fast" | "deep"
   ) => Promise<string | null>;
+  onRecordSelfInfer?: (
+    coreLang: CoreLang,
+    lemma: string,
+    isCorrect: boolean
+  ) => void | Promise<void>;
+  activeLens?: ReaderLens;
+  onChangeLens?: (lens: ReaderLens) => void;
   showBilingual?: boolean;
   showSyntaxGlobal?: boolean;
   showPdfView?: boolean;
@@ -350,6 +365,9 @@ export function ArticleComparisonPane({
   onLookupAnyWord,
   onAddWordToLedger,
   onTranslateSentence,
+  onRecordSelfInfer,
+  activeLens = "clean",
+  onChangeLens,
   showBilingual = false,
   showSyntaxGlobal = false,
   showPdfView = false,
@@ -398,6 +416,13 @@ export function ArticleComparisonPane({
   const [mcqFeedback, setMcqFeedback] = useState<
     Record<string, "correct" | "wrong">
   >({});
+  const [selfInferRevealed, setSelfInferRevealed] = useState<
+    Record<string, "correct" | "wrong">
+  >({});
+  const [showPlainL2, setShowPlainL2] = useState(false);
+  const [struggleCount, setStruggleCount] = useState(0);
+  const [lifelineDismissed, setLifelineDismissed] = useState(false);
+  const [forceWarmupOpen, setForceWarmupOpen] = useState(false);
 
   const swipeStartXRef = useRef<Record<string, number>>({});
   const justSwipedRef = useRef<Record<string, boolean>>({});
@@ -410,6 +435,10 @@ export function ArticleComparisonPane({
     setRelayOpen(false);
     setFocusedSentenceKey(null);
     setActiveWordPopover(null);
+    setStruggleCount(0);
+    setLifelineDismissed(false);
+    setShowPlainL2(false);
+    setForceWarmupOpen(false);
   }, [activeBundle?.articleId, activeArticleId]);
 
   // Safely scroll to highlighted paragraph if supported
@@ -446,16 +475,24 @@ export function ArticleComparisonPane({
 
   const triggerOnlineTranslationIfNeeded = async (
     paraPid: string,
-    sent: StudySentence
+    sent: StudySentence,
+    mode?: "fast" | "deep"
   ) => {
-    if (!onTranslateSentence || !needsOnlineTranslation(sent.zhTranslation)) {
+    if (
+      !onTranslateSentence ||
+      (mode !== "deep" && !needsOnlineTranslation(sent.zhTranslation))
+    ) {
       return;
     }
     const key = `${articleId}:${paraPid}:${sent.sid}`;
     if (translatingKeys[key]) return;
     setTranslatingKeys((prev) => ({ ...prev, [key]: true }));
     try {
-      await onTranslateSentence(articleId, paraPid, sent.sid);
+      if (mode === "deep") {
+        await onTranslateSentence(articleId, paraPid, sent.sid, "deep");
+      } else {
+        await onTranslateSentence(articleId, paraPid, sent.sid);
+      }
     } finally {
       setTranslatingKeys((prev) => ({ ...prev, [key]: false }));
     }
@@ -611,14 +648,28 @@ export function ArticleComparisonPane({
         }
       >
         {isRevealed ? (
-          <p className="flex items-center gap-2">
-            {isTranslating && (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+          <div className="flex items-baseline justify-between gap-2">
+            <p className="flex items-center gap-2">
+              {isTranslating && (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+              )}
+              <span>
+                {isTranslating ? "正在翻译此句..." : sent.zhTranslation}
+              </span>
+            </p>
+            {onTranslateSentence && !isTranslating && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void triggerOnlineTranslationIfNeeded(paraPid, sent, "deep");
+                }}
+                className="shrink-0 text-[11px] text-[var(--text-tertiary)] hover:text-[var(--accent)] cursor-pointer"
+              >
+                精译
+              </button>
             )}
-            <span>
-              {isTranslating ? "正在翻译此句..." : sent.zhTranslation}
-            </span>
-          </p>
+          </div>
         ) : (
           <>
             <Eye className="w-3.5 h-3.5 shrink-0" />
@@ -727,6 +778,50 @@ export function ArticleComparisonPane({
           </div>
         )}
       </header>
+
+      {/* M5: 4-Exclusive Lens Bar + AI Provenance + 30s Pre-Read Warmup + Struggle Lifeline */}
+      {activeBundle && (
+        <>
+          {onChangeLens && (
+            <ReaderLensBar
+              activeLens={activeLens}
+              onChangeLens={onChangeLens}
+              aiMeta={activeBundle.aiMeta}
+              hasPlainL2={activeBundle.paragraphs.some((p) =>
+                p.sentences.some((s) => Boolean(s.plainL2Paraphrase))
+              )}
+              plainL2Active={showPlainL2}
+              onTogglePlainL2={() => setShowPlainL2((v) => !v)}
+            />
+          )}
+          <PreReadWarmupSheet
+            bundle={activeBundle}
+            coreLang={coreLang}
+            forceExpanded={forceWarmupOpen}
+            onForceExpandedConsumed={() => setForceWarmupOpen(false)}
+          />
+          <StruggleLifelinePill
+            visible={
+              !lifelineDismissed &&
+              (struggleCount >= 2 ||
+                activeBundle.coverageSummary?.difficultyBand === "hardcore")
+            }
+            plainL2Active={showPlainL2}
+            onTogglePlainL2={() => setShowPlainL2((v) => !v)}
+            onOpenWarmup={() => setForceWarmupOpen(true)}
+            onStartListening={
+              onPlayParagraph
+                ? () =>
+                    void onPlayParagraph(
+                      activeBundle.paragraphs[0]?.pid ?? "p1",
+                      activeBundle.paragraphs[0]?.audioStartSec ?? 0
+                    )
+                : undefined
+            }
+            onDismiss={() => setLifelineDismissed(true)}
+          />
+        </>
+      )}
 
       {/* Conditional Original PDF Comparison Drawer/Card (ONLY when hasLocalPdf === true) */}
       {hasLocalPdf && showPdfView && activeBundle && (
@@ -1035,12 +1130,15 @@ export function ArticleComparisonPane({
                                   lookupResult: null,
                                   loading: shouldEnrich,
                                 });
-                                void onLookupTarget(
-                                  coreLang,
-                                  target.lemma,
-                                  surface,
-                                  { articleId, pid: para.pid }
-                                );
+                                setStruggleCount((c) => c + 1);
+                                if (target.triageRole !== "SELF_INFER") {
+                                  void onLookupTarget(
+                                    coreLang,
+                                    target.lemma,
+                                    surface,
+                                    { articleId, pid: para.pid }
+                                  );
+                                }
                                 if (shouldEnrich && onLookupAnyWord) {
                                   void onLookupAnyWord(surface, coreLang)
                                     .then((res) => {
@@ -1227,12 +1325,67 @@ export function ArticleComparisonPane({
                       </div>
                     </div>
 
-                    <div className="text-sm text-[var(--text-primary)] flex items-center gap-2">
-                      {popoverInPara.loading && (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
-                      )}
-                      <span>{displayGloss}</span>
-                    </div>
+                    {isTarget &&
+                    popoverInPara.target.triageRole === "SELF_INFER" &&
+                    popoverInPara.target.inferHint &&
+                    !selfInferRevealed[popoverInPara.key] ? (
+                      <div
+                        data-testid={`self-infer-box-${displayLemma}`}
+                        className="rounded-xl bg-[var(--accent-soft)]/55 border border-[var(--accent-border)] p-3 space-y-2"
+                      >
+                        <div className="text-[11px] font-semibold text-[var(--accent)]">
+                          先结合语境猜一猜（猜对记忆更牢固）
+                        </div>
+                        <p className="text-xs text-[var(--text-primary)] leading-relaxed">
+                          {popoverInPara.target.inferHint}
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            data-testid={`self-infer-correct-${displayLemma}`}
+                            onClick={() => {
+                              setSelfInferRevealed((prev) => ({
+                                ...prev,
+                                [popoverInPara.key]: "correct",
+                              }));
+                              void onRecordSelfInfer?.(
+                                coreLang,
+                                popoverInPara.target.lemma,
+                                true
+                              );
+                            }}
+                            className="px-3 py-1 rounded-full text-xs font-medium bg-[var(--success-soft)] border border-[var(--success-border)] text-[var(--success)] cursor-pointer"
+                          >
+                            我想到了 · 核对释义
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`self-infer-reveal-${displayLemma}`}
+                            onClick={() => {
+                              setSelfInferRevealed((prev) => ({
+                                ...prev,
+                                [popoverInPara.key]: "wrong",
+                              }));
+                              void onRecordSelfInfer?.(
+                                coreLang,
+                                popoverInPara.target.lemma,
+                                false
+                              );
+                            }}
+                            className="px-3 py-1 rounded-full text-xs font-medium bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] cursor-pointer"
+                          >
+                            直接看释义
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-sm text-[var(--text-primary)] flex items-center gap-2">
+                        {popoverInPara.loading && (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                        )}
+                        <span>{displayGloss}</span>
+                      </div>
+                    )}
 
                     {res?.enDef && res.enDef !== displayGloss && (
                       <div className="text-xs text-[var(--text-tertiary)] leading-relaxed">
@@ -1648,6 +1801,25 @@ export function ArticleComparisonPane({
                 </div>
               )}
 
+              {/* Plain L2 Paraphrase lifeline when toggled */}
+              {showPlainL2 &&
+                para.sentences.some((s) => Boolean(s.plainL2Paraphrase)) && (
+                  <div className="mt-2.5 space-y-1.5">
+                    {para.sentences
+                      .filter((s) => Boolean(s.plainL2Paraphrase))
+                      .map((sent) => (
+                        <div
+                          key={`plain-${sent.sid}`}
+                          data-testid={`desktop-plain-l2-${sent.sid}`}
+                          className="rounded-xl bg-[var(--highlight-bg)]/55 border border-[var(--highlight-border)] px-3.5 py-2 text-xs leading-relaxed text-[var(--highlight-ink)]"
+                        >
+                          <span className="font-semibold mr-1.5">简明外语：</span>
+                          <span>{sent.plainL2Paraphrase}</span>
+                        </div>
+                      ))}
+                  </div>
+                )}
+
               {/* Calm Bilingual Translations (below paragraph, NEVER a cramped side blur smear!) */}
               {activeTranslationsInPara.length > 0 && (
                 <div className="mt-2.5 space-y-2">
@@ -1680,6 +1852,15 @@ export function ArticleComparisonPane({
           );
         })}
       </div>
+
+      {/* M5: 60s Post-Read Consolidation Loop + Ephemeral Glossary */}
+      {activeBundle && (
+        <PostReadConsolidationCard
+          bundle={activeBundle}
+          coreLang={coreLang}
+          onOpenPurifyModal={onOpenPurifyModal}
+        />
+      )}
 
       {/* Collapsible Related Foreign Reports (Tri-lingual Relay) */}
       {activeBundle?.triLingualRelayAttach && (

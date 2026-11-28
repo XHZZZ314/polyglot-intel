@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { RefreshCw, X } from "lucide-react";
+import { RefreshCw, Sparkles, X } from "lucide-react";
+import * as api from "@/lib/api";
+import { isWorkerReachableConfigured } from "@/lib/appSettings";
 import { useAppStore } from "@/store/useAppStore";
 import { ConceptHeatmap } from "./ConceptHeatmap";
 import { EscapeCurveChart } from "./EscapeCurveChart";
@@ -23,11 +25,55 @@ export function DashboardView() {
   const refreshDashboardMetrics = useAppStore((s) => s.refreshDashboardMetrics);
   const ttsNotice = useAppStore((s) => s.ttsNotice);
   const clearTtsNotice = useAppStore((s) => s.clearTtsNotice);
+  const isOfflineSimulated = useAppStore((s) => s.isOfflineSimulated);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [errorProfile, setErrorProfile] = useState<{
+    eligible?: boolean;
+    sample_count?: number;
+    advisory_zh?: string;
+    applied?: boolean;
+  } | null>(null);
+  const [applyingProfile, setApplyingProfile] = useState(false);
 
   useEffect(() => {
     void refreshDashboardMetrics();
   }, [refreshDashboardMetrics]);
+
+  useEffect(() => {
+    if (isOfflineSimulated || !isWorkerReachableConfigured()) return;
+    let cancelled = false;
+    void api
+      .fetchErrorProfile()
+      .then((res) => {
+        if (!cancelled && res && typeof res === "object") {
+          setErrorProfile(
+            res as {
+              eligible?: boolean;
+              sample_count?: number;
+              advisory_zh?: string;
+              applied?: boolean;
+            }
+          );
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [isOfflineSimulated]);
+
+  const handleErrorProfileAction = async (action: "accept" | "revert") => {
+    setApplyingProfile(true);
+    try {
+      const res = await api.applyErrorProfile(action);
+      setErrorProfile((prev) => ({
+        ...prev,
+        applied: Boolean((res as { applied?: unknown })?.applied ?? action === "accept"),
+      }));
+    } finally {
+      setApplyingProfile(false);
+    }
+  };
 
   const handleRefresh = async () => {
     setIsRefreshing(true);
@@ -116,9 +162,19 @@ export function DashboardView() {
           data-testid="kpi-comprehension"
           className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-xs)]"
         >
-          <p className="text-xs font-medium text-[var(--text-tertiary)]">
-            阅读理解度
-          </p>
+          <div className="flex items-center justify-between gap-1">
+            <p className="text-xs font-medium text-[var(--text-tertiary)]">
+              阅读理解度
+            </p>
+            {latestEscape?.coverage_is_estimated && (
+              <span
+                data-testid="kpi-coverage-estimated-badge"
+                className="px-1.5 py-0.5 rounded-full bg-[var(--highlight-bg)] text-[var(--highlight-ink)] text-[10px] font-medium"
+              >
+                估算基线
+              </span>
+            )}
+          </div>
           <p className="mt-1.5 text-2xl font-semibold text-[var(--text-primary)] tabular-nums">
             {latestCoveragePct.toFixed(1)}%
           </p>
@@ -183,6 +239,64 @@ export function DashboardView() {
           </p>
         </div>
       </section>
+
+      {/* M5: Optional Reversible Error-Profile Advisory (n >= 10) */}
+      {errorProfile?.eligible && errorProfile.advisory_zh && (
+        <section
+          data-testid="error-profile-advisory"
+          className="rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)]/50 p-4 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="space-y-1 min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--accent)]">
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>
+                学习薄弱项建议（基于近期 {errorProfile.sample_count ?? 10} 次错因标注）
+              </span>
+            </div>
+            <p className="text-xs text-[var(--text-primary)] leading-relaxed">
+              {errorProfile.advisory_zh}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {errorProfile.applied ? (
+              <button
+                type="button"
+                disabled={applyingProfile}
+                onClick={() => void handleErrorProfileAction("revert")}
+                className="px-3 py-1.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                恢复默认权重
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={applyingProfile}
+                onClick={() => void handleErrorProfileAction("accept")}
+                className="px-3 py-1.5 rounded-full bg-[var(--accent-solid)] text-white text-xs font-medium hover:bg-[var(--accent-solid-hover)] cursor-pointer"
+              >
+                采纳强化建议
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* M5: Quiet AI Engine Telemetry Summary when present */}
+      {dashboardMetrics.ai_stats &&
+        Object.keys(dashboardMetrics.ai_stats).length > 0 && (
+          <section
+            data-testid="dashboard-ai-stats"
+            className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]"
+          >
+            <span className="font-medium text-[var(--text-primary)]">
+              AI 辅助引擎今日运行概览
+            </span>
+            <span className="tabular-nums text-[var(--text-tertiary)]">
+              总调用 {String(dashboardMetrics.ai_stats.total_calls ?? 0)} 次 ·
+              降级 {String(dashboardMetrics.ai_stats.fallback_calls ?? 0)} 次
+            </span>
+          </section>
+        )}
 
       {/* 2-Column Clean Charts Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

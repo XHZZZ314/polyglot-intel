@@ -8,7 +8,11 @@ import {
   RotateCcw,
   Volume2,
 } from "lucide-react";
-import type { FsrsRating } from "@polyglot-intel/contracts";
+import type {
+  CoreLang,
+  ErrorCategoryTag,
+  FsrsRating,
+} from "@polyglot-intel/contracts";
 import { useAppStore } from "@/store/useAppStore";
 import { formatLangZh } from "./commuteLabels";
 
@@ -46,6 +50,15 @@ const RATING_BUTTONS: Array<{
   },
 ];
 
+const LAPSE_DIAG_CHIPS: Array<{
+  tag: ErrorCategoryTag;
+  label: string;
+}> = [
+  { tag: "morphology", label: "词形/变位？" },
+  { tag: "synonym_nuance", label: "近义微差？" },
+  { tag: "syntax_structure", label: "句法结构？" },
+];
+
 export function FsrsFastDeck({
   controlledTab,
   onOpenArticle,
@@ -66,6 +79,11 @@ export function FsrsFastDeck({
   const [lexIndex, setLexIndex] = useState(0);
   const [lexRevealed, setLexRevealed] = useState(false);
   const [reviewedLexKeys, setReviewedLexKeys] = useState<string[]>([]);
+  const [pendingLapseDiag, setPendingLapseDiag] = useState<{
+    lang: CoreLang;
+    lemma: string;
+    tagged?: ErrorCategoryTag;
+  } | null>(null);
 
   const [thesisIndex, setThesisIndex] = useState(0);
   const [thesisRevealed, setThesisRevealed] = useState(false);
@@ -124,11 +142,23 @@ export function FsrsFastDeck({
     const cardKey = `${reviewedLang}:${reviewedLemma}`;
 
     await reviewLexicalCard(reviewedLang, reviewedLemma, rating);
+    if (rating === 1) {
+      setPendingLapseDiag({ lang: reviewedLang, lemma: reviewedLemma });
+    } else {
+      setPendingLapseDiag(null);
+    }
     setLexRevealed(false);
     setReviewedLexKeys((prev) =>
       prev.includes(cardKey) ? prev : [...prev, cardKey]
     );
     setLexIndex(0);
+  };
+
+  const handleTagLapseDiagnosis = async (tag: ErrorCategoryTag) => {
+    if (!pendingLapseDiag) return;
+    const { lang, lemma } = pendingLapseDiag;
+    setPendingLapseDiag({ lang, lemma, tagged: tag });
+    await reviewLexicalCard(lang, lemma, 1, { errorCategoryTag: tag });
   };
 
   const handleLexSlash = async () => {
@@ -270,6 +300,35 @@ export function FsrsFastDeck({
               </div>
             )}
           </div>
+
+          {/* M5: Optional non-blocking 3-chip lapse diagnosis banner after tapping 忘记 */}
+          {pendingLapseDiag && (
+            <div
+              data-testid="lapse-diag-chips"
+              className="rounded-xl border border-[var(--highlight-border)] bg-[var(--highlight-bg)]/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <span className="text-[var(--highlight-ink)] font-medium">
+                {pendingLapseDiag.tagged
+                  ? `已记录「${pendingLapseDiag.lemma}」的错因标签，后续会针对性强化。`
+                  : `刚才忘了「${pendingLapseDiag.lemma}」— 卡在哪一步？（可选）`}
+              </span>
+              {!pendingLapseDiag.tagged && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {LAPSE_DIAG_CHIPS.map((chip) => (
+                    <button
+                      key={chip.tag}
+                      type="button"
+                      data-testid={`lapse-chip-${chip.tag}`}
+                      onClick={() => void handleTagLapseDiagnosis(chip.tag)}
+                      className="px-2.5 py-1 rounded-full bg-[var(--bg-surface)] border border-[var(--highlight-border)] text-[var(--highlight-ink)] hover:bg-[var(--bg-canvas)] text-[11px] font-medium cursor-pointer"
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {!currentLexCard ? (
             <div

@@ -7,6 +7,7 @@ import {
   type DossierPurifyRequest,
   type DossierPurifyResponse,
   type DossierRow,
+  type ErrorCategoryTag,
   type FsrsEventItem,
   type FsrsRating,
   type IngestBookmarkletRequest,
@@ -118,7 +119,8 @@ export interface ReaderSlice {
   translateSentence: (
     articleId: string,
     paragraphId: string,
-    sentenceId: string
+    sentenceId: string,
+    mode?: "fast" | "deep"
   ) => Promise<string | null>;
   setArticleReadStatus: (
     articleId: string,
@@ -186,6 +188,12 @@ export interface StudySlice {
     lemma: string,
     isCorrect: boolean
   ) => Promise<void>;
+  recordSelfInfer: (
+    lang: CoreLang,
+    lemma: string,
+    isCorrect: boolean
+  ) => Promise<void>;
+  recordPreTeachSeen: (lang: CoreLang, lemma: string) => Promise<void>;
   slashMastered: (lang: CoreLang, lemma: string) => Promise<void>;
   reviewThesisCard: (
     thesisCardId: string,
@@ -194,7 +202,8 @@ export interface StudySlice {
   reviewLexicalCard: (
     lang: CoreLang,
     lemma: string,
-    rating: FsrsRating
+    rating: FsrsRating,
+    opts?: { errorCategoryTag?: ErrorCategoryTag | null }
   ) => Promise<void>;
   commuteFlags: CommuteFlagRow[];
   flagMoment: (params: {
@@ -207,6 +216,7 @@ export interface StudySlice {
     voiceMemoBase64?: string | null;
   }) => Promise<CommuteFlagRow>;
   resolveFlag: (flagId: string) => Promise<void>;
+  retryFlag: (flagId: string) => Promise<void>;
   trackAResults: Record<string, TrackAResponse>;
   trackBThreads: Record<string, TrackBThreadItem[]>;
   runTrackA: (req: TrackARequest, cacheKey?: string) => Promise<TrackAResponse>;

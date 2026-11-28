@@ -7,6 +7,7 @@ import {
 } from "react";
 import {
   Flag,
+  Maximize2,
   Mic,
   Pause,
   Play,
@@ -23,6 +24,7 @@ export interface CommuteHotzoneProps {
   mode?: "standalone" | "audio-player";
   bottomOffsetClass?: string;
   onOpenReader?: () => void;
+  onOpenBlindCommute?: () => void;
   onClose?: () => void;
 }
 
@@ -42,6 +44,7 @@ export function CommuteHotzone({
   mode = "standalone",
   bottomOffsetClass = "bottom-3",
   onOpenReader,
+  onOpenBlindCommute,
   onClose,
 }: CommuteHotzoneProps = {}) {
   const activeBundle = useAppStore((s) => s.activeBundle);
@@ -597,6 +600,19 @@ export function CommuteHotzone({
                     <Mic className="w-4 h-4" />
                   )}
                 </button>
+
+                {onOpenBlindCommute && (
+                  <button
+                    type="button"
+                    onClick={onOpenBlindCommute}
+                    data-testid="hotzone-blind-mode-btn"
+                    aria-label="进入盲听通勤模式"
+                    title="盲听大按键模式"
+                    className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--accent)] transition-colors cursor-pointer"
+                  >
+                    <Maximize2 className="w-4 h-4" />
+                  </button>
+                )}
 
                 {onClose && (
                   <button
