@@ -54,6 +54,13 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.round
 
+data class SentenceCueItem(
+    val sid: String,
+    val pid: String,
+    val startSec: Double,
+    val endSec: Double,
+)
+
 data class TtsSegmentItem(
     val paragraphId: String,
     val sentenceId: String = "",
@@ -66,8 +73,12 @@ data class TtsSegmentItem(
 data class PlaybackSnapshot(
     val articleId: String,
     val paragraphId: String,
+    val sentenceId: String = "",
     val positionSec: Double,
     val isPlaying: Boolean,
+    val abLoopActive: Boolean = false,
+    val abLoopStartSec: Double? = null,
+    val abLoopEndSec: Double? = null,
 )
 
 interface CommuteBridgeListener {
@@ -76,6 +87,7 @@ interface CommuteBridgeListener {
         paragraphId: String,
         currentPositionSec: Double,
         timestampMs: Long,
+        sentenceId: String = "",
     )
 
     fun onPlaybackProgress(
@@ -85,6 +97,9 @@ interface CommuteBridgeListener {
         paragraphId: String = "",
         sentenceId: String = "",
         engine: String = "media",
+        abLoopActive: Boolean = false,
+        abLoopStartSec: Double? = null,
+        abLoopEndSec: Double? = null,
     )
 
     fun onPlaybackComplete(articleId: String) {}
@@ -111,12 +126,22 @@ class CommuteMediaService : MediaSessionService() {
 
     private var playbackEngine: PlaybackEngine = PlaybackEngine.IDLE
     private var currentArticleId: String = ""
-    private var currentParagraphId: String = "p1"
+    private var initialParagraphId: String = "p1"
+    private var currentParagraphId: String = ""
     private var currentSentenceId: String = ""
     private var currentTitle: String = "Polyglot Intel"
     private var currentLang: String = "en"
     private var currentPlaybackRate: Float = 1.0f
     private var requestedStartSec: Double = 0.0
+
+    // Live sentence/paragraph cue table for ExoPlayer & synthetic timeline resolution
+    private var sentenceCues: List<SentenceCueItem> = emptyList()
+
+    // Single-sentence A-B loop state (main-looper confined)
+    private var abLoopActive: Boolean = false
+    private var abLoopStartSec: Double? = null
+    private var abLoopEndSec: Double? = null
+    private var lastAbLoopSeekAtMs: Long = 0L
 
     private var syntheticMode: Boolean = false
     private var syntheticPlaying: Boolean = false
@@ -174,7 +199,7 @@ class CommuteMediaService : MediaSessionService() {
     @Volatile
     private var snapshotArticleId: String = ""
     @Volatile
-    private var snapshotParagraphId: String = "p1"
+    private var snapshotParagraphId: String = ""
     @Volatile
     private var snapshotSentenceId: String = ""
     @Volatile
@@ -183,6 +208,12 @@ class CommuteMediaService : MediaSessionService() {
     private var snapshotIsPlaying: Boolean = false
     @Volatile
     private var snapshotEngine: String = "media"
+    @Volatile
+    private var snapshotAbLoopActive: Boolean = false
+    @Volatile
+    private var snapshotAbLoopStartSec: Double? = null
+    @Volatile
+    private var snapshotAbLoopEndSec: Double? = null
 
     private val progressTicker = object : Runnable {
         override fun run() {
@@ -192,10 +223,26 @@ class CommuteMediaService : MediaSessionService() {
             } else if (playbackEngine == PlaybackEngine.TTS && ttsPlaying) {
                 advanceInterpolatedTtsPosition()
             }
+            enforceAbLoopIfNeededOnMain()
             updateSnapshotOnMain()
             emitProgress()
             if (active) {
                 mainHandler.postDelayed(this, PROGRESS_INTERVAL_MS)
+            }
+        }
+    }
+
+    private val abLoopGuard = object : Runnable {
+        override fun run() {
+            if (!abLoopActive || !isCurrentlyPlaying() || playbackEngine != PlaybackEngine.EXOPLAYER) {
+                return
+            }
+            if (enforceAbLoopIfNeededOnMain()) {
+                updateSnapshotOnMain()
+                emitProgress()
+            }
+            if (abLoopActive && isCurrentlyPlaying() && playbackEngine == PlaybackEngine.EXOPLAYER) {
+                mainHandler.postDelayed(this, AB_LOOP_GUARD_INTERVAL_MS)
             }
         }
     }
@@ -228,6 +275,11 @@ class CommuteMediaService : MediaSessionService() {
                 }
                 if (isPlaying) {
                     scheduleProgressTicker()
+                    if (abLoopActive) {
+                        scheduleAbLoopGuard()
+                    }
+                } else {
+                    stopAbLoopGuard()
                 }
                 updateSnapshotOnMain()
                 emitProgress()
@@ -238,7 +290,20 @@ class CommuteMediaService : MediaSessionService() {
                     return
                 }
                 if (playbackState == Player.STATE_ENDED) {
+                    val loopStart = abLoopStartSec
+                    if (abLoopActive && loopStart != null) {
+                        lastAbLoopSeekAtMs = SystemClock.elapsedRealtime()
+                        exoPlayer.seekTo((loopStart * 1000.0).toLong())
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
+                        updateSnapshotOnMain()
+                        emitProgress()
+                        scheduleProgressTicker()
+                        scheduleAbLoopGuard()
+                        return
+                    }
                     stopProgressTicker()
+                    stopAbLoopGuard()
                     updateSnapshotOnMain()
                     emitProgress()
                     emitPlaybackComplete(currentArticleId)
@@ -253,11 +318,16 @@ class CommuteMediaService : MediaSessionService() {
                 newPosition: Player.PositionInfo,
                 reason: Int,
             ) {
+                if (playbackEngine != PlaybackEngine.EXOPLAYER) {
+                    return
+                }
                 updateSnapshotOnMain()
+                emitProgress()
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 stopProgressTicker()
+                stopAbLoopGuard()
                 syntheticMode = false
                 syntheticPlaying = false
                 snapshotIsPlaying = false
@@ -306,6 +376,8 @@ class CommuteMediaService : MediaSessionService() {
 
     override fun onDestroy() {
         stopProgressTicker()
+        stopAbLoopGuard()
+        clearAbLoopInternal(emit = false)
         pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSingleTapRunnable = null
         unregisterNoisyReceiverSafely()
@@ -481,6 +553,29 @@ class CommuteMediaService : MediaSessionService() {
         val finishedSeg = ttsSegments.getOrNull(ttsSegmentIndex)
         if (finishedSeg != null) {
             ttsPositionSec = max(ttsPositionSec, finishedSeg.endSec)
+        }
+        if (abLoopActive) {
+            val loopStart = abLoopStartSec
+            val loopEnd = abLoopEndSec
+            if (loopStart != null && loopEnd != null && loopEnd > loopStart + AB_LOOP_EPSILON_SEC) {
+                val nextSeg = ttsSegments.getOrNull(ttsSegmentIndex + 1)
+                val reachedLoopEnd =
+                    nextSeg == null ||
+                    ttsPositionSec >= loopEnd - AB_LOOP_EPSILON_SEC ||
+                    nextSeg.startSec >= loopEnd - AB_LOOP_EPSILON_SEC
+                if (reachedLoopEnd) {
+                    val loopIdx = findSegmentIndexForPosition(ttsSegments, "", loopStart)
+                    val loopSeg = ttsSegments[loopIdx]
+                    ttsSegmentIndex = loopIdx
+                    ttsPositionSec = max(loopStart, loopSeg.startSec)
+                    currentParagraphId = loopSeg.paragraphId.ifBlank { currentParagraphId }
+                    currentSentenceId = loopSeg.sentenceId
+                    updateSnapshotOnMain()
+                    emitProgress()
+                    speakCurrentTtsSegment()
+                    return
+                }
+            }
         }
         val nextIndex = ttsSegmentIndex + 1
         if (nextIndex >= ttsSegments.size) {
@@ -849,7 +944,8 @@ class CommuteMediaService : MediaSessionService() {
     private fun fallbackToTtsAfterPlayerError() {
         if (ttsSegments.isNotEmpty()) {
             val resumeSec = if (snapshotPositionSec > 0.0) snapshotPositionSec else requestedStartSec
-            startTtsPlayback(currentParagraphId, max(0.0, resumeSec))
+            val startPid = currentParagraphId.ifBlank { initialParagraphId }
+            startTtsPlayback(startPid, max(0.0, resumeSec))
         } else {
             playbackEngine = PlaybackEngine.IDLE
         }
@@ -864,19 +960,28 @@ class CommuteMediaService : MediaSessionService() {
         lang: String = "en",
         playbackRate: Float = currentPlaybackRate,
         segments: List<TtsSegmentItem> = emptyList(),
+        cues: List<SentenceCueItem> = emptyList(),
     ) {
         runOnMain {
             val exoPlayer = player ?: return@runOnMain
             stopOneShotSpeechInternal()
             stopTtsPlaybackInternal(keepSegments = false)
+            stopAbLoopGuard()
+
+            // Automatically clear A-B loop when switching to a different article
+            if (currentArticleId.isNotBlank() && currentArticleId != articleId) {
+                clearAbLoopInternal(emit = false)
+            }
 
             currentArticleId = articleId
-            currentParagraphId = paragraphId.ifBlank { "p1" }
+            initialParagraphId = paragraphId.ifBlank { "p1" }
+            currentParagraphId = initialParagraphId
             currentSentenceId = ""
             currentTitle = title.ifBlank { "Polyglot Intel" }
             currentLang = lang.ifBlank { "en" }
             currentPlaybackRate = clampPlaybackRate(playbackRate)
             ttsSegments = segments
+            sentenceCues = cues.sortedBy { it.startSec }
             val clampedStartSec = max(0.0, startSec)
             requestedStartSec = clampedStartSec
             snapshotPositionSec = clampedStartSec
@@ -884,7 +989,7 @@ class CommuteMediaService : MediaSessionService() {
             val resolvedUri = resolveMediaUri(applicationContext, articleId, filePath)
             if (resolvedUri == null) {
                 if (ttsSegments.isNotEmpty()) {
-                    startTtsPlayback(currentParagraphId, clampedStartSec)
+                    startTtsPlayback(initialParagraphId, clampedStartSec)
                 } else {
                     startSyntheticPlayback(clampedStartSec)
                 }
@@ -894,6 +999,15 @@ class CommuteMediaService : MediaSessionService() {
             playbackEngine = PlaybackEngine.EXOPLAYER
             syntheticMode = false
             syntheticPlaying = false
+            if (sentenceCues.isEmpty()) {
+                // Never emit stale initial "p1" when ExoPlayer has no cue table
+                currentParagraphId = ""
+                currentSentenceId = ""
+            } else {
+                val initialCue = resolveCueAtPosition(clampedStartSec)
+                currentParagraphId = initialCue?.pid ?: ""
+                currentSentenceId = initialCue?.sid ?: ""
+            }
             val metadata = MediaMetadata.Builder()
                 .setTitle(currentTitle)
                 .setArtist("Polyglot Intel")
@@ -914,6 +1028,9 @@ class CommuteMediaService : MediaSessionService() {
             updateSnapshotOnMain()
             emitProgress()
             scheduleProgressTicker()
+            if (abLoopActive) {
+                scheduleAbLoopGuard()
+            }
         }
     }
 
@@ -934,6 +1051,29 @@ class CommuteMediaService : MediaSessionService() {
                 }
             }
             stopProgressTicker()
+            stopAbLoopGuard()
+            updateSnapshotOnMain()
+            emitProgress()
+        }
+    }
+
+    fun stopPlayback() {
+        runOnMain {
+            clearAbLoopInternal(emit = false)
+            stopOneShotSpeechInternal()
+            stopTtsPlaybackInternal(keepSegments = false)
+            syntheticMode = false
+            syntheticPlaying = false
+            syntheticPositionSec = 0.0
+            player?.stop()
+            player?.clearMediaItems()
+            stopProgressTicker()
+            stopAbLoopGuard()
+            playbackEngine = PlaybackEngine.IDLE
+            currentParagraphId = ""
+            currentSentenceId = ""
+            snapshotPositionSec = 0.0
+            cancelFallbackForegroundNotification()
             updateSnapshotOnMain()
             emitProgress()
         }
@@ -942,6 +1082,16 @@ class CommuteMediaService : MediaSessionService() {
     fun resumePlayback() {
         runOnMain {
             stopOneShotSpeechInternal()
+            if (abLoopActive) {
+                val loopStart = abLoopStartSec
+                val loopEnd = abLoopEndSec
+                if (loopStart != null && loopEnd != null && loopEnd > loopStart + AB_LOOP_EPSILON_SEC) {
+                    val cur = currentPositionSec()
+                    if (cur < loopStart || cur >= loopEnd - AB_LOOP_EPSILON_SEC) {
+                        seekActiveEngineOnMain(loopStart, restartTtsIfPlaying = false)
+                    }
+                }
+            }
             when (playbackEngine) {
                 PlaybackEngine.SYNTHETIC -> {
                     syntheticPlaying = true
@@ -962,10 +1112,13 @@ class CommuteMediaService : MediaSessionService() {
                 PlaybackEngine.EXOPLAYER -> {
                     player?.setPlaybackSpeed(currentPlaybackRate)
                     player?.play()
+                    if (abLoopActive) {
+                        scheduleAbLoopGuard()
+                    }
                 }
                 PlaybackEngine.IDLE -> {
                     if (ttsSegments.isNotEmpty()) {
-                        startTtsPlayback(currentParagraphId, ttsPositionSec)
+                        startTtsPlayback(currentParagraphId.ifBlank { initialParagraphId }, ttsPositionSec)
                         return@runOnMain
                     } else {
                         player?.play()
@@ -977,39 +1130,89 @@ class CommuteMediaService : MediaSessionService() {
         }
     }
 
+    fun setAbLoop(startSec: Double, endSec: Double) {
+        runOnMain {
+            if (!startSec.isFinite() || !endSec.isFinite()) {
+                clearAbLoopInternal(emit = true)
+                return@runOnMain
+            }
+            val clampedStart = max(0.0, startSec)
+            if (endSec <= clampedStart + AB_LOOP_EPSILON_SEC) {
+                clearAbLoopInternal(emit = true)
+                return@runOnMain
+            }
+            abLoopActive = true
+            abLoopStartSec = round(clampedStart * 1000.0) / 1000.0
+            abLoopEndSec = round(endSec * 1000.0) / 1000.0
+            lastAbLoopSeekAtMs = 0L
+
+            val cur = currentPositionSec()
+            if (cur < clampedStart || cur >= endSec - AB_LOOP_EPSILON_SEC) {
+                seekActiveEngineOnMain(clampedStart, restartTtsIfPlaying = true)
+            }
+            if (isCurrentlyPlaying() && playbackEngine == PlaybackEngine.EXOPLAYER) {
+                scheduleAbLoopGuard()
+            }
+            updateSnapshotOnMain()
+            emitProgress()
+        }
+    }
+
+    fun clearAbLoop() {
+        runOnMain {
+            clearAbLoopInternal(emit = true)
+        }
+    }
+
+    private fun clearAbLoopInternal(emit: Boolean) {
+        abLoopActive = false
+        abLoopStartSec = null
+        abLoopEndSec = null
+        lastAbLoopSeekAtMs = 0L
+        stopAbLoopGuard()
+        if (emit) {
+            updateSnapshotOnMain()
+            emitProgress()
+        }
+    }
+
+    private fun seekActiveEngineOnMain(clamped: Double, restartTtsIfPlaying: Boolean) {
+        when (playbackEngine) {
+            PlaybackEngine.SYNTHETIC -> {
+                syntheticPositionSec = clamped
+            }
+            PlaybackEngine.TTS -> {
+                if (ttsSegments.isNotEmpty()) {
+                    val wasPlaying = ttsPlaying
+                    val targetIdx = findSegmentIndexForPosition(ttsSegments, "", clamped)
+                    ttsSegmentIndex = targetIdx
+                    ttsPositionSec = clamped
+                    currentParagraphId = ttsSegments[targetIdx].paragraphId.ifBlank { currentParagraphId }
+                    currentSentenceId = ttsSegments[targetIdx].sentenceId
+                    if (wasPlaying && restartTtsIfPlaying) {
+                        ttsGeneration.incrementAndGet()
+                        activeSegmentUtteranceId = null
+                        try {
+                            tts?.stop()
+                        } catch (_: Throwable) {
+                            // Ignore
+                        }
+                        speakCurrentTtsSegment()
+                    }
+                } else {
+                    ttsPositionSec = clamped
+                }
+            }
+            PlaybackEngine.EXOPLAYER, PlaybackEngine.IDLE -> {
+                player?.seekTo((clamped * 1000.0).toLong())
+            }
+        }
+    }
+
     fun seekToSec(positionSec: Double) {
         runOnMain {
             val clamped = max(0.0, positionSec)
-            when (playbackEngine) {
-                PlaybackEngine.SYNTHETIC -> {
-                    syntheticPositionSec = clamped
-                }
-                PlaybackEngine.TTS -> {
-                    if (ttsSegments.isNotEmpty()) {
-                        val wasPlaying = ttsPlaying
-                        val targetIdx = findSegmentIndexForPosition(ttsSegments, "", clamped)
-                        ttsSegmentIndex = targetIdx
-                        ttsPositionSec = clamped
-                        currentParagraphId = ttsSegments[targetIdx].paragraphId.ifBlank { currentParagraphId }
-                        currentSentenceId = ttsSegments[targetIdx].sentenceId
-                        if (wasPlaying) {
-                            ttsGeneration.incrementAndGet()
-                            activeSegmentUtteranceId = null
-                            try {
-                                tts?.stop()
-                            } catch (_: Throwable) {
-                                // Ignore
-                            }
-                            speakCurrentTtsSegment()
-                        }
-                    } else {
-                        ttsPositionSec = clamped
-                    }
-                }
-                PlaybackEngine.EXOPLAYER, PlaybackEngine.IDLE -> {
-                    player?.seekTo((clamped * 1000.0).toLong())
-                }
-            }
+            seekActiveEngineOnMain(clamped, restartTtsIfPlaying = true)
             updateSnapshotOnMain()
             emitProgress()
         }
@@ -1108,8 +1311,12 @@ class CommuteMediaService : MediaSessionService() {
             return PlaybackSnapshot(
                 articleId = snapshotArticleId,
                 paragraphId = snapshotParagraphId,
+                sentenceId = snapshotSentenceId,
                 positionSec = snapshotPositionSec,
                 isPlaying = snapshotIsPlaying,
+                abLoopActive = snapshotAbLoopActive,
+                abLoopStartSec = snapshotAbLoopStartSec,
+                abLoopEndSec = snapshotAbLoopEndSec,
             )
         }
         val latch = CountDownLatch(1)
@@ -1128,25 +1335,126 @@ class CommuteMediaService : MediaSessionService() {
         return PlaybackSnapshot(
             articleId = snapshotArticleId,
             paragraphId = snapshotParagraphId,
+            sentenceId = snapshotSentenceId,
             positionSec = snapshotPositionSec,
             isPlaying = snapshotIsPlaying,
+            abLoopActive = snapshotAbLoopActive,
+            abLoopStartSec = snapshotAbLoopStartSec,
+            abLoopEndSec = snapshotAbLoopEndSec,
         )
+    }
+
+    private fun resolveCueAtPosition(positionSec: Double): SentenceCueItem? {
+        if (sentenceCues.isEmpty()) return null
+        // 1. Half-open interval [startSec, endSec) for crisp boundary transitions
+        for (cue in sentenceCues) {
+            if (positionSec >= cue.startSec && positionSec < cue.endSec) {
+                return cue
+            }
+        }
+        // 2. Inclusive endSec boundary (e.g. final sentence end)
+        for (cue in sentenceCues) {
+            if (positionSec >= cue.startSec && positionSec <= cue.endSec) {
+                return cue
+            }
+        }
+        // 3. Inter-sentence gap or tail silence: keep the latest cue that has started
+        var latestStarted: SentenceCueItem? = null
+        for (cue in sentenceCues) {
+            if (cue.startSec <= positionSec) {
+                latestStarted = cue
+            } else {
+                break
+            }
+        }
+        return latestStarted ?: sentenceCues.first()
+    }
+
+    private fun resolveActiveIdsForPosition(positionSec: Double): Pair<String, String> {
+        return when (playbackEngine) {
+            PlaybackEngine.EXOPLAYER -> {
+                val cue = resolveCueAtPosition(positionSec)
+                if (cue != null) {
+                    Pair(cue.pid, cue.sid)
+                } else {
+                    // Never emit stale initial "p1" when ExoPlayer has no sentenceCues
+                    Pair("", "")
+                }
+            }
+            PlaybackEngine.TTS -> {
+                Pair(currentParagraphId, currentSentenceId)
+            }
+            PlaybackEngine.SYNTHETIC -> {
+                val cue = resolveCueAtPosition(positionSec)
+                if (cue != null) {
+                    Pair(cue.pid, cue.sid)
+                } else {
+                    Pair(currentParagraphId, currentSentenceId)
+                }
+            }
+            PlaybackEngine.IDLE -> {
+                val cue = resolveCueAtPosition(positionSec)
+                if (cue != null) {
+                    Pair(cue.pid, cue.sid)
+                } else {
+                    Pair("", "")
+                }
+            }
+        }
+    }
+
+    private fun enforceAbLoopIfNeededOnMain(): Boolean {
+        if (!abLoopActive) return false
+        val startSec = abLoopStartSec ?: return false
+        val endSec = abLoopEndSec ?: return false
+        if (endSec <= startSec + AB_LOOP_EPSILON_SEC) return false
+        val triggerSec = endSec - AB_LOOP_EPSILON_SEC
+
+        when (playbackEngine) {
+            PlaybackEngine.EXOPLAYER -> {
+                val exoPlayer = player ?: return false
+                val posSec = exoPlayer.currentPosition / 1000.0
+                val nowMs = SystemClock.elapsedRealtime()
+                if (posSec >= triggerSec && (nowMs - lastAbLoopSeekAtMs) >= AB_LOOP_SEEK_DEBOUNCE_MS) {
+                    lastAbLoopSeekAtMs = nowMs
+                    exoPlayer.seekTo((startSec * 1000.0).toLong())
+                    return true
+                }
+            }
+            PlaybackEngine.SYNTHETIC -> {
+                if (syntheticPlaying && syntheticPositionSec >= triggerSec) {
+                    syntheticPositionSec = startSec
+                    return true
+                }
+            }
+            else -> Unit
+        }
+        return false
     }
 
     private fun updateSnapshotOnMain() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             return
         }
+        val posSec = currentPositionSec()
+        val (resolvedPid, resolvedSid) = resolveActiveIdsForPosition(posSec)
+        if (playbackEngine == PlaybackEngine.EXOPLAYER || (playbackEngine == PlaybackEngine.SYNTHETIC && sentenceCues.isNotEmpty())) {
+            currentParagraphId = resolvedPid
+            currentSentenceId = resolvedSid
+        }
         snapshotArticleId = currentArticleId
-        snapshotParagraphId = currentParagraphId
-        snapshotSentenceId = currentSentenceId
-        snapshotPositionSec = currentPositionSec()
+        snapshotParagraphId = resolvedPid
+        snapshotSentenceId = resolvedSid
+        snapshotPositionSec = posSec
         snapshotIsPlaying = isCurrentlyPlaying()
         snapshotEngine = when (playbackEngine) {
             PlaybackEngine.TTS -> "tts"
             PlaybackEngine.SYNTHETIC -> "synthetic"
             else -> "media"
         }
+        snapshotAbLoopActive = abLoopActive
+        snapshotAbLoopStartSec = abLoopStartSec
+        snapshotAbLoopEndSec = abLoopEndSec
     }
 
     private fun isCurrentlyPlaying(): Boolean {
@@ -1180,6 +1488,17 @@ class CommuteMediaService : MediaSessionService() {
         mainHandler.removeCallbacks(progressTicker)
     }
 
+    private fun scheduleAbLoopGuard() {
+        stopAbLoopGuard()
+        if (abLoopActive && playbackEngine == PlaybackEngine.EXOPLAYER) {
+            mainHandler.postDelayed(abLoopGuard, AB_LOOP_GUARD_INTERVAL_MS)
+        }
+    }
+
+    private fun stopAbLoopGuard() {
+        mainHandler.removeCallbacks(abLoopGuard)
+    }
+
     private fun emitProgress() {
         updateSnapshotOnMain()
         val pos = snapshotPositionSec
@@ -1187,8 +1506,21 @@ class CommuteMediaService : MediaSessionService() {
         val pid = snapshotParagraphId
         val sid = snapshotSentenceId
         val eng = snapshotEngine
+        val loopActive = snapshotAbLoopActive
+        val loopStart = snapshotAbLoopStartSec
+        val loopEnd = snapshotAbLoopEndSec
         for (listener in listeners) {
-            listener.onPlaybackProgress(snapshotArticleId, pos, playing, pid, sid, eng)
+            listener.onPlaybackProgress(
+                articleId = snapshotArticleId,
+                positionSec = pos,
+                isPlaying = playing,
+                paragraphId = pid,
+                sentenceId = sid,
+                engine = eng,
+                abLoopActive = loopActive,
+                abLoopStartSec = loopStart,
+                abLoopEndSec = loopEnd,
+            )
         }
     }
 
@@ -1206,16 +1538,25 @@ class CommuteMediaService : MediaSessionService() {
     }
 
     private fun handleCommuteFlagCapture() {
-        triggerShortTactileFeedback()
-        val pos = currentPositionSec()
-        val nowMs = System.currentTimeMillis()
-        for (listener in listeners) {
-            listener.onDoubleTapFlag(
-                articleId = currentArticleId,
-                paragraphId = currentParagraphId,
-                currentPositionSec = pos,
-                timestampMs = nowMs,
-            )
+        runOnMain {
+            triggerShortTactileFeedback()
+            val pos = currentPositionSec()
+            val (resolvedPid, resolvedSid) = resolveActiveIdsForPosition(pos)
+            if (playbackEngine == PlaybackEngine.EXOPLAYER || (playbackEngine == PlaybackEngine.SYNTHETIC && sentenceCues.isNotEmpty())) {
+                currentParagraphId = resolvedPid
+                currentSentenceId = resolvedSid
+            }
+            updateSnapshotOnMain()
+            val nowMs = System.currentTimeMillis()
+            for (listener in listeners) {
+                listener.onDoubleTapFlag(
+                    articleId = currentArticleId,
+                    paragraphId = resolvedPid,
+                    currentPositionSec = pos,
+                    timestampMs = nowMs,
+                    sentenceId = resolvedSid,
+                )
+            }
         }
     }
 
@@ -1430,6 +1771,9 @@ class CommuteMediaService : MediaSessionService() {
         private const val FALLBACK_NOTIFICATION_ID = 4201
         private const val DOUBLE_TAP_WINDOW_MS = 500L
         private const val PROGRESS_INTERVAL_MS = 250L
+        private const val AB_LOOP_EPSILON_SEC = 0.05
+        private const val AB_LOOP_GUARD_INTERVAL_MS = 50L
+        private const val AB_LOOP_SEEK_DEBOUNCE_MS = 120L
 
         @Volatile
         private var instanceRef: WeakReference<CommuteMediaService>? = null
