@@ -23,6 +23,7 @@ import {
   type ExportMarkdownResult,
 } from "@/lib/markdownExporter";
 import { useAppStore } from "@/store/useAppStore";
+import { registerAndroidBackHandler } from "@/features/reader";
 import { PurifyModal } from "@/features/workbench/PurifyModal";
 import { writePendingWorkbenchAnchor } from "@/features/workbench/types";
 import { DossierTimeline } from "./DossierTimeline";
@@ -136,10 +137,14 @@ export function DossiersView({
     return thesisCards.filter((c) => c.dossier_id === activeDossier.id);
   }, [thesisCards, activeDossier]);
 
-  const wallCards = useMemo(() => {
-    const visibleIds = new Set(filteredDossiers.map((d) => d.id));
-    return thesisCards.filter((c) => visibleIds.has(c.dossier_id));
-  }, [thesisCards, filteredDossiers]);
+  // Register Android back handler when mobile detail pane is open so hardware back returns to dossier list
+  useEffect(() => {
+    if (!mobileShowDetail) return;
+    return registerAndroidBackHandler(() => {
+      setMobileShowDetail(false);
+      return true;
+    });
+  }, [mobileShowDetail]);
 
   const handleExport = async () => {
     if (!activeDossier) return;
@@ -531,7 +536,8 @@ export function DossiersView({
                 />
               ) : (
                 <SteelmanWall
-                  cards={wallCards}
+                  cards={activeCards}
+                  selectedDossierId={activeDossier.id}
                   dossiersById={dossiersById}
                   articlesById={articlesById}
                   onJumpToSource={handleJumpToSource}

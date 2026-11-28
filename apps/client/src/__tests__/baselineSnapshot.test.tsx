@@ -1,7 +1,9 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Capacitor } from "@capacitor/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 import { resetAppSettings } from "@/lib/appSettings";
+import { nativeAudioBridge } from "@/lib/nativeAudioBridge";
 import {
   createMemoryMagazineBackend,
   resetMagazineBackend,
@@ -59,15 +61,21 @@ describe("M0 Baseline Parity, 5-Slice Store & Book-Editorial Shell Contract", ()
     expect(mobileHeader.className).not.toContain("h-[52px]");
     expect(mobileHeader.querySelector(".h-\\[52px\\]")).not.toBeNull();
 
-    // Open active seed article on mobile
+    // Verify clean 4-tab mobile bottom nav (今日阅读 / 复习精听 / 词库笔记 / 我的)
+    expect(screen.getByTestId("nav-tab-read")).toHaveTextContent("今日阅读");
+    expect(screen.getByTestId("nav-tab-review")).toHaveTextContent("复习精听");
+    expect(screen.getByTestId("nav-tab-library")).toHaveTextContent("词库笔记");
+    expect(screen.getByTestId("nav-tab-me")).toHaveTextContent("我的");
+
+    // Open active seed article on mobile -> renders EditorialProseReader (not legacy SyntaxXRayReader)
     await act(async () => {
       await useAppStore.getState().selectArticle(targetArticle.id);
       useAppStore.getState().setCommuteSubView("reader");
     });
-    expect(screen.getByTestId("syntax-xray-reader")).toBeInTheDocument();
+    expect(screen.getByTestId("editorial-prose-reader")).toBeInTheDocument();
     expect(screen.getByText(targetArticle.title)).toBeInTheDocument();
 
-    // Switch to desktop 1280px and verify slim 56px icon rail + Workbench
+    // Switch to desktop 1280px and verify slim 56px icon rail + lazy WorkbenchView
     setViewport(1280);
     await waitFor(() => {
       expect(screen.getByTestId("app-root")).toHaveAttribute(
@@ -75,7 +83,7 @@ describe("M0 Baseline Parity, 5-Slice Store & Book-Editorial Shell Contract", ()
         "desktop"
       );
     });
-    expect(screen.getByTestId("workbench-view")).toBeInTheDocument();
+    expect(await screen.findByTestId("workbench-view")).toBeInTheDocument();
     expect(screen.getByTestId("app-shell-bar").className).toContain("w-[56px]");
   });
 
@@ -152,5 +160,48 @@ describe("M0 Baseline Parity, 5-Slice Store & Book-Editorial Shell Contract", ()
     expect(document.documentElement.dataset.theme).toBe("ink");
     fireEvent.click(screen.getByTestId("console-theme-paper"));
     expect(document.documentElement.dataset.theme).toBe("paper");
+  });
+
+  it("sets data-platform='android-native' on Android Capacitor runtime and handles yudu:android-back cleanly", async () => {
+    document.documentElement.removeAttribute("data-platform");
+    vi.spyOn(Capacitor, "isNativePlatform").mockReturnValue(true);
+    vi.spyOn(Capacitor, "getPlatform").mockReturnValue("android");
+    vi.spyOn(nativeAudioBridge, "setSystemBarTheme").mockResolvedValue(undefined);
+    vi.spyOn(nativeAudioBridge, "moveTaskToBack").mockResolvedValue(undefined);
+    vi.spyOn(nativeAudioBridge, "addListener").mockResolvedValue({
+      remove: async () => {},
+    });
+
+    setViewport(390);
+    await act(async () => {
+      render(<App />);
+    });
+
+    expect(document.documentElement.getAttribute("data-platform")).toBe(
+      "android-native"
+    );
+
+    // Navigate to Review tab -> yudu:android-back returns to read tab -> next back shows double-back exit hint
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("nav-tab-review"));
+    });
+    expect(screen.getByTestId("app-root")).toHaveAttribute(
+      "data-active-tab",
+      "review"
+    );
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent("yudu:android-back", { cancelable: true }));
+    });
+    expect(screen.getByTestId("app-root")).toHaveAttribute(
+      "data-active-tab",
+      "read"
+    );
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent("yudu:android-back", { cancelable: true }));
+    });
+    expect(screen.getByText("再按一次返回桌面")).toBeInTheDocument();
+    document.documentElement.removeAttribute("data-platform");
   });
 });

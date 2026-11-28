@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { Capacitor } from "@capacitor/core";
 import {
   BarChart2,
   BookMarked,
@@ -9,21 +17,49 @@ import {
   Moon,
   Plus,
   Sun,
+  User,
 } from "lucide-react";
 import { CommuteView, ReviewHub } from "@/features/commute";
-import { DashboardView } from "@/features/dashboard";
 import { DossiersView } from "@/features/dossiers";
-import { SettingsConsole } from "@/features/settings";
-import { IngestionModal, WorkbenchView } from "@/features/workbench";
+import { LibraryView } from "@/features/library/LibraryView";
+import { MeView } from "@/features/me/MeView";
+import { SettingsConsole } from "@/features/settings/SettingsConsole";
+import { IngestionModal } from "@/features/workbench/IngestionModal";
 import { writePendingWorkbenchAnchor } from "@/features/workbench/types";
 import { nativeAudioBridge } from "@/lib/nativeAudioBridge";
 import { useReadingPrefs } from "@/lib/theme";
 import { useAppStore, type DesktopTab } from "@/store/useAppStore";
 
-export type AppTab = "read" | "review" | "notes" | "progress";
+const LazyWorkbenchView = lazy(() =>
+  import("@/features/workbench/WorkbenchView").then((m) => ({
+    default: m.WorkbenchView,
+  }))
+);
 
-const NAV_TABS: Array<{
-  id: AppTab;
+const LazyDashboardView = lazy(() =>
+  import("@/features/dashboard/DashboardView").then((m) => ({
+    default: m.DashboardView,
+  }))
+);
+
+export type MobileTab = "read" | "review" | "library" | "me";
+export type DesktopNavTab = "read" | "review" | "notes" | "progress";
+export type AppTab = MobileTab | DesktopNavTab;
+
+const MOBILE_NAV_TABS: Array<{
+  id: MobileTab;
+  label: string;
+  title: string;
+  Icon: typeof BookOpen;
+}> = [
+  { id: "read", label: "今日阅读", title: "今日阅读", Icon: BookOpen },
+  { id: "review", label: "复习精听", title: "复习精听", Icon: Layers },
+  { id: "library", label: "词库笔记", title: "词库笔记", Icon: BookMarked },
+  { id: "me", label: "我的", title: "我的", Icon: User },
+];
+
+const DESKTOP_NAV_TABS: Array<{
+  id: DesktopNavTab;
   label: string;
   title: string;
   Icon: typeof BookOpen;
@@ -58,6 +94,49 @@ function desktopTabToAppTab(tab: DesktopTab): AppTab {
   }
 }
 
+function resolveMobileTab(tab: AppTab): MobileTab {
+  switch (tab) {
+    case "review":
+      return "review";
+    case "library":
+    case "notes":
+      return "library";
+    case "me":
+    case "progress":
+      return "me";
+    case "read":
+    default:
+      return "read";
+  }
+}
+
+function resolveDesktopTab(tab: AppTab): DesktopNavTab {
+  switch (tab) {
+    case "review":
+      return "review";
+    case "notes":
+    case "library":
+      return "notes";
+    case "progress":
+    case "me":
+      return "progress";
+    case "read":
+    default:
+      return "read";
+  }
+}
+
+function DesktopChunkFallback() {
+  return (
+    <div
+      data-testid="desktop-view-loading"
+      className="min-h-[40vh] flex items-center justify-center text-sm text-[var(--text-tertiary)]"
+    >
+      正在加载工作台…
+    </div>
+  );
+}
+
 export default function App() {
   const viewModeOverride = useAppStore((s) => s.viewModeOverride);
   const desktopTab = useAppStore((s) => s.desktopTab);
@@ -82,6 +161,17 @@ export default function App() {
   );
 
   const prevDesktopTabRef = useRef<DesktopTab>(desktopTab);
+
+  // Tag native Android runtime so index.css suppresses duplicate WebView env(safe-area-inset-*)
+  useEffect(() => {
+    if (
+      typeof document !== "undefined" &&
+      Capacitor.isNativePlatform() &&
+      Capacitor.getPlatform() === "android"
+    ) {
+      document.documentElement.setAttribute("data-platform", "android-native");
+    }
+  }, []);
 
   useEffect(() => {
     void initializeApp();
@@ -136,6 +226,11 @@ export default function App() {
         : "desktop"
       : viewModeOverride;
 
+  const resolvedMobileTab = resolveMobileTab(activeTab);
+  const resolvedDesktopTab = resolveDesktopTab(activeTab);
+  const resolvedTab: AppTab =
+    effectiveMode === "mobile" ? resolvedMobileTab : resolvedDesktopTab;
+
   const handleSelectTab = useCallback(
     (tab: AppTab) => {
       setActiveTab(tab);
@@ -145,10 +240,10 @@ export default function App() {
       if (tab === "read") {
         prevDesktopTabRef.current = "workbench";
         setDesktopTab("workbench");
-      } else if (tab === "notes") {
+      } else if (tab === "notes" || tab === "library") {
         prevDesktopTabRef.current = "dossiers";
         setDesktopTab("dossiers");
-      } else if (tab === "progress") {
+      } else if (tab === "progress" || tab === "me") {
         prevDesktopTabRef.current = "dashboard";
         setDesktopTab("dashboard");
       }
@@ -185,8 +280,8 @@ export default function App() {
 
   const handleNavigateNotesFromReader = useCallback(() => {
     setMobileInReader(false);
-    handleSelectTab("notes");
-  }, [handleSelectTab]);
+    handleSelectTab(effectiveMode === "mobile" ? "library" : "notes");
+  }, [effectiveMode, handleSelectTab]);
 
   const handleImported = () => {
     setImportOpen(false);
@@ -201,7 +296,8 @@ export default function App() {
     }
   };
 
-  // Intercept Android hardware / edge-swipe back gesture so users step back smoothly instead of exiting
+  // Handle `yudu:android-back` AFTER MainActivity.java's `window.__yuduBackHandlers` stack:
+  // reader -> feed -> read tab -> double-back exit.
   useEffect(() => {
     if (typeof window === "undefined") return;
     let hintTimer: ReturnType<typeof setTimeout> | null = null;
@@ -216,12 +312,17 @@ export default function App() {
         setImportOpen(false);
         return;
       }
-      if (effectiveMode === "mobile" && activeTab === "read" && mobileInReader) {
+      if (
+        effectiveMode === "mobile" &&
+        resolvedMobileTab === "read" &&
+        mobileInReader
+      ) {
+        useAppStore.setState({ activeArticleId: null, activeBundle: null });
         setCommuteSubView("feed");
         setMobileInReader(false);
         return;
       }
-      if (activeTab !== "read") {
+      if (resolvedTab !== "read") {
         handleSelectTab("read");
         return;
       }
@@ -242,59 +343,87 @@ export default function App() {
       if (hintTimer) clearTimeout(hintTimer);
     };
   }, [
-    activeTab,
     effectiveMode,
     handleSelectTab,
     importOpen,
     mobileInReader,
+    resolvedMobileTab,
+    resolvedTab,
     setCommuteSubView,
     syncPopoverOpen,
   ]);
 
-  const currentTabMeta =
-    NAV_TABS.find((t) => t.id === activeTab) ?? NAV_TABS[0];
+  const currentMobileMeta =
+    MOBILE_NAV_TABS.find((t) => t.id === resolvedMobileTab) ??
+    MOBILE_NAV_TABS[0];
 
   const hideMobileChrome =
-    effectiveMode === "mobile" && activeTab === "read" && mobileInReader;
+    effectiveMode === "mobile" &&
+    resolvedMobileTab === "read" &&
+    mobileInReader;
 
   const hasSyncAttention = isOfflineSimulated || pendingOutboxCount > 0;
 
-  const renderPageContent = () => {
-    if (activeTab === "read") {
-      if (effectiveMode === "mobile") {
-        return (
-          <CommuteView
-            embeddedMode="read"
-            onReaderModeChange={setMobileInReader}
-            onOpenImport={() => setImportOpen(true)}
-            onNavigateNotes={handleNavigateNotesFromReader}
-          />
-        );
-      }
+  const renderDesktopContent = () => {
+    if (resolvedDesktopTab === "read") {
       return (
-        <WorkbenchView
+        <Suspense fallback={<DesktopChunkFallback />}>
+          <LazyWorkbenchView
+            onOpenImport={() => setImportOpen(true)}
+            onNavigateNotes={() => handleSelectTab("notes")}
+          />
+        </Suspense>
+      );
+    }
+
+    if (resolvedDesktopTab === "review") {
+      return <ReviewHub onOpenArticle={handleOpenArticleFromReview} />;
+    }
+
+    if (resolvedDesktopTab === "notes") {
+      return <DossiersView onJumpToWorkbench={handleJumpToArticle} />;
+    }
+
+    return (
+      <Suspense fallback={<DesktopChunkFallback />}>
+        <LazyDashboardView />
+      </Suspense>
+    );
+  };
+
+  const renderMobileContent = () => {
+    if (resolvedMobileTab === "read") {
+      return (
+        <CommuteView
+          embeddedMode="read"
+          onReaderModeChange={setMobileInReader}
           onOpenImport={() => setImportOpen(true)}
-          onNavigateNotes={() => handleSelectTab("notes")}
+          onNavigateNotes={handleNavigateNotesFromReader}
         />
       );
     }
 
-    if (activeTab === "review") {
+    if (resolvedMobileTab === "review") {
       return <ReviewHub onOpenArticle={handleOpenArticleFromReview} />;
     }
 
-    if (activeTab === "notes") {
-      return <DossiersView onJumpToWorkbench={handleJumpToArticle} />;
+    if (resolvedMobileTab === "library") {
+      return (
+        <LibraryView
+          onJumpToArticle={handleJumpToArticle}
+          onOpenArticle={handleOpenArticleFromReview}
+        />
+      );
     }
 
-    return <DashboardView />;
+    return <MeView onOpenSettings={() => setSyncPopoverOpen(true)} />;
   };
 
   return (
     <div
       data-testid="app-root"
       data-effective-mode={effectiveMode}
-      data-active-tab={activeTab}
+      data-active-tab={resolvedTab}
       className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]"
     >
       {effectiveMode === "desktop" ? (
@@ -327,10 +456,13 @@ export default function App() {
                 <span className="sr-only">导入文章</span>
               </button>
 
-              {/* 4 Unified Primary Icon Tabs */}
-              <nav aria-label="主功能导航" className="flex flex-col items-center gap-1.5 pt-1">
-                {NAV_TABS.map(({ id, label, Icon }) => {
-                  const active = activeTab === id;
+              {/* 4 Unified Desktop Rail Tabs */}
+              <nav
+                aria-label="主功能导航"
+                className="flex flex-col items-center gap-1.5 pt-1"
+              >
+                {DESKTOP_NAV_TABS.map(({ id, label, Icon }) => {
+                  const active = resolvedDesktopTab === id;
                   return (
                     <button
                       key={id}
@@ -346,7 +478,10 @@ export default function App() {
                           : "text-[var(--text-tertiary)] hover:bg-[var(--bg-subtle)]/70 hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      <Icon className="w-[19px] h-[19px]" strokeWidth={active ? 2.1 : 1.75} />
+                      <Icon
+                        className="w-[19px] h-[19px]"
+                        strokeWidth={active ? 2.1 : 1.75}
+                      />
                       <span className="sr-only">{label}</span>
                     </button>
                   );
@@ -410,7 +545,7 @@ export default function App() {
 
           {/* Main Desktop Canvas */}
           <main className="flex-1 min-w-0 bg-[var(--bg-canvas)]">
-            {renderPageContent()}
+            {renderDesktopContent()}
           </main>
         </div>
       ) : (
@@ -424,23 +559,11 @@ export default function App() {
               <div className="h-[52px] px-4 flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <span className="text-[17px] font-semibold tracking-tight text-[var(--text-primary)]">
-                    {currentTabMeta.title}
+                    {currentMobileMeta.title}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-0.5">
-                  {activeTab === "read" && (
-                    <button
-                      type="button"
-                      data-testid="open-import-btn"
-                      aria-label="导入文章"
-                      onClick={() => setImportOpen(true)}
-                      className="w-11 h-11 rounded-full inline-flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                    >
-                      <Plus className="w-5 h-5" />
-                    </button>
-                  )}
-
                   <button
                     type="button"
                     data-testid="sync-settings-btn"
@@ -467,10 +590,10 @@ export default function App() {
           <main
             className={`flex-1 min-w-0 ${hideMobileChrome ? "" : "pb-20"}`}
           >
-            {renderPageContent()}
+            {renderMobileContent()}
           </main>
 
-          {/* Native-Feeling Mobile Bottom Tab Bar (hidden inside full-focus Article Reader) */}
+          {/* Clean 4-Tab Mobile Bottom Navigation (今日阅读 / 复习精听 / 词库笔记 / 我的) */}
           {!hideMobileChrome && (
             <nav
               aria-label="底部导航"
@@ -478,8 +601,8 @@ export default function App() {
               className="fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md safe-bottom"
             >
               <div className="grid grid-cols-4 h-14 max-w-lg mx-auto">
-                {NAV_TABS.map(({ id, label, Icon }) => {
-                  const active = activeTab === id;
+                {MOBILE_NAV_TABS.map(({ id, label, Icon }) => {
+                  const active = resolvedMobileTab === id;
                   return (
                     <button
                       key={id}
@@ -493,7 +616,10 @@ export default function App() {
                           : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)] font-medium"
                       }`}
                     >
-                      <Icon className="w-5 h-5" strokeWidth={active ? 2.2 : 1.8} />
+                      <Icon
+                        className="w-5 h-5"
+                        strokeWidth={active ? 2.2 : 1.8}
+                      />
                       <span>{label}</span>
                     </button>
                   );

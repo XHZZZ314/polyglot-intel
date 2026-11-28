@@ -7,6 +7,7 @@ import type {
 
 export interface SteelmanWallProps {
   cards: ThesisCardRow[];
+  selectedDossierId?: string | null;
   dossiersById: Record<string, DossierRow>;
   articlesById: Record<string, StudyArticleRow>;
   onJumpToSource: (
@@ -17,14 +18,19 @@ export interface SteelmanWallProps {
 
 export function SteelmanWall({
   cards,
+  selectedDossierId,
   dossiersById,
   articlesById,
   onJumpToSource,
 }: SteelmanWallProps) {
-  if (cards.length === 0) {
+  const visibleCards = selectedDossierId
+    ? cards.filter((c) => c.dossier_id === selectedDossierId)
+    : cards;
+
+  if (visibleCards.length === 0) {
     return (
       <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-10 text-center text-sm text-[var(--text-tertiary)]">
-        当前分类下暂无可对比的观点笔记。
+        当前专题下暂无可对比的观点笔记。
       </div>
     );
   }
@@ -36,10 +42,10 @@ export function SteelmanWall({
           <Scale className="w-3.5 h-3.5 text-[var(--accent)]" />
           正反观点对比
         </span>
-        <span className="tabular-nums">共 {cards.length} 组</span>
+        <span className="tabular-nums">共 {visibleCards.length} 组</span>
       </div>
 
-      {cards.map((card) => {
+      {visibleCards.map((card) => {
         const dossier = dossiersById[card.dossier_id];
         const article = card.source_article_id
           ? articlesById[card.source_article_id]

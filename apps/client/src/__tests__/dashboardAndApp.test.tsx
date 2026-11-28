@@ -337,9 +337,9 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
         "desktop"
       );
     });
-    expect(screen.getByTestId("workbench-view")).toBeInTheDocument();
+    expect(await screen.findByTestId("workbench-view")).toBeInTheDocument();
 
-    // Switch desktop tabs: read -> notes -> progress -> review
+    // Switch desktop tabs: read -> notes -> progress -> read
     await act(async () => {
       fireEvent.click(screen.getByTestId("nav-tab-notes"));
     });
@@ -348,12 +348,12 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
     await act(async () => {
       fireEvent.click(screen.getByTestId("nav-tab-progress"));
     });
-    expect(screen.getByTestId("dashboard-view")).toBeInTheDocument();
+    expect(await screen.findByTestId("dashboard-view")).toBeInTheDocument();
 
     await act(async () => {
       fireEvent.click(screen.getByTestId("nav-tab-read"));
     });
-    expect(screen.getByTestId("workbench-view")).toBeInTheDocument();
+    expect(await screen.findByTestId("workbench-view")).toBeInTheDocument();
 
     // Manual preview override to mobile via Sync & Settings Popover
     await act(async () => {
@@ -521,8 +521,9 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
     await act(async () => {
       fireEvent.click(screen.getByTestId("nav-tab-progress"));
     });
+    const dashView = await screen.findByTestId("dashboard-view");
     assertNoForbidden(container.textContent ?? "");
-    assertNoJargon(screen.getByTestId("dashboard-view").textContent ?? "");
+    assertNoJargon(dashView.textContent ?? "");
   });
 
   it("supports DossiersView mobile back navigation toggle and clean plain-Chinese copy", () => {
@@ -640,14 +641,14 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
       render(<App />);
     });
 
-    // Desktop: Review tab -> Thesis cards -> 查看原文 -> opens Workbench reader
+    // Desktop: Review tab -> 待回顾标记 -> 查看原文 -> opens Workbench reader
     await act(async () => {
       fireEvent.click(screen.getByTestId("nav-tab-review"));
     });
     expect(screen.getByTestId("review-hub")).toBeInTheDocument();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("review-tab-thesis"));
+      fireEvent.click(screen.getByTestId("review-tab-flags"));
     });
     const sourceBtnDesktop = screen.getByRole("button", { name: /查看原文/ });
     await act(async () => {
@@ -663,7 +664,7 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
     });
     expect(screen.queryByTestId("review-hub")).not.toBeInTheDocument();
 
-    // Mobile: Review tab -> Thesis cards -> 查看原文 -> opens Commute reader directly
+    // Mobile: Review tab -> 待回顾标记 -> 查看原文 -> opens Commute EditorialProseReader directly
     setViewportWidth(390);
     await waitFor(() => {
       expect(screen.getByTestId("app-root")).toHaveAttribute(
@@ -678,7 +679,7 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
     expect(screen.getByTestId("review-hub")).toBeInTheDocument();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("review-tab-thesis"));
+      fireEvent.click(screen.getByTestId("review-tab-flags"));
     });
     const sourceBtnMobile = screen.getByRole("button", { name: /查看原文/ });
     await act(async () => {
@@ -691,8 +692,95 @@ describe("Learning Progress Dashboard, 92 Kana / DE Phonics Matrix & Responsive 
         "read"
       );
       expect(screen.getByTestId("commute-view")).toBeInTheDocument();
+      expect(screen.getByTestId("editorial-prose-reader")).toBeInTheDocument();
     });
     expect(useAppStore.getState().commuteSubView).toBe("reader");
+  });
+
+  it("renders clean 4-tab mobile IA (今日阅读 / 复习精听 / 词库笔记 / 我的), LibraryView search/filter, MeView 3-metric progress & Sepia theme, and DossiersView single-dossier SteelmanWall + Android back", async () => {
+    setViewportWidth(390);
+    await act(async () => {
+      render(<App />);
+    });
+
+    // Mobile bottom nav has strictly 4 tabs without DashboardView
+    const bottomNav = screen.getByTestId("mobile-bottom-nav");
+    expect(bottomNav.querySelectorAll("button")).toHaveLength(4);
+    expect(screen.queryByTestId("nav-tab-progress")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("dashboard-view")).not.toBeInTheDocument();
+
+    // 1. Switch to 词库笔记 (LibraryView) -> search & filter vocab, switch to Dossiers
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("nav-tab-library"));
+    });
+    expect(screen.getByTestId("library-view")).toBeInTheDocument();
+    expect(screen.getByTestId("library-vocab-list")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId("library-vocab-search"), {
+      target: { value: "tail" },
+    });
+    expect(screen.getByTestId("library-word-en-tail")).toBeInTheDocument();
+    expect(screen.queryByTestId("library-word-en-pare")).not.toBeInTheDocument();
+
+    // Clear search and filter mastered
+    fireEvent.change(screen.getByTestId("library-vocab-search"), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByTestId("library-fam-mastered"));
+    expect(screen.getByTestId("library-word-en-repo")).toBeInTheDocument();
+    expect(screen.queryByTestId("library-word-en-tail")).not.toBeInTheDocument();
+
+    // Switch to 专题笔记 (DossiersView) inside LibraryView
+    fireEvent.click(screen.getByTestId("library-tab-dossiers"));
+    expect(screen.getByTestId("dossiers-view")).toBeInTheDocument();
+
+    // Drill into first dossier -> verify SteelmanWall filters strictly to selected dossier
+    fireEvent.click(
+      screen.getByTestId("dossier-item-us-treasury-liquidity-plumbing")
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "正反对比" }));
+    const wall = screen.getByTestId("steelman-wall");
+    expect(wall).toHaveTextContent("共 1 组");
+    expect(
+      screen.getByTestId("steelman-row-55555555-5555-4555-8555-555555555501")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("steelman-row-55555555-5555-4555-8555-555555555502")
+    ).not.toBeInTheDocument();
+
+    // Android hardware back handler registered on window.__yuduBackHandlers returns to dossier list
+    const backStack = (window as Window & { __yuduBackHandlers?: Array<() => boolean> })
+      .__yuduBackHandlers;
+    expect(Array.isArray(backStack) && backStack.length > 0).toBe(true);
+    act(() => {
+      const handled = backStack![backStack!.length - 1]();
+      expect(handled).toBe(true);
+    });
+    expect(screen.getByTestId("dossiers-list-pane").className).not.toContain(
+      "hidden lg:flex"
+    );
+
+    // 2. Switch to 我的 (MeView) -> verify real 3-metric progress, Sepia theme & full settings trigger
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("nav-tab-me"));
+    });
+    expect(screen.getByTestId("me-view")).toBeInTheDocument();
+    expect(screen.getByTestId("me-progress-card")).toBeInTheDocument();
+    expect(screen.getByTestId("me-metric-articles")).toBeInTheDocument();
+    expect(screen.getByTestId("me-metric-vocab")).toBeInTheDocument();
+    expect(screen.getByTestId("me-metric-due")).toBeInTheDocument();
+    expect(screen.getByTestId("me-sync-card")).toBeInTheDocument();
+    expect(screen.queryByTestId("dashboard-view")).not.toBeInTheDocument();
+
+    // Toggle Sepia (暖羊皮) theme
+    fireEvent.click(screen.getByTestId("me-theme-sepia"));
+    expect(document.documentElement.dataset.theme).toBe("sepia");
+
+    // Open full SettingsConsole from MeView
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("me-open-settings-btn"));
+    });
+    expect(screen.getByTestId("sync-settings-popover")).toBeInTheDocument();
   });
 
   it("exposes collapsible Connection & AI Settings in Sync Popover, persists locally, tests Worker connection, and emits zero forbidden copy", async () => {
