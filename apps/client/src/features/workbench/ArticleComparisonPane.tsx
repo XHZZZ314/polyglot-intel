@@ -683,7 +683,7 @@ export function ArticleComparisonPane({
   return (
     <article
       aria-label="文章正文阅读区"
-      className="max-w-[var(--reader-max-width,680px)] mx-auto px-6 sm:px-8 py-8 sm:py-10 pb-36"
+      className="max-w-[var(--reader-max-width,680px)] mx-auto px-6 sm:px-8 pt-8 sm:pt-10 pb-36"
     >
       {/* Clean Editorial Header */}
       <header className="space-y-4 pb-6 border-b border-[var(--border-subtle)]">
