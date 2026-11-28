@@ -1,21 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import { nativeAudioBridge } from "./nativeAudioBridge";
 
-export type ReadingTheme = "paper" | "ink" | "night";
-export type LegacyReadingTheme = ReadingTheme | "light" | "dark";
+export type ThemeId = "paper" | "sepia" | "ink" | "night";
+export type ReadingTheme = ThemeId;
+export type LegacyReadingTheme = ThemeId | "light" | "dark";
 export type ReaderFontSize = "sm" | "md" | "lg";
 export type ReaderFontFamily = "sans" | "serif";
 export type ReaderMeasure = "narrow" | "standard" | "wide";
 export type FuriganaMode = "auto" | "show" | "hide";
-export type ReadingLens = "calm" | "vocab" | "veil" | "xray";
+export type ReadingLayer = "immersion" | "bilingual" | "full_zh" | "deep";
 
 export interface ReadingPrefs {
-  theme: ReadingTheme;
+  theme: ThemeId;
   fontSize: ReaderFontSize;
   fontFamily: ReaderFontFamily;
   measure: ReaderMeasure;
   furiganaMode: FuriganaMode;
-  readingLens: ReadingLens;
+  readingLayer: ReadingLayer;
 }
 
 const PREFS_STORAGE_KEY = "app-reading-prefs";
@@ -27,7 +28,7 @@ const DEFAULT_PREFS: ReadingPrefs = {
   fontFamily: "serif",
   measure: "standard",
   furiganaMode: "auto",
-  readingLens: "vocab",
+  readingLayer: "immersion",
 };
 
 const FONT_SIZE_PX: Record<ReaderFontSize, string> = {
@@ -50,8 +51,9 @@ const MEASURE_CH: Record<ReaderMeasure, string> = {
 
 const listeners = new Set<(prefs: ReadingPrefs) => void>();
 
-export function normalizeTheme(v: unknown): ReadingTheme {
+export function normalizeTheme(v: unknown): ThemeId {
   if (v === "paper" || v === "light") return "paper";
+  if (v === "sepia") return "sepia";
   if (v === "ink") return "ink";
   if (v === "night" || v === "dark") return "night";
   return DEFAULT_PREFS.theme;
@@ -73,8 +75,13 @@ function isValidFuriganaMode(v: unknown): v is FuriganaMode {
   return v === "auto" || v === "show" || v === "hide";
 }
 
-function isValidReadingLens(v: unknown): v is ReadingLens {
-  return v === "calm" || v === "vocab" || v === "veil" || v === "xray";
+function isValidReadingLayer(v: unknown): v is ReadingLayer {
+  return (
+    v === "immersion" ||
+    v === "bilingual" ||
+    v === "full_zh" ||
+    v === "deep"
+  );
 }
 
 function sanitizePrefs(
@@ -92,9 +99,9 @@ function sanitizePrefs(
     furiganaMode: isValidFuriganaMode(raw?.furiganaMode)
       ? raw.furiganaMode
       : DEFAULT_PREFS.furiganaMode,
-    readingLens: isValidReadingLens(raw?.readingLens)
-      ? raw.readingLens
-      : DEFAULT_PREFS.readingLens,
+    readingLayer: isValidReadingLayer(raw?.readingLayer)
+      ? raw.readingLayer
+      : DEFAULT_PREFS.readingLayer,
   };
 }
 
@@ -139,7 +146,7 @@ export function applyReadingPrefs(prefs: ReadingPrefs): void {
   root.dataset.readerFont = clean.fontFamily;
   root.dataset.readerMeasure = clean.measure;
   root.dataset.furiganaMode = clean.furiganaMode;
-  root.dataset.readingLens = clean.readingLens;
+  root.dataset.readingLayer = clean.readingLayer;
   root.classList.toggle("dark", clean.theme === "night");
 
   root.style.setProperty("--reader-font-size", FONT_SIZE_PX[clean.fontSize]);
@@ -159,7 +166,9 @@ export function applyReadingPrefs(prefs: ReadingPrefs): void {
     root.classList.remove("theme-switching");
   }
 
-  void nativeAudioBridge.setSystemBarTheme({ theme: clean.theme });
+  const nativeBarTheme: "paper" | "ink" | "night" =
+    clean.theme === "sepia" ? "paper" : clean.theme;
+  void nativeAudioBridge.setSystemBarTheme({ theme: nativeBarTheme });
 }
 
 export function saveReadingPrefs(prefs: ReadingPrefs): void {
@@ -264,9 +273,9 @@ export function useReadingPrefs() {
     [updatePrefs]
   );
 
-  const setReadingLens = useCallback(
-    (readingLens: ReadingLens) => {
-      updatePrefs((curr) => ({ ...curr, readingLens }));
+  const setReadingLayer = useCallback(
+    (readingLayer: ReadingLayer) => {
+      updatePrefs((curr) => ({ ...curr, readingLayer }));
     },
     [updatePrefs]
   );
@@ -279,6 +288,6 @@ export function useReadingPrefs() {
     setFontFamily,
     setMeasure,
     setFuriganaMode,
-    setReadingLens,
+    setReadingLayer,
   };
 }

@@ -1280,16 +1280,12 @@ function buildSentenceTargets(
     }
     usedLemmas.add(key);
     occupied.push([cand.startCp, cand.endCp]);
-    const hasRealGloss = !cand.gloss.startsWith("点击查词：");
     chosen.push({
       lemma: cand.lemma,
       charRange: [cand.startCp, cand.endCp],
       scaffoldTier: cand.tier,
       inlineGloss: cand.gloss,
-      mcqChoices:
-        cand.tier === 1 && hasRealGloss
-          ? [cand.gloss, "与当前语境无关的干扰义项"]
-          : [],
+      mcqChoices: [],
       etymologyOrTransfer: cand.etymology,
       falseFriendNote: cand.falseFriend,
     });
@@ -1527,6 +1523,174 @@ export function parseLocalArticleToBundle(input: ParseLocalArticleInput): {
     executivePulse: {
       coreThesis: pulse.coreThesis,
       causalChain: pulse.causalChain,
+      knownConceptsFolded: [],
+    },
+    audioTrack: null,
+    paragraphs,
+    triLingualRelayAttach: null,
+  };
+
+  return { article, bundle };
+}
+
+export interface QueuedPcCaptureInput {
+  articleId?: string;
+  userId?: string;
+  url?: string;
+  title?: string;
+  text?: string;
+  lang?: CoreLang | "auto";
+  domain?: Domain | "auto";
+  publishedAt?: string;
+}
+
+/**
+ * Builds a clean, lightweight queued capture (`deep_analysis_status: "queued"`)
+ * for PC Pass 0 + 2-Pass LLM + TTS recomputation.
+ * Deliberately omits MyMemory fake sentence translations and synthetic MCQ distractors.
+ */
+export function buildQueuedCaptureArticleAndBundle(
+  input: QueuedPcCaptureInput
+): {
+  article: StudyArticleRow;
+  bundle: StudyBundle;
+} {
+  const articleId = input.articleId ?? makeUuid();
+  const userId = input.userId ?? USER_ID ?? DEFAULT_USER_ID;
+  const nowIso = input.publishedAt ?? new Date().toISOString();
+  const cleanUrl = input.url?.trim() || null;
+  const cleanText = input.text?.trim() || "";
+
+  let hostname = "移动端采集";
+  if (cleanUrl && /^https?:\/\//i.test(cleanUrl)) {
+    try {
+      hostname = new URL(cleanUrl).hostname.replace(/^www\./i, "");
+    } catch {
+      hostname = "移动端采集";
+    }
+  }
+
+  const rawParagraphs = cleanText ? splitParagraphs(cleanText) : [];
+  const safeParagraphs =
+    rawParagraphs.length > 0
+      ? rawParagraphs
+      : [
+          cleanUrl
+            ? `Queued URL for PC deep analysis: ${cleanUrl}`
+            : input.title?.trim() || "Queued capture for PC deep analysis.",
+        ];
+
+  const fullBody = safeParagraphs.join("\n\n");
+  const resolvedLang: CoreLang =
+    input.lang && input.lang !== "auto"
+      ? input.lang
+      : detectLanguage(cleanText || input.title || "");
+  const title =
+    input.title?.trim() ||
+    (rawParagraphs[0]
+      ? rawParagraphs[0].slice(0, 72).replace(/\s+$/, "")
+      : cleanUrl
+      ? `${hostname} 待解析文章`
+      : "待深度解析文章");
+  const domain: Domain =
+    input.domain && input.domain !== "auto"
+      ? input.domain
+      : detectDomain(title, fullBody);
+
+  let audioCursor = 0;
+  let sentenceCounter = 0;
+
+  const paragraphs: StudyParagraph[] = safeParagraphs.map((paraText, pIdx) => {
+    const pid = `p${pIdx + 1}`;
+    const paraStart = Number(audioCursor.toFixed(1));
+    const rawSentences = splitSentences(paraText, resolvedLang);
+    const sentences: StudySentence[] = rawSentences.map((sentText) => {
+      sentenceCounter += 1;
+      const sid = `s${sentenceCounter}`;
+      const dur = estimateSentenceDurationSec(sentText, resolvedLang);
+      const sStart = Number(audioCursor.toFixed(1));
+      audioCursor += dur;
+      const sEnd = Number(audioCursor.toFixed(1));
+
+      return {
+        sid,
+        audioStartSec: sStart,
+        audioEndSec: sEnd,
+        rawText: sentText,
+        zhTranslation: "",
+        translationStatus: "pending",
+        xray: {
+          subjectRanges: [],
+          verbRanges: [],
+          objectRanges: [],
+          dimClauseRanges: [],
+          syntaxArcs: [],
+        },
+        targets: [],
+        jaDeMorphology: null,
+        contextualNotes: [],
+      };
+    });
+    const paraEnd = Number(Math.max(paraStart + 1, audioCursor).toFixed(1));
+    return {
+      pid,
+      isFoldedL1Concept: false,
+      foldedSummaryZh: null,
+      audioStartSec: paraStart,
+      audioEndSec: paraEnd,
+      sentences,
+      inlineAssets: [],
+    };
+  });
+
+  const totalDurationSec = Number(Math.max(5, audioCursor).toFixed(1));
+  const queuedThesis =
+    "已加入电脑端深度解析队列（Pass 0 词典预注 + 双通道精讲 + 原声配音），完成后将自动热更新。";
+
+  const article: StudyArticleRow = {
+    id: articleId,
+    user_id: userId,
+    source_id: null,
+    same_event_cluster_id: null,
+    funnel_stage: "L2_BUNDLE",
+    ingest_origin: cleanUrl && !cleanText ? "manual_url" : "bookmarklet",
+    lang: resolvedLang,
+    domain,
+    title,
+    original_url: cleanUrl,
+    pulse_summary_zh: {
+      thesis: queuedThesis,
+      causal_chain: [],
+      worth_reading_reason: "等待电脑端深度解析完成后自动同步 v1.1 精读包。",
+    },
+    r2_bundle_key: null,
+    r2_audio_key: null,
+    audio_duration_sec: totalDurationSec,
+    is_pinned: true,
+    read_status: "unread",
+    published_at: nowIso,
+    expires_at: null,
+    created_at: nowIso,
+    bundle_updated_at: null,
+    deep_analysis_status: "queued",
+  };
+
+  const bundle: StudyBundle = {
+    bundleVersion: "1.0",
+    articleId,
+    lang: resolvedLang,
+    renderMode: "FULL_ARTICLE",
+    domain,
+    title,
+    sourceMeta: {
+      publisher: hostname,
+      publishedAt: nowIso,
+      originalUrl: cleanUrl,
+      hasLocalPdf: false,
+    },
+    executivePulse: {
+      coreThesis: queuedThesis,
+      causalChain: [],
       knownConceptsFolded: [],
     },
     audioTrack: null,
@@ -2421,10 +2585,24 @@ export interface WordLookupResult {
   source: DictLookupSource;
 }
 
+/**
+ * v3.1: MyMemory sentence translation is deprecated for new captures;
+ * PC Worker LLM 2-pass bundles and `/api/articles/{id}/translate-sentence` replace it.
+ */
+export const MYMEMORY_SENTENCE_TRANSLATION_DEPRECATED = true;
+
+/**
+ * @deprecated Use Worker LLM translation (`api.postTranslateSentence`) or PC-computed StudyBundle v1.1 translations.
+ * Kept for legacy fallback compatibility; pass `{ allowLegacyMyMemory: false }` to disable MyMemory network calls.
+ */
 export async function translateTextOnline(
   text: string,
-  lang: CoreLang
+  lang: CoreLang,
+  options?: { allowLegacyMyMemory?: boolean }
 ): Promise<string | null> {
+  if (options?.allowLegacyMyMemory === false) {
+    return null;
+  }
   const cleaned = text.replace(/\s+/g, " ").trim();
   if (!cleaned) return null;
   const clipped = cleaned.slice(0, 450);

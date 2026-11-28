@@ -1,6 +1,7 @@
 import {
   DEFAULT_USER_ID,
   type CommuteFlagRow,
+  type ContextualNote,
   type CoreLang,
   type DossierPurifyRequest,
   type DossierRow,
@@ -10,6 +11,7 @@ import {
   type OutboxEvent,
   type ScaffoldTier,
   type StudyArticleRow,
+  type StudyBundle,
   type StudyTarget,
   type ThesisCardRow,
   type TrackARequest,
@@ -43,6 +45,7 @@ import {
   SEED_THESIS_CARDS,
 } from "@/lib/seedData";
 import {
+  isSupabaseConfigured,
   syncKanaPhonicsToSupabase,
   updateArticleStatusInSupabase,
   updateCommuteFlagStatusInSupabase,
@@ -58,7 +61,11 @@ import {
   buildDynamicMetricsFromSlice,
   findSentenceInBundle,
   makeUuid,
+  resolveWordContextLocal,
   updateBundleTargetsForLemma,
+  type AddWordToLexicalLedgerParams,
+  type LookupWordInContextOptions,
+  type ResolvedWordContext,
   type SliceContext,
   type StoreGet,
   type StoreSet,
@@ -92,13 +99,163 @@ export function createStudySlice(
       });
     },
 
-    addWordToLexicalLedger: async (params) => {
+    lookupWordInContext: async (
+      articleId: string,
+      sentenceId: string,
+      surface: string,
+      options?: LookupWordInContextOptions
+    ): Promise<ResolvedWordContext> => {
+      const state = get();
+      const bundle = state.bundlesById[articleId] ?? state.activeBundle ?? null;
+      const local = resolveWordContextLocal(
+        bundle,
+        sentenceId,
+        surface,
+        options?.lemma
+      );
+
+      if (local.contextMeaningZh && !options?.forceRemote) {
+        return local;
+      }
+
+      if (state.isOfflineSimulated || !isWorkerReachableConfigured()) {
+        return local;
+      }
+
+      let paragraphId = options?.paragraphId;
+      let sentenceText: string | undefined;
+      if (bundle) {
+        for (const para of bundle.paragraphs) {
+          const hit = para.sentences.find((s) => s.sid === sentenceId);
+          if (hit) {
+            paragraphId = paragraphId ?? para.pid;
+            sentenceText = hit.rawText;
+            break;
+          }
+        }
+      }
+
+      try {
+        const res = await api.lookupWordInContext(articleId, {
+          user_id: USER_ID,
+          surface: local.surface || surface,
+          lemma: options?.lemma ?? local.lemma,
+          paragraphId: paragraphId ?? null,
+          sentenceId,
+          sentenceText: sentenceText ?? null,
+          phraseContext: options?.phraseContext ?? null,
+        });
+
+        const mergedBaseMeanings =
+          Array.isArray(res.baseMeanings) && res.baseMeanings.length > 0
+            ? res.baseMeanings
+            : local.baseMeanings;
+        const resolvedLemma = res.lemma?.trim() || local.lemma;
+        const resolvedSurface = res.surface?.trim() || local.surface;
+        const isPhrase =
+          local.isPhrase ||
+          resolvedSurface.includes(" ") ||
+          resolvedLemma.includes(" ");
+
+        const newNote: ContextualNote = {
+          id: `ctx_${sentenceId}_${resolvedLemma.toLowerCase().replace(/\s+/g, "_")}`,
+          surface: resolvedSurface,
+          lemma: resolvedLemma,
+          isPhrase,
+          pos: res.pos ?? local.pos ?? null,
+          ipaOrReading: res.ipaOrReading ?? local.ipaOrReading ?? null,
+          contextMeaningZh: res.contextMeaningZh,
+          baseMeaningContrastZh: res.baseMeaningContrastZh ?? null,
+          nuanceBridgeZh: res.nuanceBridgeZh ?? null,
+          grammarRoleZh: res.grammarRoleZh ?? null,
+          collocation: res.collocation ?? null,
+          occurrencePids: local.occurrencePids,
+          isHighlightTarget: false,
+          isEphemeral: local.isEphemeral ?? false,
+        };
+
+        if (bundle && state.bundlesById[articleId]) {
+          set((prev) => {
+            const curBundle = prev.bundlesById[articleId];
+            if (!curBundle) return prev;
+            let touched = false;
+            const nextBundle: StudyBundle = {
+              ...curBundle,
+              paragraphs: curBundle.paragraphs.map((para) => ({
+                ...para,
+                sentences: para.sentences.map((sent) => {
+                  if (sent.sid !== sentenceId) return sent;
+                  touched = true;
+                  const existingNotes = Array.isArray(sent.contextualNotes)
+                    ? sent.contextualNotes
+                    : [];
+                  const filtered = existingNotes.filter(
+                    (n) =>
+                      n.id !== newNote.id &&
+                      !(
+                        n.lemma.toLowerCase() === newNote.lemma.toLowerCase() &&
+                        n.surface.toLowerCase() === newNote.surface.toLowerCase()
+                      )
+                  );
+                  return {
+                    ...sent,
+                    contextualNotes: [...filtered, newNote],
+                  };
+                }),
+              })),
+            };
+            if (!touched) return prev;
+            const nextBundles = {
+              ...prev.bundlesById,
+              [articleId]: nextBundle,
+            };
+            return {
+              bundlesById: nextBundles,
+              activeBundle:
+                prev.activeArticleId === articleId
+                  ? nextBundle
+                  : prev.activeBundle,
+            };
+          });
+          await ctx.persistCurrentState([articleId]);
+        }
+
+        return {
+          ...local,
+          surface: resolvedSurface,
+          lemma: resolvedLemma,
+          pos: res.pos ?? local.pos,
+          ipaOrReading: res.ipaOrReading ?? local.ipaOrReading,
+          contextMeaningZh: res.contextMeaningZh || local.contextMeaningZh,
+          baseMeanings: mergedBaseMeanings,
+          baseMeaningContrastZh:
+            res.baseMeaningContrastZh ?? local.baseMeaningContrastZh,
+          nuanceBridgeZh: res.nuanceBridgeZh ?? local.nuanceBridgeZh,
+          grammarRoleZh: res.grammarRoleZh ?? local.grammarRoleZh,
+          collocation: res.collocation ?? local.collocation,
+          isPhrase,
+          source: res.source,
+          loading: false,
+        };
+      } catch {
+        return local;
+      }
+    },
+
+    addWordToLexicalLedger: async (params: AddWordToLexicalLedgerParams) => {
       const lemma = params.lemma.trim();
       if (!lemma) return;
       const nowIso = new Date().toISOString();
       const normalized = lemma.toLowerCase();
+      const eventId = makeUuid();
+      const preferredGloss =
+        params.meaningZh?.trim() ||
+        params.contextMeaningZh?.trim() ||
+        params.baseMeaningZh?.trim() ||
+        "";
 
       let savedRow: LexicalLedgerRow | null = null;
+      let changedBundleIds: string[] = [];
       set((prev) => {
         const idx = prev.lexicalLedger.findIndex(
           (row) =>
@@ -119,10 +276,45 @@ export function createStudySlice(
           const updated: LexicalLedgerRow = {
             ...existing,
             surface_forms: surfaceForms,
-            zh_core_gloss:
-              params.meaningZh?.trim() || existing.zh_core_gloss || lemma,
+            zh_core_gloss: preferredGloss || existing.zh_core_gloss || lemma,
             spoken_counterpart:
               existing.spoken_counterpart ?? params.phonetic?.trim() ?? null,
+            context_sentence:
+              params.contextSentence !== undefined
+                ? params.contextSentence
+                : existing.context_sentence ?? null,
+            context_translation_zh:
+              params.contextTranslationZh !== undefined
+                ? params.contextTranslationZh
+                : existing.context_translation_zh ?? null,
+            context_meaning_zh:
+              params.contextMeaningZh !== undefined
+                ? params.contextMeaningZh
+                : existing.context_meaning_zh ?? null,
+            base_meaning_zh:
+              params.baseMeaningZh !== undefined
+                ? params.baseMeaningZh
+                : existing.base_meaning_zh ?? null,
+            nuance_bridge_zh:
+              params.nuanceBridgeZh !== undefined
+                ? params.nuanceBridgeZh
+                : existing.nuance_bridge_zh ?? null,
+            source_article_id:
+              params.sourceArticleId !== undefined
+                ? params.sourceArticleId
+                : existing.source_article_id ?? null,
+            audio_r2_key:
+              params.audioR2Key !== undefined
+                ? params.audioR2Key
+                : existing.audio_r2_key ?? null,
+            audio_clip_start_sec:
+              params.audioClipStartSec !== undefined
+                ? params.audioClipStartSec
+                : existing.audio_clip_start_sec ?? null,
+            audio_clip_end_sec:
+              params.audioClipEndSec !== undefined
+                ? params.audioClipEndSec
+                : existing.audio_clip_end_sec ?? null,
           };
           savedRow = updated;
           newTier = updated.scaffold_tier;
@@ -139,7 +331,7 @@ export function createStudySlice(
               ? Array.from(new Set([lemma, params.surfaceForm]))
               : [lemma],
             pos_or_kind: "vocab",
-            zh_core_gloss: params.meaningZh?.trim() || lemma,
+            zh_core_gloss: preferredGloss || lemma,
             spoken_counterpart: params.phonetic?.trim() || null,
             false_friend_note: null,
             scaffold_tier: 0,
@@ -153,6 +345,15 @@ export function createStudySlice(
               Date.now() + 24 * 3600 * 1000
             ).toISOString(),
             fsrs_card_raw: {},
+            context_sentence: params.contextSentence ?? null,
+            context_translation_zh: params.contextTranslationZh ?? null,
+            context_meaning_zh: params.contextMeaningZh ?? null,
+            base_meaning_zh: params.baseMeaningZh ?? null,
+            nuance_bridge_zh: params.nuanceBridgeZh ?? null,
+            source_article_id: params.sourceArticleId ?? null,
+            audio_r2_key: params.audioR2Key ?? null,
+            audio_clip_start_sec: params.audioClipStartSec ?? null,
+            audio_clip_end_sec: params.audioClipEndSec ?? null,
           };
           savedRow = created;
           newTier = 0;
@@ -164,6 +365,9 @@ export function createStudySlice(
           params.lang,
           lemma,
           newTier
+        );
+        changedBundleIds = Object.keys(nextBundles).filter(
+          (aid) => nextBundles[aid] !== prev.bundlesById[aid]
         );
         return {
           lexicalLedger: nextLedger,
@@ -178,10 +382,29 @@ export function createStudySlice(
         };
       });
 
-      await ctx.persistCurrentState();
-      if (savedRow && !get().isOfflineSimulated) {
+      await ctx.enqueueFsrsEvent({
+        event_id: eventId,
+        kind: "lookup",
+        lang: params.lang,
+        lemma,
+        rating: 1,
+        surface_form: params.surfaceForm ?? null,
+        created_at: nowIso,
+        context_sentence: params.contextSentence ?? null,
+        context_translation_zh: params.contextTranslationZh ?? null,
+        context_meaning_zh: params.contextMeaningZh ?? null,
+        base_meaning_zh: params.baseMeaningZh ?? null,
+        nuance_bridge_zh: params.nuanceBridgeZh ?? null,
+        source_article_id: params.sourceArticleId ?? null,
+        audio_r2_key: params.audioR2Key ?? null,
+        audio_clip_start_sec: params.audioClipStartSec ?? null,
+        audio_clip_end_sec: params.audioClipEndSec ?? null,
+      });
+      await ctx.persistCurrentState(changedBundleIds);
+      if (savedRow && !get().isOfflineSimulated && isSupabaseConfigured()) {
         void upsertLexicalRowToSupabase(savedRow, USER_ID);
       }
+      ctx.scheduleBackgroundOutboxFlush();
     },
 
     recordLookup: async (
@@ -437,6 +660,7 @@ export function createStudySlice(
         created_at: nowIso,
       });
       await ctx.persistCurrentState();
+      ctx.scheduleBackgroundOutboxFlush();
     },
 
     slashMastered: async (lang: CoreLang, lemma: string) => {
@@ -537,9 +761,10 @@ export function createStudySlice(
         created_at: nowIso,
       });
       await ctx.persistCurrentState();
-      if (updatedRow && !get().isOfflineSimulated) {
+      if (updatedRow && !get().isOfflineSimulated && isSupabaseConfigured()) {
         void upsertLexicalRowToSupabase(updatedRow, USER_ID);
       }
+      ctx.scheduleBackgroundOutboxFlush();
     },
 
     reviewThesisCard: async (thesisCardId: string, rating: FsrsRating) => {

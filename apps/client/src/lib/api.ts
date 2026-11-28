@@ -2,11 +2,13 @@ import type {
   ArticleBundleResponse,
   ArticleListResponse,
   ArticleResponse,
+  BundleLang,
   CommuteInboxResponse,
   CreateCommuteFlagRequest,
   CreateCommuteFlagResponse,
   DailyStudyPlanRow,
   DashboardMetricsResponse,
+  Domain,
   DossierListResponse,
   DossierPurifyRequest,
   DossierPurifyResponse,
@@ -20,6 +22,8 @@ import type {
   IngestPdfMeta,
   IngestUrlRequest,
   JobAcceptedResponse,
+  LookupWordRequest,
+  LookupWordResponse,
   MetabolizeResponse,
   ReadStatus,
   RunFlagPrewarmerResponse,
@@ -260,10 +264,29 @@ export async function ingestBookmarklet(
   return res;
 }
 
+// 5b. Convenience text capture wrapper -> POST /api/ingest/bookmarklet
+export async function ingestText(req: {
+  user_id?: string | null;
+  url?: string | null;
+  title?: string | null;
+  text: string;
+  domain?: Domain | null;
+  lang?: BundleLang | null;
+}): Promise<ArticleBundleResponse> {
+  return ingestBookmarklet({
+    user_id: req.user_id ?? USER_ID,
+    url: req.url?.trim() || "local://capture",
+    title: req.title ?? null,
+    content_text: req.text,
+    domain: req.domain ?? null,
+    lang: req.lang ?? null,
+  });
+}
+
 // 6. POST /api/ingest/pdf
 export async function ingestPdf(
   file: File | Blob,
-  meta?: IngestPdfMeta
+  meta?: IngestPdfMeta & { lang?: BundleLang | "auto" | null }
 ): Promise<ArticleBundleResponse> {
   const form = new FormData();
   const fileName =
@@ -272,6 +295,7 @@ export async function ingestPdf(
   form.append("user_id", meta?.user_id ?? USER_ID);
   if (meta?.domain) form.append("domain", meta.domain);
   if (meta?.title) form.append("title", meta.title);
+  if (meta?.lang && meta.lang !== "auto") form.append("lang", meta.lang);
 
   const res = await apiFetch<ArticleBundleResponse>("/api/ingest/pdf", {
     method: "POST",
@@ -653,6 +677,19 @@ export function postTranslateSentence(
 ): Promise<TranslateSentenceResponse> {
   return apiFetch<TranslateSentenceResponse>(
     `/api/articles/${encodeURIComponent(articleId)}/translate-sentence`,
+    {
+      method: "POST",
+      body: { ...req, user_id: req.user_id ?? USER_ID },
+    }
+  );
+}
+
+export function lookupWordInContext(
+  articleId: string,
+  req: LookupWordRequest
+): Promise<LookupWordResponse> {
+  return apiFetch<LookupWordResponse>(
+    `/api/articles/${encodeURIComponent(articleId)}/lookup-word`,
     {
       method: "POST",
       body: { ...req, user_id: req.user_id ?? USER_ID },

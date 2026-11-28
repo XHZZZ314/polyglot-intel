@@ -2,8 +2,10 @@ import type { StoreApi } from "zustand";
 import {
   DEFAULT_USER_ID,
   type CommuteFlagRow,
+  type ContextualNote,
   type CoreLang,
   type DashboardMetricsResponse,
+  type Domain,
   type DossierPurifyRequest,
   type DossierPurifyResponse,
   type DossierRow,
@@ -33,17 +35,25 @@ import {
   type TtsSegment,
 } from "@polyglot-intel/contracts";
 import * as api from "@/lib/api";
-import type { WordLookupResult } from "@/lib/localArticleParser";
+import { isWorkerReachableConfigured } from "@/lib/appSettings";
+import {
+  normalizeLemma,
+  type WordLookupResult,
+} from "@/lib/localArticleParser";
 import {
   savePersistedLocalState,
   type LocalVoiceMemoRecord,
 } from "@/lib/localPersistence";
 import type { ExportMarkdownResult } from "@/lib/markdownExporter";
-import { nativeAudioBridge } from "@/lib/nativeAudioBridge";
+import {
+  nativeAudioBridge,
+  type AudioSentenceCue,
+} from "@/lib/nativeAudioBridge";
 import {
   deterministicFlagId,
   enqueueOutboxEvent,
   getStorageTelemetry,
+  writeLocalBundle,
   type FlushOutboxResult,
   type FlushOutboxSender,
   type MagazineTelemetry,
@@ -57,15 +67,15 @@ import {
 } from "@/lib/seedData";
 import {
   enqueueFsrsEventsToSupabaseInbox,
+  isSupabaseConfigured,
   updateArticleStatusInSupabase,
   updateCommuteFlagStatusInSupabase,
   uploadMobileMemoToSupabaseSync,
   upsertCommuteFlagToSupabase,
-  upsertLexicalRowToSupabase,
-  upsertThesisCardToSupabase,
   USER_ID,
 } from "@/lib/supabase";
 
+export type LangCode = CoreLang;
 export type ViewModeOverride = "auto" | "mobile" | "desktop";
 export type DesktopTab = "workbench" | "dossiers" | "dashboard";
 export type CommuteSubView = "feed" | "reader" | "fast_deck" | "fluency_loop";
@@ -73,9 +83,72 @@ export type CommuteSubView = "feed" | "reader" | "fast_deck" | "fluency_loop";
 export interface AudioPlaybackState {
   articleId: string | null;
   paragraphId: string | null;
+  currentSentenceId?: string | null;
   positionSec: number;
   isPlaying: boolean;
   durationSec: number;
+  abLoopActive?: boolean;
+  abLoopSentenceId?: string | null;
+  abLoopStartSec?: number | null;
+  abLoopEndSec?: number | null;
+}
+
+export interface ResolvedWordContext {
+  surface: string;
+  lemma: string;
+  pos?: string;
+  ipaOrReading?: string;
+  genderOrPlural?: string;
+  contextMeaningZh?: string;
+  baseMeanings: string[];
+  baseMeaningContrastZh?: string;
+  nuanceBridgeZh?: string;
+  grammarRoleZh?: string;
+  collocation?: string;
+  occurrencePids: string[];
+  isPhrase: boolean;
+  isEphemeral?: boolean;
+  source: "bundle" | "dict" | "llm" | "fallback";
+  loading?: boolean;
+}
+
+export interface AddWordToLexicalLedgerParams {
+  lang: CoreLang;
+  lemma: string;
+  surfaceForm?: string;
+  meaningZh?: string;
+  phonetic?: string;
+  contextSentence?: string | null;
+  contextTranslationZh?: string | null;
+  contextMeaningZh?: string | null;
+  baseMeaningZh?: string | null;
+  nuanceBridgeZh?: string | null;
+  sourceArticleId?: string | null;
+  audioR2Key?: string | null;
+  audioClipStartSec?: number | null;
+  audioClipEndSec?: number | null;
+}
+
+export interface LookupWordInContextOptions {
+  paragraphId?: string;
+  lemma?: string;
+  phraseContext?: string;
+  forceRemote?: boolean;
+}
+
+export interface QueueArticleForPcInput {
+  url?: string;
+  title?: string;
+  text?: string;
+  lang: LangCode;
+  domain?: Domain;
+}
+
+export interface QueueArticleForPcResult {
+  article: StudyArticleRow;
+  bundle: StudyBundle;
+  queuedForPc: boolean;
+  uploadedToSync: boolean;
 }
 
 export interface TrackBThreadItem {
@@ -113,6 +186,9 @@ export interface ReaderSlice {
     file: File | Blob,
     meta?: IngestPdfOptions
   ) => Promise<IngestArticleResult>;
+  queueArticleForPc: (
+    input: QueueArticleForPcInput
+  ) => Promise<QueueArticleForPcResult>;
   pullLiveNews: (
     langFilter?: CoreLang | "all"
   ) => Promise<{ addedCount: number; message: string }>;
@@ -144,6 +220,8 @@ export interface AudioSlice {
   pauseAudio: () => Promise<void>;
   resumeAudio: () => Promise<void>;
   seekAudio: (sec: number) => Promise<void>;
+  toggleSentenceAbLoop: (sentenceId: string) => Promise<void>;
+  clearAbLoop: () => Promise<void>;
   setPlaybackRate: (rate: number) => Promise<void>;
   speakText: (text: string, lang: TtsLang, rate?: number) => Promise<void>;
   stopSpeech: () => Promise<void>;
@@ -165,13 +243,13 @@ export interface StudySlice {
   lexicalLedger: LexicalLedgerRow[];
   lookedUpKeysInPass: Record<string, boolean>;
   lookupAnyWord: (rawWord: string, lang: CoreLang) => Promise<WordLookupResult>;
-  addWordToLexicalLedger: (params: {
-    lang: CoreLang;
-    lemma: string;
-    surfaceForm?: string;
-    meaningZh?: string;
-    phonetic?: string;
-  }) => Promise<void>;
+  lookupWordInContext: (
+    articleId: string,
+    sentenceId: string,
+    surface: string,
+    options?: LookupWordInContextOptions
+  ) => Promise<ResolvedWordContext>;
+  addWordToLexicalLedger: (params: AddWordToLexicalLedgerParams) => Promise<void>;
   recordLookup: (
     lang: CoreLang,
     lemma: string,
@@ -246,6 +324,9 @@ export interface SyncSlice {
   pendingOutboxCount: number;
   isOfflineSimulated: boolean;
   storageTelemetry: MagazineTelemetry;
+  cachedBundleIds: Record<string, boolean>;
+  cachedAudioIds: Record<string, boolean>;
+  refreshCachedAssetIndex: () => Promise<void>;
   flushOutbox: () => Promise<FlushOutboxResult>;
   setOfflineSimulated: (offline: boolean) => void;
   syncOfflineMagazine: () => Promise<void>;
@@ -274,18 +355,26 @@ export type StoreGet = StoreApi<AppState>["getState"];
 export interface StoreRuntime {
   bridgeCleanupFns: Array<() => Promise<void>>;
   bridgeListenersInitialized: boolean;
+  onlineListenerCleanup: (() => void) | null;
   loadedAudioArticleId: string | null;
   storeResetEpoch: number;
   pendingClearStatePromise: Promise<void> | null;
+  bundleSyncedAtById: Record<string, string>;
+  startupSyncTimer: ReturnType<typeof setTimeout> | null;
+  outboxFlushTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export interface SliceContext {
   runtime: StoreRuntime;
-  persistCurrentState: () => Promise<void>;
+  persistCurrentState: (changedBundleIds?: string[]) => Promise<void>;
   buildSupabaseStatusPatchSender: () => StatusPatchSender;
   buildSupabaseOutboxSender: () => FlushOutboxSender;
   ensureBridgeListeners: () => Promise<void>;
   teardownBridgeListeners: () => Promise<void>;
+  ensureNetworkListeners: () => void;
+  teardownNetworkListeners: () => void;
+  scheduleBackgroundOutboxFlush: (delayMs?: number) => void;
+  cancelScheduledBackgroundSync: () => void;
   enqueueFsrsEvent: (item: FsrsEventItem) => Promise<void>;
 }
 
@@ -646,16 +735,442 @@ export function applyOptimisticLexicalUpdate(
   return { nextLedger, updatedRow: updated, newTier };
 }
 
+export function buildSentenceCues(
+  bundle: StudyBundle | undefined
+): AudioSentenceCue[] {
+  if (!bundle) return [];
+  const cues: AudioSentenceCue[] = [];
+  for (const para of bundle.paragraphs) {
+    for (const sent of para.sentences) {
+      const startSec = Number.isFinite(sent.audioStartSec)
+        ? Math.max(0, sent.audioStartSec)
+        : Math.max(0, para.audioStartSec ?? 0);
+      const rawEnd = Number.isFinite(sent.audioEndSec)
+        ? sent.audioEndSec
+        : para.audioEndSec ?? startSec + 1;
+      const endSec = rawEnd > startSec ? rawEnd : startSec + 0.5;
+      cues.push({
+        sid: sent.sid,
+        pid: para.pid,
+        startSec,
+        endSec,
+      });
+    }
+  }
+  cues.sort((a, b) => a.startSec - b.startSec);
+  return cues;
+}
+
+export function resolveSentenceAndParagraphAtSec(
+  bundle: StudyBundle | undefined,
+  sec: number,
+  fallbackPid = "p1"
+): { paragraphId: string; sentenceId: string | null } {
+  if (!bundle || bundle.paragraphs.length === 0) {
+    return { paragraphId: fallbackPid, sentenceId: null };
+  }
+  const cues = buildSentenceCues(bundle);
+  if (cues.length > 0) {
+    // 1. Half-open [startSec, endSec) for crisp sentence transitions
+    for (const cue of cues) {
+      if (sec >= cue.startSec && sec < cue.endSec) {
+        return { paragraphId: cue.pid, sentenceId: cue.sid };
+      }
+    }
+    // 2. Inclusive endSec boundary
+    for (const cue of cues) {
+      if (sec >= cue.startSec && sec <= cue.endSec) {
+        return { paragraphId: cue.pid, sentenceId: cue.sid };
+      }
+    }
+    // 3. Inter-sentence gap or tail silence: keep latest started cue
+    let latest: AudioSentenceCue | null = null;
+    for (const cue of cues) {
+      if (cue.startSec <= sec) {
+        latest = cue;
+      } else {
+        break;
+      }
+    }
+    if (latest) {
+      return { paragraphId: latest.pid, sentenceId: latest.sid };
+    }
+  }
+  const paraMatch = bundle.paragraphs.find(
+    (p) => sec >= p.audioStartSec && sec <= p.audioEndSec
+  );
+  const chosenPara = paraMatch ?? bundle.paragraphs[0];
+  return {
+    paragraphId: chosenPara?.pid ?? fallbackPid,
+    sentenceId: chosenPara?.sentences[0]?.sid ?? null,
+  };
+}
+
 export function resolveParagraphIdAtSec(
   bundle: StudyBundle | undefined,
   sec: number,
   fallbackPid = "p1"
 ): string {
-  if (!bundle || bundle.paragraphs.length === 0) return fallbackPid;
-  const match = bundle.paragraphs.find(
-    (p) => sec >= p.audioStartSec && sec <= p.audioEndSec
+  return resolveSentenceAndParagraphAtSec(bundle, sec, fallbackPid).paragraphId;
+}
+
+function cleanLookupSurface(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^["'“”‘’([{【「『]+|["'“”‘’)\]}】」』.,;:!?。！？、]+$/g, "");
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function textMatchesTerm(text: string, term: string, isJapanese: boolean): boolean {
+  const cleanTerm = term.trim();
+  if (!cleanTerm || !text) return false;
+  if (isJapanese || /[\u3040-\u30ff\u4e00-\u9fff]/.test(cleanTerm)) {
+    return text.includes(cleanTerm);
+  }
+  const re = new RegExp(`\\b${escapeRegExp(cleanTerm)}\\b`, "i");
+  return re.test(text);
+}
+
+function lookupArticleLexiconEntry(
+  bundle: StudyBundle | null | undefined,
+  candidates: Array<string | null | undefined>
+) {
+  const lex = bundle?.articleLexicon;
+  if (!lex || typeof lex !== "object") return null;
+  for (const cand of candidates) {
+    const c = cand?.trim();
+    if (!c) continue;
+    if (lex[c]) return lex[c];
+    const lower = c.toLowerCase();
+    if (lex[lower]) return lex[lower];
+  }
+  const loweredKeys = new Map<string, string>();
+  for (const k of Object.keys(lex)) {
+    loweredKeys.set(k.toLowerCase(), k);
+  }
+  for (const cand of candidates) {
+    const c = cand?.trim().toLowerCase();
+    if (!c) continue;
+    const hitKey = loweredKeys.get(c);
+    if (hitKey && lex[hitKey]) return lex[hitKey];
+  }
+  return null;
+}
+
+function computeOccurrencePids(
+  bundle: StudyBundle | null | undefined,
+  surface: string,
+  lemma: string,
+  isJapanese: boolean
+): string[] {
+  if (!bundle) return [];
+  const lowerSurface = surface.toLowerCase();
+  const lowerLemma = lemma.toLowerCase();
+  const pids: string[] = [];
+
+  for (const para of bundle.paragraphs) {
+    let matched = false;
+    for (const sent of para.sentences) {
+      if (
+        sent.tokens?.some(
+          (tok) =>
+            tok.lemma.toLowerCase() === lowerLemma ||
+            tok.surface.toLowerCase() === lowerSurface
+        )
+      ) {
+        matched = true;
+        break;
+      }
+      if (
+        sent.targets.some((t) => t.lemma.toLowerCase() === lowerLemma)
+      ) {
+        matched = true;
+        break;
+      }
+      if (
+        sent.contextualNotes?.some(
+          (n) =>
+            n.lemma.toLowerCase() === lowerLemma ||
+            n.surface.toLowerCase() === lowerSurface
+        )
+      ) {
+        matched = true;
+        break;
+      }
+      if (
+        textMatchesTerm(sent.rawText, surface, isJapanese) ||
+        (lowerLemma !== lowerSurface &&
+          textMatchesTerm(sent.rawText, lemma, isJapanese))
+      ) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) {
+      pids.push(para.pid);
+    }
+  }
+  return pids;
+}
+
+function mergeOccurrencePids(
+  computed: string[],
+  annotated?: string[] | null
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const pid of [...computed, ...(annotated ?? [])]) {
+    if (pid && !seen.has(pid)) {
+      seen.add(pid);
+      out.push(pid);
+    }
+  }
+  return out;
+}
+
+function matchContextualNoteInSentence(
+  sent: StudySentence | null,
+  cleanSurface: string,
+  resolvedLemma: string,
+  isJapanese: boolean
+): ContextualNote | null {
+  const notes = sent?.contextualNotes;
+  if (!Array.isArray(notes) || notes.length === 0) return null;
+  const lowerSurface = cleanSurface.toLowerCase();
+  const lowerLemma = resolvedLemma.toLowerCase();
+
+  // 1. Exact match on surface or lemma
+  const exact = notes.find(
+    (n) =>
+      n.surface.trim().toLowerCase() === lowerSurface ||
+      n.lemma.trim().toLowerCase() === lowerLemma
   );
-  return match?.pid ?? bundle.paragraphs[0]?.pid ?? fallbackPid;
+  if (exact) return exact;
+
+  // 2. Multi-word phrase spanning this word (via phrase text or character span)
+  const surfaceOffset =
+    sent && cleanSurface
+      ? sent.rawText.toLowerCase().indexOf(lowerSurface)
+      : -1;
+  const phraseMatch = notes.find((n) => {
+    const looksLikePhrase =
+      Boolean(n.isPhrase) ||
+      n.surface.trim().includes(" ") ||
+      (n.spanStart != null &&
+        n.spanEnd != null &&
+        n.spanEnd - n.spanStart > cleanSurface.length);
+    if (!looksLikePhrase) return false;
+    if (textMatchesTerm(n.surface, cleanSurface, isJapanese)) return true;
+    if (
+      surfaceOffset >= 0 &&
+      typeof n.spanStart === "number" &&
+      typeof n.spanEnd === "number" &&
+      surfaceOffset >= n.spanStart &&
+      surfaceOffset < n.spanEnd
+    ) {
+      return true;
+    }
+    return false;
+  });
+  return phraseMatch ?? null;
+}
+
+/**
+ * 0ms synchronous offline contextual word resolver.
+ * Priority: sentence.contextualNotes (incl. multi-word phrases) -> sentence.targets ->
+ * bundle.articleLexicon[lemma] -> bundle.ephemeralGlossary -> fallback.
+ */
+export function resolveWordContextLocal(
+  bundle: StudyBundle | null | undefined,
+  sentenceId: string | null | undefined,
+  surface: string,
+  lemma?: string | null
+): ResolvedWordContext {
+  const cleanSurface = cleanLookupSurface(surface) || surface.trim();
+  const coreLang: CoreLang =
+    bundle?.lang === "ja" || bundle?.lang === "de" ? bundle.lang : "en";
+  const isJapanese = coreLang === "ja";
+
+  const sent = findSentenceInBundle(bundle, sentenceId, null);
+  const matchedToken = sent?.tokens?.find(
+    (t) => t.surface.trim().toLowerCase() === cleanSurface.toLowerCase()
+  );
+  const resolvedLemma =
+    lemma?.trim() ||
+    matchedToken?.lemma?.trim() ||
+    normalizeLemma(cleanSurface, coreLang) ||
+    cleanSurface;
+
+  // 1. sentence.contextualNotes (including multi-word phrases spanning this word)
+  const note = matchContextualNoteInSentence(
+    sent,
+    cleanSurface,
+    resolvedLemma,
+    isJapanese
+  );
+  if (note) {
+    const lexEntry = lookupArticleLexiconEntry(bundle, [
+      note.lemma,
+      resolvedLemma,
+      note.surface,
+      cleanSurface,
+    ]);
+    const computedPids = computeOccurrencePids(
+      bundle,
+      note.surface || cleanSurface,
+      note.lemma || resolvedLemma,
+      isJapanese
+    );
+    const isPhrase =
+      Boolean(note.isPhrase) || note.surface.trim().includes(" ");
+    return {
+      surface: note.surface || cleanSurface,
+      lemma: note.lemma || resolvedLemma,
+      pos: note.pos ?? lexEntry?.pos ?? matchedToken?.pos ?? undefined,
+      ipaOrReading:
+        note.ipaOrReading ??
+        lexEntry?.ipaOrReading ??
+        matchedToken?.reading ??
+        undefined,
+      genderOrPlural: lexEntry?.genderOrPlural ?? undefined,
+      contextMeaningZh: note.contextMeaningZh || undefined,
+      baseMeanings: lexEntry?.baseMeanings ? [...lexEntry.baseMeanings] : [],
+      baseMeaningContrastZh: note.baseMeaningContrastZh ?? undefined,
+      nuanceBridgeZh: note.nuanceBridgeZh ?? undefined,
+      grammarRoleZh: note.grammarRoleZh ?? undefined,
+      collocation: note.collocation ?? undefined,
+      occurrencePids: mergeOccurrencePids(computedPids, note.occurrencePids),
+      isPhrase,
+      isEphemeral: Boolean(note.isEphemeral),
+      source: "bundle",
+    };
+  }
+
+  // 2. sentence.targets
+  const target = sent?.targets.find((t) => {
+    if (t.lemma.trim().toLowerCase() === resolvedLemma.toLowerCase()) {
+      return true;
+    }
+    if (sent && t.charRange) {
+      const chars = Array.from(sent.rawText);
+      const sliced = chars.slice(t.charRange[0], t.charRange[1]).join("").trim();
+      if (sliced.toLowerCase() === cleanSurface.toLowerCase()) return true;
+    }
+    return false;
+  });
+  if (target) {
+    const lexEntry = lookupArticleLexiconEntry(bundle, [
+      target.lemma,
+      resolvedLemma,
+      cleanSurface,
+    ]);
+    const computedPids = computeOccurrencePids(
+      bundle,
+      cleanSurface,
+      target.lemma || resolvedLemma,
+      isJapanese
+    );
+    const baseMeanings =
+      lexEntry?.baseMeanings && lexEntry.baseMeanings.length > 0
+        ? [...lexEntry.baseMeanings]
+        : target.baseMeaningZh
+        ? [target.baseMeaningZh]
+        : [];
+    const rawGloss = target.contextMeaningZh || target.inlineGloss || "";
+    const contextMeaningZh =
+      rawGloss && !rawGloss.startsWith("点击查词：") ? rawGloss : undefined;
+    return {
+      surface: cleanSurface,
+      lemma: target.lemma || resolvedLemma,
+      pos: target.pos ?? lexEntry?.pos ?? matchedToken?.pos ?? undefined,
+      ipaOrReading:
+        target.ipaOrReading ??
+        lexEntry?.ipaOrReading ??
+        matchedToken?.reading ??
+        undefined,
+      genderOrPlural: lexEntry?.genderOrPlural ?? undefined,
+      contextMeaningZh,
+      baseMeanings,
+      baseMeaningContrastZh: target.baseMeaningZh ?? undefined,
+      nuanceBridgeZh:
+        target.nuanceBridgeZh ?? target.etymologyOrTransfer ?? undefined,
+      collocation: target.collocation ?? undefined,
+      occurrencePids: computedPids,
+      isPhrase:
+        (target.lemma || cleanSurface).trim().includes(" ") ||
+        cleanSurface.includes(" "),
+      isEphemeral: target.triageRole === "EPHEMERAL_GLOSS",
+      source: "bundle",
+    };
+  }
+
+  // 3. bundle.articleLexicon[lemma]
+  const lexEntry = lookupArticleLexiconEntry(bundle, [
+    resolvedLemma,
+    cleanSurface,
+  ]);
+  const computedPids = computeOccurrencePids(
+    bundle,
+    cleanSurface,
+    lexEntry?.lemma || resolvedLemma,
+    isJapanese
+  );
+  if (lexEntry) {
+    return {
+      surface: cleanSurface,
+      lemma: lexEntry.lemma || resolvedLemma,
+      pos: lexEntry.pos ?? matchedToken?.pos ?? undefined,
+      ipaOrReading:
+        lexEntry.ipaOrReading ?? matchedToken?.reading ?? undefined,
+      genderOrPlural: lexEntry.genderOrPlural ?? undefined,
+      contextMeaningZh: undefined,
+      baseMeanings: Array.isArray(lexEntry.baseMeanings)
+        ? [...lexEntry.baseMeanings]
+        : [],
+      occurrencePids: computedPids,
+      isPhrase: cleanSurface.includes(" "),
+      isEphemeral: false,
+      source: "dict",
+    };
+  }
+
+  // 3b. bundle.ephemeralGlossary
+  const ephemeralHit = bundle?.ephemeralGlossary?.find(
+    (item) =>
+      item.term.trim().toLowerCase() === cleanSurface.toLowerCase() ||
+      item.term.trim().toLowerCase() === resolvedLemma.toLowerCase()
+  );
+  if (ephemeralHit) {
+    return {
+      surface: ephemeralHit.term,
+      lemma: resolvedLemma,
+      pos: matchedToken?.pos ?? undefined,
+      ipaOrReading: matchedToken?.reading ?? undefined,
+      contextMeaningZh: ephemeralHit.zhGloss,
+      baseMeanings: [ephemeralHit.zhGloss],
+      occurrencePids: computedPids,
+      isPhrase: ephemeralHit.term.trim().includes(" "),
+      isEphemeral: true,
+      source: "bundle",
+    };
+  }
+
+  // 4. Local fallback
+  return {
+    surface: cleanSurface,
+    lemma: resolvedLemma,
+    pos: matchedToken?.pos ?? undefined,
+    ipaOrReading: matchedToken?.reading ?? undefined,
+    contextMeaningZh: undefined,
+    baseMeanings: [],
+    occurrencePids: computedPids,
+    isPhrase: cleanSurface.includes(" "),
+    isEphemeral: false,
+    source: "fallback",
+  };
 }
 
 export function findSentenceInBundle(
@@ -839,13 +1354,38 @@ export function createSliceContext(
   get: StoreGet,
   runtime: StoreRuntime
 ): SliceContext {
-  const persistCurrentState = async (): Promise<void> => {
+  const persistCurrentState = async (
+    changedBundleIds?: string[]
+  ): Promise<void> => {
     const epoch = runtime.storeResetEpoch;
     const state = get();
     if (epoch !== runtime.storeResetEpoch) return;
+
+    if (changedBundleIds && changedBundleIds.length > 0) {
+      const newlyCached: Record<string, boolean> = {};
+      for (const aid of changedBundleIds) {
+        const bundle = state.bundlesById[aid];
+        if (!bundle) continue;
+        try {
+          await writeLocalBundle(aid, bundle);
+          newlyCached[aid] = true;
+        } catch {
+          // Ignore invalid articleId or transient write errors
+        }
+      }
+      if (
+        Object.keys(newlyCached).length > 0 &&
+        epoch === runtime.storeResetEpoch
+      ) {
+        set((prev) => ({
+          cachedBundleIds: { ...prev.cachedBundleIds, ...newlyCached },
+        }));
+      }
+    }
+
+    // Keep `local_app_state.v1.json` strictly lean — never embed `bundlesById` or Base64 `localVoiceMemos`.
     await savePersistedLocalState({
       articles: state.articles,
-      bundlesById: state.bundlesById,
       lexicalLedger: state.lexicalLedger,
       dossiers: state.dossiers,
       thesisCards: state.thesisCards,
@@ -854,8 +1394,70 @@ export function createSliceContext(
       unlockedPhonemes: state.unlockedPhonemes,
       trackAResults: state.trackAResults,
       trackBThreads: state.trackBThreads,
-      localVoiceMemos: state.localVoiceMemos,
     }).catch(() => undefined);
+  };
+
+  const cancelScheduledBackgroundSync = (): void => {
+    if (runtime.startupSyncTimer !== null) {
+      clearTimeout(runtime.startupSyncTimer);
+      runtime.startupSyncTimer = null;
+    }
+    if (runtime.outboxFlushTimer !== null) {
+      clearTimeout(runtime.outboxFlushTimer);
+      runtime.outboxFlushTimer = null;
+    }
+  };
+
+  const scheduleBackgroundOutboxFlush = (delayMs = 50): void => {
+    if (get().isOfflineSimulated) return;
+    if (!isWorkerReachableConfigured() && !isSupabaseConfigured()) return;
+    const epoch = runtime.storeResetEpoch;
+    if (runtime.outboxFlushTimer !== null) {
+      clearTimeout(runtime.outboxFlushTimer);
+      runtime.outboxFlushTimer = null;
+    }
+    runtime.outboxFlushTimer = setTimeout(() => {
+      runtime.outboxFlushTimer = null;
+      if (epoch !== runtime.storeResetEpoch) return;
+      if (get().isOfflineSimulated) return;
+      if (!isWorkerReachableConfigured() && !isSupabaseConfigured()) return;
+      void get()
+        .flushOutbox()
+        .catch(() => undefined);
+    }, delayMs);
+  };
+
+  const teardownNetworkListeners = (): void => {
+    if (runtime.onlineListenerCleanup) {
+      runtime.onlineListenerCleanup();
+      runtime.onlineListenerCleanup = null;
+    }
+  };
+
+  const ensureNetworkListeners = (): void => {
+    if (runtime.onlineListenerCleanup) return;
+    if (
+      typeof window === "undefined" ||
+      typeof window.addEventListener !== "function"
+    ) {
+      return;
+    }
+    const epoch = runtime.storeResetEpoch;
+    const onOnline = () => {
+      if (epoch !== runtime.storeResetEpoch) return;
+      if (get().isOfflineSimulated) return;
+      if (!isWorkerReachableConfigured() && !isSupabaseConfigured()) return;
+      void get()
+        .flushOutbox()
+        .catch(() => undefined);
+      void get()
+        .refreshArticles()
+        .catch(() => undefined);
+    };
+    window.addEventListener("online", onOnline);
+    runtime.onlineListenerCleanup = () => {
+      window.removeEventListener("online", onOnline);
+    };
   };
 
   const buildSupabaseStatusPatchSender = (): StatusPatchSender => ({
@@ -918,59 +1520,26 @@ export function createSliceContext(
   const buildSupabaseOutboxSender = (): FlushOutboxSender => ({
     ...buildSupabaseStatusPatchSender(),
     postFsrsEvents: async (events, userId = USER_ID) => {
-      // M4: Prefer append-only fsrs_event_inbox so Python FSRS6Engine stays the sole writer of FSRS state
+      if (events.length === 0) {
+        return { applied: 0, skipped_duplicates: 0, updated_items: [] };
+      }
+      // Strictly submit to append-only fsrs_event_inbox; NEVER fall back to a fake no-op that drops Outbox events!
       const enqueuedInbox = await enqueueFsrsEventsToSupabaseInbox(
         events,
         userId
       );
-      if (enqueuedInbox) {
-        return {
-          applied: events.length,
-          skipped_duplicates: 0,
-          updated_items: [],
-        };
+      if (!enqueuedInbox) {
+        throw new api.ApiError(
+          "Supabase fsrs_event_inbox submission failed; retaining Outbox events for retry",
+          503,
+          true
+        );
       }
-      // Fallback for legacy/mocked Supabase clients without fsrs_event_inbox
-      const state = get();
-      let applied = 0;
-      for (const evt of events) {
-        if (evt.kind === "thesis_review" && evt.thesis_card_id) {
-          const card = state.thesisCards.find(
-            (c) => c.id === evt.thesis_card_id
-          );
-          if (card) {
-            const ok = await upsertThesisCardToSupabase(card, userId);
-            if (!ok) {
-              throw new api.ApiError(
-                "Supabase thesis card sync failed",
-                503,
-                true
-              );
-            }
-          }
-          applied += 1;
-        } else if (evt.lang && evt.lemma) {
-          const row = state.lexicalLedger.find(
-            (l) =>
-              l.lang === evt.lang &&
-              l.lemma.trim().toLowerCase() === evt.lemma!.trim().toLowerCase()
-          );
-          if (row) {
-            const ok = await upsertLexicalRowToSupabase(row, userId);
-            if (!ok) {
-              throw new api.ApiError(
-                "Supabase lexical ledger sync failed",
-                503,
-                true
-              );
-            }
-          }
-          applied += 1;
-        } else {
-          applied += 1;
-        }
-      }
-      return { applied, skipped_duplicates: 0, updated_items: [] };
+      return {
+        applied: events.length,
+        skipped_duplicates: 0,
+        updated_items: [],
+      };
     },
     createCommuteFlag: async (req) => {
       const uid = req.user_id ?? USER_ID;
@@ -1019,6 +1588,8 @@ export function createSliceContext(
   });
 
   const teardownBridgeListeners = async (): Promise<void> => {
+    cancelScheduledBackgroundSync();
+    teardownNetworkListeners();
     const fns = runtime.bridgeCleanupFns;
     runtime.bridgeCleanupFns = [];
     runtime.bridgeListenersInitialized = false;
@@ -1038,13 +1609,22 @@ export function createSliceContext(
         const articleId = evt.articleId || state.activeArticleId || "";
         if (!articleId) return;
         const bundle = state.bundlesById[articleId];
+        const resolved = resolveSentenceAndParagraphAtSec(
+          bundle,
+          evt.currentPositionSec
+        );
         const resolvedPid =
           evt.paragraphId && evt.paragraphId.trim()
             ? evt.paragraphId
-            : resolveParagraphIdAtSec(bundle, evt.currentPositionSec);
+            : resolved.paragraphId;
+        const resolvedSid =
+          evt.sentenceId && evt.sentenceId.trim()
+            ? evt.sentenceId
+            : resolved.sentenceId;
         void state.flagMoment({
           articleId,
           paragraphId: resolvedPid,
+          sentenceId: resolvedSid,
           audioSec: evt.currentPositionSec,
           trackHint: "both",
         });
@@ -1057,26 +1637,48 @@ export function createSliceContext(
         const state = get();
         const aid = evt.articleId || state.audioState.articleId || "";
         const bundle = aid ? state.bundlesById[aid] : undefined;
+        const fallback = resolveSentenceAndParagraphAtSec(
+          bundle,
+          evt.positionSec,
+          state.audioState.paragraphId ?? "p1"
+        );
         const resolvedPid =
           evt.paragraphId && evt.paragraphId.trim()
             ? evt.paragraphId
-            : resolveParagraphIdAtSec(
-                bundle,
-                evt.positionSec,
-                state.audioState.paragraphId ?? "p1"
-              );
-        set((prev) => ({
-          audioState: {
-            ...prev.audioState,
-            articleId: evt.articleId || prev.audioState.articleId,
-            paragraphId: resolvedPid,
-            positionSec: evt.positionSec,
-            isPlaying: evt.isPlaying,
-            durationSec:
-              bundle?.audioTrack?.durationSec ??
-              prev.audioState.durationSec,
-          },
-        }));
+            : fallback.paragraphId;
+        const resolvedSid =
+          evt.sentenceId && evt.sentenceId.trim()
+            ? evt.sentenceId
+            : fallback.sentenceId;
+        set((prev) => {
+          const abLoopActive =
+            typeof evt.abLoopActive === "boolean"
+              ? evt.abLoopActive
+              : prev.audioState.abLoopActive ?? false;
+          return {
+            audioState: {
+              ...prev.audioState,
+              articleId: evt.articleId || prev.audioState.articleId,
+              paragraphId: resolvedPid,
+              currentSentenceId: resolvedSid,
+              positionSec: evt.positionSec,
+              isPlaying: evt.isPlaying,
+              durationSec:
+                bundle?.audioTrack?.durationSec ??
+                prev.audioState.durationSec,
+              abLoopActive,
+              abLoopSentenceId: abLoopActive
+                ? prev.audioState.abLoopSentenceId ?? null
+                : null,
+              abLoopStartSec: abLoopActive
+                ? evt.abLoopStartSec ?? prev.audioState.abLoopStartSec ?? null
+                : null,
+              abLoopEndSec: abLoopActive
+                ? evt.abLoopEndSec ?? prev.audioState.abLoopEndSec ?? null
+                : null,
+            },
+          };
+        });
       }
     );
 
@@ -1154,6 +1756,10 @@ export function createSliceContext(
     buildSupabaseOutboxSender,
     ensureBridgeListeners,
     teardownBridgeListeners,
+    ensureNetworkListeners,
+    teardownNetworkListeners,
+    scheduleBackgroundOutboxFlush,
+    cancelScheduledBackgroundSync,
     enqueueFsrsEvent,
   };
 }
