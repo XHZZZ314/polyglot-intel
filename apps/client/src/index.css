@@ -386,6 +386,14 @@ rt {
   -webkit-user-select: text;
 }
 
+/* Instant crisp theme switching — prevents 150ms dark-on-dark flash on transition-colors buttons */
+.theme-switching,
+.theme-switching *,
+.theme-switching *::before,
+.theme-switching *::after {
+  transition: none !important;
+}
+
 /* Mobile Safe-Area Utilities (Capacitor iOS/Android notch & gesture bar) */
 .safe-top {
   padding-top: env(safe-area-inset-top);

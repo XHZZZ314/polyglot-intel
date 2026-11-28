@@ -127,6 +127,11 @@ export function applyReadingPrefs(prefs: ReadingPrefs): void {
 
   const root = document.documentElement;
   const clean = sanitizePrefs(prefs);
+  const themeChanged = Boolean(root.dataset.theme && root.dataset.theme !== clean.theme);
+
+  if (themeChanged) {
+    root.classList.add("theme-switching");
+  }
 
   root.dataset.theme = clean.theme;
   root.dataset.readerSize = clean.fontSize;
@@ -146,6 +151,12 @@ export function applyReadingPrefs(prefs: ReadingPrefs): void {
     "--reader-font-family",
     clean.fontFamily === "serif" ? "var(--font-serif)" : "var(--font-sans)"
   );
+
+  if (themeChanged) {
+    // Force synchronous style flush with transitions disabled so theme switch is instant
+    void root.offsetHeight;
+    root.classList.remove("theme-switching");
+  }
 }
 
 export function saveReadingPrefs(prefs: ReadingPrefs): void {

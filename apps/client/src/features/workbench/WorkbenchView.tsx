@@ -1291,7 +1291,7 @@ export function WorkbenchView({
         <div
           role="status"
           data-testid="tts-notice-banner"
-          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+110px)] -translate-x-1/2 z-40 w-[min(560px,calc(100%-2rem))] rounded-xl bg-[var(--bg-surface)] border border-[var(--highlight-border)] shadow-[var(--shadow-sm)] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[var(--highlight-ink)]"
+          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+28px)] -translate-x-1/2 z-30 w-[min(560px,calc(100%-2rem))] rounded-xl bg-[var(--bg-surface)] border border-[var(--highlight-border)] shadow-[var(--shadow-sm)] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[var(--highlight-ink)]"
         >
           <span>{ttsNotice}</span>
           <button
@@ -1310,7 +1310,7 @@ export function WorkbenchView({
         <div
           data-testid="floating-audio-player"
           aria-label="音频播放器"
-          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+110px)] -translate-x-1/2 z-40 w-[min(640px,calc(100%-2rem))] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-md)] overflow-hidden"
+          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+28px)] -translate-x-1/2 z-30 w-[min(640px,calc(100%-2rem))] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-md)] overflow-hidden"
         >
           {ttsNotice && (
             <div

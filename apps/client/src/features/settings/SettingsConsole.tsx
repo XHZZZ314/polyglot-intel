@@ -297,7 +297,7 @@ export function SettingsConsole({
 
   return (
     <div
-      className={`fixed inset-0 z-50 bg-[var(--bg-overlay)] flex ${
+      className={`fixed inset-0 z-[60] bg-[var(--bg-overlay)] flex ${
         isDesktop ? "items-center justify-center p-4" : "items-end justify-center"
       }`}
     >

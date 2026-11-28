@@ -19,6 +19,7 @@ dependencies = [
     "httpx[http2,socks]>=0.28.1,<0.29",
     "websockets>=14.0,<16.0",
     "feedparser>=6.0.11",
+    "beautifulsoup4>=4.12.0",
     "trafilatura>=2.0.0",
     "boto3>=1.35.0",
     "supabase>=2.10.0",
