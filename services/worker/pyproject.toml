@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "polyglot-intel-worker"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pure-CPU Python 3.13 local worker for Global Trilingual Anti-Noise Intelligence Engine"
 requires-python = ">=3.13"
 dependencies = [
@@ -27,6 +27,10 @@ dependencies = [
     "python-multipart>=0.0.18",
     "pillow>=10.0.0,<14.0.0",
     "jsonschema>=4.23.0",
+    "tzdata>=2024.1",
+    "fugashi>=1.5.2",
+    "unidic-lite>=1.0.8",
+    "simplemma>=2.0.0",
 ]
 
 [project.optional-dependencies]
@@ -34,10 +38,11 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
     "sqlglot>=25.0.0",
+    "psycopg[binary]>=3.3.0",
 ]
 
 [tool.setuptools]
-py-modules = ["config", "schemas", "server"]
+py-modules = ["auth", "batch_child", "config", "job_runner", "scheduler", "schemas", "server"]
 
 [tool.setuptools.packages.find]
 where = ["."]

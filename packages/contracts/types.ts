@@ -214,7 +214,13 @@ export type SourceType =
   | "podcast_rss";
 export type PosOrKind = "vocab" | "collocation" | "syntax_pattern";
 export type TrackHint = "track_a_lang" | "track_b_domain" | "both";
-export type InboxStatus = "pending" | "prewarmed" | "resolved";
+export type InboxStatus =
+  | "pending"
+  | "processing"
+  | "prewarmed"
+  | "resolved"
+  | "failed";
+export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "aborted";
 export type FsrsRating = 1 | 2 | 3 | 4;
 
 export interface LangProfileConfig {
@@ -290,6 +296,10 @@ export interface StudyArticleRow {
   published_at: string | null;
   expires_at: string | null;
   created_at?: string | null;
+  updated_at?: string | null;
+  user_edited_at?: string | null;
+  deleted_at?: string | null;
+  bundle_updated_at?: string | null;
 }
 
 export interface LexicalLedgerRow {
@@ -311,6 +321,13 @@ export interface LexicalLedgerRow {
   last_review_at: string | null;
   next_review_at: string | null;
   fsrs_card_raw: Record<string, unknown>;
+  explicit_reps?: number;
+  implicit_reps?: number;
+  triage_origin?: string;
+  bridge_source_lang?: string | null;
+  error_category_tag?: string | null;
+  leech_rehab_count?: number;
+  updated_at?: string | null;
 }
 
 export interface ConceptLedgerRow {
@@ -339,6 +356,10 @@ export interface CommuteFlagRow {
   prewarmed_gold_card: Record<string, unknown> | null;
   inbox_status: InboxStatus;
   created_at?: string | null;
+  claimed_by?: string | null;
+  claim_expires_at?: string | null;
+  attempt_count?: number;
+  last_error?: string | null;
 }
 
 export interface DossierRow {
@@ -349,6 +370,8 @@ export interface DossierRow {
   domain: Domain;
   evolving_synthesis: string | null;
   updated_at?: string | null;
+  user_edited_at?: string | null;
+  deleted_at?: string | null;
 }
 
 export interface ThesisCardRow {
@@ -366,6 +389,58 @@ export interface ThesisCardRow {
   fsrs_card_raw: Record<string, unknown>;
   exported_md_at: string | null;
   created_at?: string | null;
+  updated_at?: string | null;
+  user_edited_at?: string | null;
+  deleted_at?: string | null;
+}
+
+export interface WorkerNodeRow {
+  node_id: string;
+  user_id: string;
+  display_name: string;
+  tailscale_url: string | null;
+  priority: number;
+  last_heartbeat_at: string;
+  status: "online" | "busy" | "degraded" | "offline";
+  capabilities_json: Record<string, unknown>;
+  updated_at?: string | null;
+}
+
+export interface WorkerJobRunRow {
+  job_id: string;
+  user_id: string;
+  job_key: string;
+  job_type: string;
+  owner_run_id: string;
+  status: JobStatus;
+  lease_expires_at: string;
+  checkpoint_json: Record<string, unknown>;
+  result_json?: Record<string, unknown> | null;
+  started_at: string;
+  finished_at?: string | null;
+  error_text?: string | null;
+}
+
+export interface JobAcceptedResponse {
+  job_id: string;
+  job_key: string;
+  job_type: string;
+  status: JobStatus;
+  owner_run_id: string;
+  already_running?: boolean;
+}
+
+export interface WorkerStatusResponse {
+  node_id: string;
+  display_name: string;
+  priority: number;
+  mode: "offline" | "live";
+  timezone: string;
+  last_scheduler_tick_at: string | null;
+  last_prewarmer_run_at: string | null;
+  last_fsrs_replay_at: string | null;
+  active_jobs: WorkerJobRunRow[];
+  nodes: WorkerNodeRow[];
 }
 
 // ---------------------------------------------------------------------------

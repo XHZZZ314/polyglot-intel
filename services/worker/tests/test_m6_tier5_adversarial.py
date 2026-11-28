@@ -275,14 +275,19 @@ async def test_gap3_prewarmer_cross_user_r2_guard_and_antigravity_blank_key_reje
         # ALT_USER_ID's R2 object MUST remain untouched!
         assert r2.exists(alt_memo_key) is True
 
-        # HTTP endpoint maps PermissionError cleanly to 403
+        # HTTP endpoint maps PermissionError cleanly to 403 in sync mode and fails job in 202 async mode
         app = create_app(settings=cfg, db=db, r2=r2)
         with TestClient(app) as client:
             resp = client.post(
-                "/api/pipelines/run-flag-prewarmer",
+                "/api/pipelines/run-flag-prewarmer?sync=true",
                 json={"user_id": DEFAULT_USER_ID},
             )
             assert resp.status_code == 403
+            async_resp = client.post(
+                "/api/pipelines/run-flag-prewarmer",
+                json={"user_id": DEFAULT_USER_ID},
+            )
+            assert async_resp.status_code == 202
         assert r2.exists(alt_memo_key) is True
         del alt_art_id
     finally:

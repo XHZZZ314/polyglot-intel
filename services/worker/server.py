@@ -14,7 +14,9 @@ import uuid
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from auth import TokenBucketRateLimiter, WorkerAuthMiddleware
 from config import DEFAULT_USER_ID, UserCognitiveProfile, WorkerSettings, get_settings
 from db.supabase_client import (
     DatabaseStore,
@@ -22,6 +24,7 @@ from db.supabase_client import (
     create_db_client,
     normalize_utc_dt,
 )
+from job_runner import JobContext, JobRunner
 from pipelines.flag_prewarmer import (
     build_offline_track_a,
     build_offline_track_b,
@@ -46,6 +49,7 @@ from providers.storage_r2 import (
 )
 from providers.transcribe_provider import TranscribeProvider
 from providers.tts_provider import TTSProvider
+from scheduler import WorkerScheduler
 from schemas import (
     ArticleBundleResponse,
     ArticleListResponse,
@@ -71,6 +75,7 @@ from schemas import (
     InboxStatus,
     IngestBookmarkletRequest,
     IngestUrlRequest,
+    JobAcceptedResponse,
     KanaPhonicsMatrix,
     LexicalLedgerRow,
     MetabolizeResponse,
@@ -91,6 +96,8 @@ from schemas import (
     UpdateArticleRequest,
     UpdateCommuteFlagRequest,
     UserScopedRequest,
+    WorkerJobRunRow,
+    WorkerStatusResponse,
 )
 
 _CORS_ORIGINS: list[str] = [
@@ -279,6 +286,8 @@ def create_app(
     feed_fetcher: Any | None = None,
     audio_fetcher: Any | None = None,
     docling_converter: Any | None = None,
+    rate_limiter: TokenBucketRateLimiter | None = None,
+    start_scheduler: bool | None = None,
 ) -> FastAPI:
     """Create configured FastAPI app with dependency injection for offline/test and live modes."""
     cfg = settings or get_settings()
@@ -286,6 +295,8 @@ def create_app(
     _state: dict[str, Any] = {
         "db": db,
         "r2": r2,
+        "job_runner": None,
+        "scheduler": None,
     }
 
     def _get_db() -> DatabaseStore:
@@ -306,21 +317,112 @@ def create_app(
     transcribe_provider = transcribe or TranscribeProvider(settings=cfg)
     fsrs = fsrs_engine or FSRS6Engine()
 
+    def _get_job_runner() -> JobRunner:
+        if _state["job_runner"] is None:
+            _state["job_runner"] = JobRunner(_get_db(), cfg)
+        return _state["job_runner"]
+
+    def _make_daily_pipeline_runner(uid: str):
+        async def _run_daily(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="ingest")
+            ingest_res = await run_ingest_pipeline(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                max_l2=3,
+                llm=llm_provider,
+                tts=tts_provider,
+                transcribe=transcribe_provider,
+                fsrs_engine=fsrs,
+                settings=cfg,
+                feed_fetcher=feed_fetcher,
+                audio_fetcher=audio_fetcher,
+                docling_converter=docling_converter,
+            )
+            ctx.update_checkpoint(stage="digest", l2_count=ingest_res.l2_count)
+            digest_res = await run_morning_digest(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                llm=llm_provider,
+                tts=tts_provider,
+                settings=cfg,
+            )
+            ctx.update_checkpoint(stage="metabolize", digest_article_id=digest_res.article.id)
+            expired = _get_db().metabolize_expired_articles(uid)
+            audio_keys = [item[1] for item in expired if item[1]]
+            purged_keys: list[str] = []
+            if audio_keys:
+                try:
+                    purged_keys = _get_r2().delete_objects(audio_keys)
+                except Exception:
+                    purged_keys = []
+            ctx.update_checkpoint(stage="done")
+            return {
+                "ingest": ingest_res.model_dump(mode="json"),
+                "digest_article_id": digest_res.article.id,
+                "archived_ids": [item[0] for item in expired],
+                "purged_audio_keys": purged_keys,
+            }
+
+        return _run_daily
+
+    async def _periodic_prewarm(uid: str, _owner_run_id: str) -> int:
+        res = await run_flag_prewarmer(
+            _get_db(),
+            _get_r2(),
+            user_id=uid,
+            llm=llm_provider,
+            transcribe=transcribe_provider,
+            settings=cfg,
+        )
+        return res.processed_count
+
+    def _get_scheduler() -> WorkerScheduler:
+        if _state["scheduler"] is None:
+            _state["scheduler"] = WorkerScheduler(
+                db=_get_db(),
+                settings=cfg,
+                job_runner=_get_job_runner(),
+                fsrs_engine=fsrs,
+                daily_pipeline_factory=_make_daily_pipeline_runner,
+                prewarm_runner=_periodic_prewarm,
+            )
+        return _state["scheduler"]
+
+    should_start_scheduler = (
+        cfg.enable_background_scheduler if start_scheduler is None else start_scheduler
+    )
+
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         application.state.db = _get_db()
         application.state.r2 = _get_r2()
+        application.state.job_runner = _get_job_runner()
+        application.state.scheduler = _get_scheduler()
+        if should_start_scheduler:
+            application.state.scheduler.start()
         try:
             yield
         finally:
+            if _state["scheduler"] is not None:
+                await _state["scheduler"].stop()
+            if _state["job_runner"] is not None:
+                await _state["job_runner"].shutdown()
             if owns_db and _state["db"] is not None:
                 _state["db"].close()
                 _state["db"] = None
 
     app = FastAPI(
         title="Polyglot Intel Local Worker API",
-        version="1.0.0",
+        version="3.0.0",
         lifespan=lifespan,
+    )
+    # Auth runs inside CORS so 401/403/429 responses retain CORS headers for web clients
+    app.add_middleware(
+        WorkerAuthMiddleware,
+        settings=cfg,
+        rate_limiter=rate_limiter,
     )
     app.add_middleware(
         CORSMiddleware,
@@ -511,17 +613,22 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    # 7. POST /api/pipelines/run-ingest
-    @app.post("/api/pipelines/run-ingest", response_model=RunIngestResponse)
+    # 7. POST /api/pipelines/run-ingest (202 Accepted + job_id via JobRunner; ?sync=true for direct wait)
+    @app.post("/api/pipelines/run-ingest")
     async def api_run_ingest(
         req: RunIngestRequest | None = Body(default=None),
-    ) -> RunIngestResponse:
+        sync: bool = Query(default=False),
+    ) -> Response:
         uid = _validate_uuid_param(
             req.user_id if req else None, default=cfg.user_id, label="user_id"
         )
         max_l2 = req.max_l2 if req else 3
-        try:
-            return await run_ingest_pipeline(
+        if max_l2 < 1:
+            raise HTTPException(status_code=422, detail="max_l2 must be >= 1")
+
+        async def _exec(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="ingest", max_l2=max_l2)
+            res = await run_ingest_pipeline(
                 _get_db(),
                 _get_r2(),
                 user_id=uid,
@@ -535,38 +642,92 @@ def create_app(
                 audio_fetcher=audio_fetcher,
                 docling_converter=docling_converter,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            ctx.update_checkpoint(stage="done", l2_count=res.l2_count)
+            return res.model_dump(mode="json")
 
-    # 8. POST /api/pipelines/run-morning-digest
-    @app.post("/api/pipelines/run-morning-digest", response_model=ArticleBundleResponse)
+        if sync:
+            try:
+                res = await run_ingest_pipeline(
+                    _get_db(),
+                    _get_r2(),
+                    user_id=uid,
+                    max_l2=max_l2,
+                    llm=llm_provider,
+                    tts=tts_provider,
+                    transcribe=transcribe_provider,
+                    fsrs_engine=fsrs,
+                    settings=cfg,
+                    feed_fetcher=feed_fetcher,
+                    audio_fetcher=audio_fetcher,
+                    docling_converter=docling_converter,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
+
+        accepted = await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_adhoc_job_key(uid, "run_ingest"),
+            job_type="run_ingest",
+            runner=_exec,
+        )
+        return JSONResponse(status_code=202, content=accepted.model_dump(mode="json"))
+
+    # 8. POST /api/pipelines/run-morning-digest (202 Accepted + job_id)
+    @app.post("/api/pipelines/run-morning-digest")
     async def api_run_morning_digest(
         req: UserScopedRequest | None = Body(default=None),
-    ) -> ArticleBundleResponse:
+        sync: bool = Query(default=False),
+    ) -> Response:
         uid = _validate_uuid_param(
             req.user_id if req else None, default=cfg.user_id, label="user_id"
-        )
-        return await run_morning_digest(
-            _get_db(),
-            _get_r2(),
-            user_id=uid,
-            llm=llm_provider,
-            tts=tts_provider,
-            settings=cfg,
         )
 
-    # 9. POST /api/pipelines/run-flag-prewarmer
-    @app.post(
-        "/api/pipelines/run-flag-prewarmer", response_model=RunFlagPrewarmerResponse
-    )
+        async def _exec(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="morning_digest")
+            res = await run_morning_digest(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                llm=llm_provider,
+                tts=tts_provider,
+                settings=cfg,
+            )
+            ctx.update_checkpoint(stage="done", article_id=res.article.id)
+            return res.model_dump(mode="json")
+
+        if sync:
+            res = await run_morning_digest(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                llm=llm_provider,
+                tts=tts_provider,
+                settings=cfg,
+            )
+            return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
+
+        accepted = await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_adhoc_job_key(uid, "run_morning_digest"),
+            job_type="run_morning_digest",
+            runner=_exec,
+        )
+        return JSONResponse(status_code=202, content=accepted.model_dump(mode="json"))
+
+    # 9. POST /api/pipelines/run-flag-prewarmer (202 Accepted + job_id)
+    @app.post("/api/pipelines/run-flag-prewarmer")
     async def api_run_flag_prewarmer(
         req: UserScopedRequest | None = Body(default=None),
-    ) -> RunFlagPrewarmerResponse:
+        sync: bool = Query(default=False),
+    ) -> Response:
         uid = _validate_uuid_param(
             req.user_id if req else None, default=cfg.user_id, label="user_id"
         )
-        try:
-            return await run_flag_prewarmer(
+
+        async def _exec(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="flag_prewarmer")
+            res = await run_flag_prewarmer(
                 _get_db(),
                 _get_r2(),
                 user_id=uid,
@@ -574,29 +735,115 @@ def create_app(
                 transcribe=transcribe_provider,
                 settings=cfg,
             )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
+            ctx.update_checkpoint(stage="done", processed_count=res.processed_count)
+            return res.model_dump(mode="json")
 
-    # 10. POST /api/pipelines/metabolize
-    @app.post("/api/pipelines/metabolize", response_model=MetabolizeResponse)
-    def api_metabolize(
+        if sync:
+            try:
+                res = await run_flag_prewarmer(
+                    _get_db(),
+                    _get_r2(),
+                    user_id=uid,
+                    llm=llm_provider,
+                    transcribe=transcribe_provider,
+                    settings=cfg,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
+
+        accepted = await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_adhoc_job_key(uid, "run_flag_prewarmer"),
+            job_type="run_flag_prewarmer",
+            runner=_exec,
+        )
+        return JSONResponse(status_code=202, content=accepted.model_dump(mode="json"))
+
+    # 10. POST /api/pipelines/metabolize (202 Accepted + job_id)
+    @app.post("/api/pipelines/metabolize")
+    async def api_metabolize(
         req: UserScopedRequest | None = Body(default=None),
-    ) -> MetabolizeResponse:
+        sync: bool = Query(default=False),
+    ) -> Response:
         uid = _validate_uuid_param(
             req.user_id if req else None, default=cfg.user_id, label="user_id"
         )
-        expired = _get_db().metabolize_expired_articles(uid)
-        archived_ids = [item[0] for item in expired]
-        audio_keys = [item[1] for item in expired if item[1]]
-        purged_keys: list[str] = []
-        if audio_keys:
-            try:
-                purged_keys = _get_r2().delete_objects(audio_keys)
-            except Exception:
-                purged_keys = []
-        return MetabolizeResponse(
-            archived_ids=archived_ids, purged_audio_keys=purged_keys
+
+        def _do_metabolize() -> MetabolizeResponse:
+            expired = _get_db().metabolize_expired_articles(uid)
+            archived_ids = [item[0] for item in expired]
+            audio_keys = [item[1] for item in expired if item[1]]
+            purged_keys: list[str] = []
+            if audio_keys:
+                try:
+                    purged_keys = _get_r2().delete_objects(audio_keys)
+                except Exception:
+                    purged_keys = []
+            return MetabolizeResponse(
+                archived_ids=archived_ids, purged_audio_keys=purged_keys
+            )
+
+        if sync:
+            return JSONResponse(
+                status_code=200, content=_do_metabolize().model_dump(mode="json")
+            )
+
+        async def _exec(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="metabolize")
+            res = _do_metabolize()
+            ctx.update_checkpoint(stage="done", archived=len(res.archived_ids))
+            return res.model_dump(mode="json")
+
+        accepted = await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_adhoc_job_key(uid, "metabolize"),
+            job_type="metabolize",
+            runner=_exec,
         )
+        return JSONResponse(status_code=202, content=accepted.model_dump(mode="json"))
+
+    # 10b. POST /api/pipelines/run-daily (Unified full daily pipeline via JobRunner -> 202 + job_id)
+    @app.post(
+        "/api/pipelines/run-daily",
+        status_code=202,
+        response_model=JobAcceptedResponse,
+    )
+    async def api_run_daily(
+        req: UserScopedRequest | None = Body(default=None),
+    ) -> JobAcceptedResponse:
+        uid = _validate_uuid_param(
+            req.user_id if req else None, default=cfg.user_id, label="user_id"
+        )
+        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_daily_job_key(uid, date_str),
+            job_type="daily_pipeline",
+            runner=_make_daily_pipeline_runner(uid),
+            initial_checkpoint={"date": date_str, "trigger": "manual"},
+        )
+
+    # 10c. GET /api/jobs/{job_id}
+    @app.get("/api/jobs/{job_id}", response_model=WorkerJobRunRow)
+    def api_get_job(
+        job_id: str,
+        user_id: str | None = Query(default=None),
+    ) -> WorkerJobRunRow:
+        jid = _validate_uuid_param(job_id, label="job_id")
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        row = _get_job_runner().get_job(jid, uid)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Job {jid} not found")
+        return row
+
+    # 10d. GET /api/worker/status
+    @app.get("/api/worker/status", response_model=WorkerStatusResponse)
+    def api_worker_status(
+        user_id: str | None = Query(default=None),
+    ) -> WorkerStatusResponse:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        return _get_scheduler().get_status(uid)
 
     # 11. GET /api/commute/inbox
     @app.get("/api/commute/inbox", response_model=CommuteInboxResponse)

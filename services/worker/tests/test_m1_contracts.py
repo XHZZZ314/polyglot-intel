@@ -1128,7 +1128,7 @@ def test_config_loads_offline_with_externalized_profile_defaults(
     row = profile.to_db_row()
     assert row["user_id"] == DEFAULT_USER_ID
     assert row["lang_profile"] == {
-        "en": {"stage": "L2_FULL", "target_budget_per_1k": 10},
+        "en": {"stage": "L1_SKELETON", "target_budget_per_1k": 10},
         "ja": {"stage": "L0_ICEBREAK", "unlocked_kana": [], "vocab_mastered": 0},
         "de": {"stage": "L0_ICEBREAK", "unlocked_phonemes": [], "vocab_mastered": 0},
     }

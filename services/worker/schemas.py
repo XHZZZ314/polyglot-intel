@@ -385,7 +385,8 @@ ReadStatus = Literal["unread", "in_progress", "completed", "fluency_loop"]
 SourceType = Literal["rss_full", "rss_headline_only", "arxiv_api", "podcast_rss"]
 PosOrKind = Literal["vocab", "collocation", "syntax_pattern"]
 TrackHint = Literal["track_a_lang", "track_b_domain", "both"]
-InboxStatus = Literal["pending", "prewarmed", "resolved"]
+InboxStatus = Literal["pending", "processing", "prewarmed", "resolved", "failed"]
+JobStatus = Literal["queued", "running", "succeeded", "failed", "aborted"]
 FsrsRating = Literal[1, 2, 3, 4]
 
 
@@ -437,6 +438,10 @@ class StudyArticleRow(BaseModel):
     published_at: datetime | None = None
     expires_at: datetime | None = None
     created_at: datetime | None = None
+    updated_at: datetime | None = None
+    user_edited_at: datetime | None = None
+    deleted_at: datetime | None = None
+    bundle_updated_at: datetime | None = None
 
 
 class LexicalLedgerRow(BaseModel):
@@ -458,6 +463,13 @@ class LexicalLedgerRow(BaseModel):
     last_review_at: datetime | None = None
     next_review_at: datetime | None = None
     fsrs_card_raw: dict[str, Any] = Field(default_factory=dict)
+    explicit_reps: int = Field(default=0, ge=0)
+    implicit_reps: int = Field(default=0, ge=0)
+    triage_origin: str = "standard"
+    bridge_source_lang: str | None = None
+    error_category_tag: str | None = None
+    leech_rehab_count: int = Field(default=0, ge=0)
+    updated_at: datetime | None = None
 
 
 class ConceptLedgerRow(BaseModel):
@@ -488,6 +500,10 @@ class CommuteFlagRow(BaseModel):
     prewarmed_gold_card: dict[str, Any] | None = None
     inbox_status: InboxStatus = "pending"
     created_at: datetime | None = None
+    claimed_by: str | None = None
+    claim_expires_at: datetime | None = None
+    attempt_count: int = Field(default=0, ge=0)
+    last_error: str | None = None
 
 
 class DossierRow(BaseModel):
@@ -498,6 +514,8 @@ class DossierRow(BaseModel):
     domain: Domain
     evolving_synthesis: str | None = None
     updated_at: datetime | None = None
+    user_edited_at: datetime | None = None
+    deleted_at: datetime | None = None
 
 
 def _coerce_none_to_empty_list(value: Any) -> Any:
@@ -523,6 +541,58 @@ class ThesisCardRow(BaseModel):
     fsrs_card_raw: dict[str, Any] = Field(default_factory=dict)
     exported_md_at: datetime | None = None
     created_at: datetime | None = None
+    updated_at: datetime | None = None
+    user_edited_at: datetime | None = None
+    deleted_at: datetime | None = None
+
+
+class WorkerNodeRow(BaseModel):
+    node_id: str = Field(min_length=1)
+    user_id: UUIDStr = DEFAULT_USER_ID
+    display_name: str
+    tailscale_url: str | None = None
+    priority: int = Field(default=20, ge=1, le=100)
+    last_heartbeat_at: datetime
+    status: Literal["online", "busy", "degraded", "offline"] = "online"
+    capabilities_json: dict[str, Any] = Field(default_factory=dict)
+    updated_at: datetime | None = None
+
+
+class WorkerJobRunRow(BaseModel):
+    job_id: UUIDStr
+    user_id: UUIDStr = DEFAULT_USER_ID
+    job_key: str
+    job_type: str
+    owner_run_id: str
+    status: JobStatus
+    lease_expires_at: datetime
+    checkpoint_json: dict[str, Any] = Field(default_factory=dict)
+    result_json: dict[str, Any] | None = None
+    started_at: datetime
+    finished_at: datetime | None = None
+    error_text: str | None = None
+
+
+class JobAcceptedResponse(BaseModel):
+    job_id: UUIDStr
+    job_key: str
+    job_type: str
+    status: JobStatus
+    owner_run_id: str
+    already_running: bool = False
+
+
+class WorkerStatusResponse(BaseModel):
+    node_id: str
+    display_name: str
+    priority: int
+    mode: Literal["offline", "live"]
+    timezone: str
+    last_scheduler_tick_at: datetime | None = None
+    last_prewarmer_run_at: datetime | None = None
+    last_fsrs_replay_at: datetime | None = None
+    active_jobs: list[WorkerJobRunRow] = Field(default_factory=list)
+    nodes: list[WorkerNodeRow] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

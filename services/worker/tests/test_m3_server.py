@@ -69,6 +69,21 @@ def _make_test_env(tmp_path: Path):
     return cfg, db, r2, opus_bytes, app
 
 
+def _poll_job_until_done(client: TestClient, job_id: str, *, timeout_sec: float = 10.0) -> dict:
+    import time
+
+    deadline = time.monotonic() + timeout_sec
+    last: dict = {}
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/jobs/{job_id}?user_id={DEFAULT_USER_ID}")
+        assert resp.status_code == 200
+        last = resp.json()
+        if last["status"] in ("succeeded", "failed", "aborted"):
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"Job {job_id} did not finish within {timeout_sec}s: {last}")
+
+
 def test_f15_no_forbidden_personal_phase_routes(tmp_path: Path) -> None:
     _, db, _, _, app = _make_test_env(tmp_path)
     try:
@@ -168,16 +183,20 @@ def test_f15_all_21_endpoints_happy_paths_and_empty_metrics(tmp_path: Path) -> N
             assert r.headers["content-type"].startswith("audio/ogg")
             assert r.content.startswith(b"OggS")
 
-            # 7. POST /api/pipelines/run-ingest
+            # 7. POST /api/pipelines/run-ingest (202 Accepted + job_id via JobRunner)
             r = client.post("/api/pipelines/run-ingest", json={"user_id": DEFAULT_USER_ID, "max_l2": 2})
-            assert r.status_code == 200
-            assert r.json()["l0_count"] >= 1
-            assert r.json()["l2_count"] <= 2
+            assert r.status_code == 202
+            ingest_job = _poll_job_until_done(client, r.json()["job_id"])
+            assert ingest_job["status"] == "succeeded"
+            assert ingest_job["result_json"]["l0_count"] >= 1
+            assert ingest_job["result_json"]["l2_count"] <= 2
 
-            # 8. POST /api/pipelines/run-morning-digest
+            # 8. POST /api/pipelines/run-morning-digest (202 Accepted + job_id)
             r = client.post("/api/pipelines/run-morning-digest", json={"user_id": DEFAULT_USER_ID})
-            assert r.status_code == 200
-            assert r.json()["article"]["funnel_stage"] == "MORNING_DIGEST"
+            assert r.status_code == 202
+            digest_job = _poll_job_until_done(client, r.json()["job_id"])
+            assert digest_job["status"] == "succeeded"
+            assert digest_job["result_json"]["article"]["funnel_stage"] == "MORNING_DIGEST"
 
             # 12. POST /api/commute/flags (with voice_memo_base64 & idempotent event_id)
             b64_memo = base64.b64encode(opus_bytes).decode("ascii")
@@ -204,12 +223,14 @@ def test_f15_all_21_endpoints_happy_paths_and_empty_metrics(tmp_path: Path) -> N
             assert r.status_code == 200
             assert len(r.json()["flags"]) == 1
 
-            # 9. POST /api/pipelines/run-flag-prewarmer
+            # 9. POST /api/pipelines/run-flag-prewarmer (202 Accepted + job_id)
             r = client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": DEFAULT_USER_ID})
-            assert r.status_code == 200
-            assert r.json()["processed_count"] == 1
+            assert r.status_code == 202
+            prewarm_job = _poll_job_until_done(client, r.json()["job_id"])
+            assert prewarm_job["status"] == "succeeded"
+            assert prewarm_job["result_json"]["processed_count"] == 1
 
-            # 10. POST /api/pipelines/metabolize
+            # 10. POST /api/pipelines/metabolize (202 Accepted + job_id)
             past_exp = datetime.now(timezone.utc) - timedelta(hours=2)
             expired_id = str(uuid.uuid4())
             expired_audio_key = f"users/{DEFAULT_USER_ID}/bundles/2026-11-24/{expired_id}.opus"
@@ -230,9 +251,11 @@ def test_f15_all_21_endpoints_happy_paths_and_empty_metrics(tmp_path: Path) -> N
                 )
             )
             r = client.post("/api/pipelines/metabolize", json={"user_id": DEFAULT_USER_ID})
-            assert r.status_code == 200
-            assert expired_id in r.json()["archived_ids"]
-            assert expired_audio_key in r.json()["purged_audio_keys"]
+            assert r.status_code == 202
+            metab_job = _poll_job_until_done(client, r.json()["job_id"])
+            assert metab_job["status"] == "succeeded"
+            assert expired_id in metab_job["result_json"]["archived_ids"]
+            assert expired_audio_key in metab_job["result_json"]["purged_audio_keys"]
             assert not r2.exists(expired_audio_key)
 
             # 13. POST /api/fsrs/events (+ duplicate replay)
@@ -433,13 +456,15 @@ def test_f15_commute_flag_idempotent_replay_after_prewarm_does_not_recreate_r2_m
             assert memo_key is not None
             assert r2.exists(memo_key)
 
-            # Prewarm transcribes & deletes the memo from R2
+            # Prewarm transcribes & deletes the memo from R2 (202 Accepted -> poll job)
             prewarm_res = client.post(
                 "/api/pipelines/run-flag-prewarmer",
                 json={"user_id": DEFAULT_USER_ID},
             )
-            assert prewarm_res.status_code == 200
-            assert prewarm_res.json()["processed_count"] == 1
+            assert prewarm_res.status_code == 202
+            prewarm_job = _poll_job_until_done(client, prewarm_res.json()["job_id"])
+            assert prewarm_job["status"] == "succeeded"
+            assert prewarm_job["result_json"]["processed_count"] == 1
             assert not r2.exists(memo_key)
 
             # Replaying the exact same event_id + voice_memo_base64 must NOT re-write R2

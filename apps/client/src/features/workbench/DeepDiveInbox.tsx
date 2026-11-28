@@ -26,7 +26,9 @@ type FilterOption = "all" | InboxStatus;
 const FILTER_LABELS: Array<{ value: FilterOption; label: string }> = [
   { value: "all", label: "全部" },
   { value: "pending", label: "待整理" },
+  { value: "processing", label: "解析中" },
   { value: "prewarmed", label: "已有解析" },
+  { value: "failed", label: "需重试" },
   { value: "resolved", label: "已完成" },
 ];
 
@@ -36,10 +38,20 @@ const STATUS_META: Record<InboxStatus, { label: string; className: string }> = {
     className:
       "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]",
   },
+  processing: {
+    label: "解析中",
+    className:
+      "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]",
+  },
   prewarmed: {
     label: "已有解析",
     className:
       "bg-[var(--highlight-bg)] text-[var(--highlight-ink)] border-[var(--highlight-border)]",
+  },
+  failed: {
+    label: "解析失败",
+    className:
+      "bg-[var(--danger-soft)] text-[var(--danger)] border-[var(--danger-border)]",
   },
   resolved: {
     label: "已完成",
