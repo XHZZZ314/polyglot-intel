@@ -3505,21 +3505,129 @@ class LiveSupabaseStore(DatabaseStore):
             .select("*")
             .eq("user_id", user_id)
             .eq("plan_date", plan_date)
-            .eq("mode", mode)
             .limit(1)
             .execute()
         )
         rows = resp.data or []
-        return DailyStudyPlanRow.model_validate(rows[0]) if rows else None
+        if not rows:
+            return None
+        raw = rows[0]
+        pj = _json_loads(raw.get("plan_json"), {})
+        modes_map = pj.get("_modes") if isinstance(pj, dict) else None
+        if isinstance(modes_map, dict) and mode in modes_map:
+            entry = modes_map[mode]
+            return DailyStudyPlanRow.model_validate(
+                {
+                    "user_id": raw["user_id"],
+                    "plan_date": str(raw["plan_date"]),
+                    "mode": mode,
+                    "plan_json": entry.get("plan_json", {}),
+                    "ai_meta": entry.get("ai_meta", {}),
+                    "created_at": raw.get("created_at"),
+                    "updated_at": raw.get("updated_at"),
+                }
+            )
+        if str(raw.get("default_budget") or "FOCUS_20M") != mode:
+            return None
+        ai_meta = pj.get("_ai_meta", {}) if isinstance(pj, dict) else {}
+        clean_plan = (
+            {k: v for k, v in pj.items() if not k.startswith("_")}
+            if isinstance(pj, dict)
+            else {}
+        )
+        return DailyStudyPlanRow.model_validate(
+            {
+                "user_id": raw["user_id"],
+                "plan_date": str(raw["plan_date"]),
+                "mode": mode,
+                "plan_json": clean_plan,
+                "ai_meta": ai_meta if isinstance(ai_meta, dict) else {},
+                "created_at": raw.get("created_at"),
+                "updated_at": raw.get("updated_at"),
+            }
+        )
 
     def upsert_daily_study_plan(self, row: DailyStudyPlanRow) -> DailyStudyPlanRow:
-        payload = self._dump_row(row, exclude_none_timestamps=("created_at", "updated_at"))
-        resp = (
+        now_iso = normalize_utc_iso(_utc_now())
+        existing_resp = (
             self._client.table("daily_study_plans")
-            .upsert(payload, on_conflict="user_id,plan_date,mode")
+            .select("plan_json")
+            .eq("user_id", row.user_id)
+            .eq("plan_date", row.plan_date)
+            .limit(1)
             .execute()
         )
-        return DailyStudyPlanRow.model_validate((resp.data or [payload])[0])
+        existing_pj = (
+            _json_loads((existing_resp.data or [{}])[0].get("plan_json"), {})
+            if existing_resp.data
+            else {}
+        )
+        modes_map = (
+            dict(existing_pj.get("_modes", {}))
+            if isinstance(existing_pj, dict) and isinstance(existing_pj.get("_modes"), dict)
+            else {}
+        )
+        modes_map[row.mode] = {
+            "plan_json": row.plan_json,
+            "ai_meta": row.ai_meta,
+        }
+        stored_plan_json = {
+            **row.plan_json,
+            "_ai_meta": row.ai_meta,
+            "_modes": modes_map,
+        }
+        payload = {
+            "user_id": row.user_id,
+            "plan_date": row.plan_date,
+            "default_budget": row.mode,
+            "plan_json": stored_plan_json,
+            "updated_at": normalize_utc_iso(row.updated_at) or now_iso,
+        }
+        resp = (
+            self._client.table("daily_study_plans")
+            .upsert(payload, on_conflict="user_id,plan_date")
+            .execute()
+        )
+        saved = (resp.data or [payload])[0]
+        return DailyStudyPlanRow.model_validate(
+            {
+                "user_id": saved["user_id"],
+                "plan_date": str(saved["plan_date"]),
+                "mode": row.mode,
+                "plan_json": row.plan_json,
+                "ai_meta": row.ai_meta,
+                "created_at": saved.get("created_at"),
+                "updated_at": saved.get("updated_at"),
+            }
+        )
+
+    @staticmethod
+    def _row_to_metrics_snapshot(raw: dict[str, Any]) -> DailyMetricsSnapshotRow:
+        ai_stats = _json_loads(raw.get("ai_stats_json"), {})
+        if not isinstance(ai_stats, dict):
+            ai_stats = {}
+        focus_minutes = float(ai_stats.get("_focus_minutes", 0.0) or 0.0)
+        has_coverage = ai_stats.get("_has_coverage", True)
+        has_scaffolds = ai_stats.get("_has_scaffolds", True)
+        has_wpm = ai_stats.get("_has_wpm", True)
+        clean_ai = {k: v for k, v in ai_stats.items() if not k.startswith("_")}
+        cov = raw.get("coverage_pct")
+        scaf = raw.get("scaffolds_per_1k")
+        wpm = raw.get("reading_wpm")
+        return DailyMetricsSnapshotRow.model_validate(
+            {
+                "user_id": raw["user_id"],
+                "snapshot_date": str(raw.get("metric_date") or raw.get("snapshot_date")),
+                "real_coverage_pct": float(cov) if (cov is not None and has_coverage) else None,
+                "coverage_is_estimated": bool(raw.get("coverage_is_estimated", True)),
+                "scaffolds_per_1k": float(scaf) if (scaf is not None and has_scaffolds) else None,
+                "reading_wpm": float(wpm) if (wpm is not None and has_wpm) else None,
+                "articles_completed": int(raw.get("articles_sampled") or 0),
+                "focus_minutes": focus_minutes,
+                "ai_stats_json": clean_ai,
+                "created_at": raw.get("created_at"),
+            }
+        )
 
     def get_daily_metrics_snapshot(
         self, user_id: str, snapshot_date: str
@@ -3528,23 +3636,41 @@ class LiveSupabaseStore(DatabaseStore):
             self._client.table("daily_metrics_snapshots")
             .select("*")
             .eq("user_id", user_id)
-            .eq("snapshot_date", snapshot_date)
+            .eq("metric_date", snapshot_date)
             .limit(1)
             .execute()
         )
         rows = resp.data or []
-        return DailyMetricsSnapshotRow.model_validate(rows[0]) if rows else None
+        return self._row_to_metrics_snapshot(rows[0]) if rows else None
 
     def upsert_daily_metrics_snapshot(
         self, row: DailyMetricsSnapshotRow
     ) -> DailyMetricsSnapshotRow:
-        payload = self._dump_row(row, exclude_none_timestamps=("created_at",))
+        stored_ai = {
+            **(row.ai_stats_json or {}),
+            "_focus_minutes": float(row.focus_minutes or 0.0),
+            "_has_coverage": row.real_coverage_pct is not None,
+            "_has_scaffolds": row.scaffolds_per_1k is not None,
+            "_has_wpm": row.reading_wpm is not None,
+        }
+        payload = {
+            "user_id": row.user_id,
+            "metric_date": row.snapshot_date,
+            "coverage_pct": float(row.real_coverage_pct or 0.0),
+            "coverage_is_estimated": bool(row.coverage_is_estimated),
+            "scaffolds_per_1k": float(row.scaffolds_per_1k or 0.0),
+            "reading_wpm": float(row.reading_wpm or 0.0),
+            "reading_wpm_is_estimated": row.reading_wpm is None,
+            "articles_sampled": int(row.articles_completed or 0),
+            "ai_stats_json": stored_ai,
+        }
         resp = (
             self._client.table("daily_metrics_snapshots")
-            .upsert(payload, on_conflict="user_id,snapshot_date")
+            .upsert(payload, on_conflict="user_id,metric_date")
             .execute()
         )
-        return DailyMetricsSnapshotRow.model_validate((resp.data or [payload])[0])
+        saved = (resp.data or [payload])[0]
+        return self._row_to_metrics_snapshot(saved)
 
     def list_daily_metrics_snapshots(
         self, user_id: str, *, limit: int = 30
@@ -3553,11 +3679,11 @@ class LiveSupabaseStore(DatabaseStore):
             self._client.table("daily_metrics_snapshots")
             .select("*")
             .eq("user_id", user_id)
-            .order("snapshot_date", desc=False)
+            .order("metric_date", desc=False)
             .limit(max(1, int(limit)))
             .execute()
         )
-        return [DailyMetricsSnapshotRow.model_validate(r) for r in (resp.data or [])]
+        return [self._row_to_metrics_snapshot(r) for r in (resp.data or [])]
 
 
 def create_db_client(

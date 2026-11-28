@@ -29,8 +29,8 @@ export function DashboardView() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorProfile, setErrorProfile] = useState<{
     eligible?: boolean;
-    sample_count?: number;
-    advisory_zh?: string;
+    sample_size?: number;
+    suggestion_zh?: string | null;
     applied?: boolean;
   } | null>(null);
   const [applyingProfile, setApplyingProfile] = useState(false);
@@ -49,8 +49,8 @@ export function DashboardView() {
           setErrorProfile(
             res as {
               eligible?: boolean;
-              sample_count?: number;
-              advisory_zh?: string;
+              sample_size?: number;
+              suggestion_zh?: string | null;
               applied?: boolean;
             }
           );
@@ -241,7 +241,7 @@ export function DashboardView() {
       </section>
 
       {/* M5: Optional Reversible Error-Profile Advisory (n >= 10) */}
-      {errorProfile?.eligible && errorProfile.advisory_zh && (
+      {errorProfile?.eligible && errorProfile.suggestion_zh && (
         <section
           data-testid="error-profile-advisory"
           className="rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)]/50 p-4 flex flex-wrap items-center justify-between gap-3"
@@ -250,11 +250,11 @@ export function DashboardView() {
             <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--accent)]">
               <Sparkles className="w-3.5 h-3.5" />
               <span>
-                学习薄弱项建议（基于近期 {errorProfile.sample_count ?? 10} 次错因标注）
+                学习薄弱项建议（基于近期 {errorProfile.sample_size ?? 10} 次错因标注）
               </span>
             </div>
             <p className="text-xs text-[var(--text-primary)] leading-relaxed">
-              {errorProfile.advisory_zh}
+              {errorProfile.suggestion_zh}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">

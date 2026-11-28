@@ -179,6 +179,13 @@ export function SettingsConsole({
     tts: "gemini-3.8-flash-tts",
     transcribe: "gemini-3.5-transcribe",
   });
+  const [slotProviders, setSlotProviders] = useState<Record<string, string>>({
+    fast: "antigravity",
+    batch: "antigravity",
+    deep: "antigravity",
+    tts: "gemini_api",
+    transcribe: "gemini_api",
+  });
   const [discoveredModels, setDiscoveredModels] = useState<string[]>([
     "gemini-3.5-flash",
     "gemini-4-hydrogen",
@@ -222,41 +229,57 @@ export function SettingsConsole({
     ]).then(([cfgRes, modRes, statusRes, podRes]) => {
       if (cancelled) return;
       if (cfgRes.status === "fulfilled" && cfgRes.value) {
-        const routes = cfgRes.value.routes as
-          | Record<string, { model?: string }>
+        const routing = (cfgRes.value.routing ?? cfgRes.value.routes) as
+          | Record<string, { model?: string; provider?: string }>
           | undefined;
-        if (routes && typeof routes === "object") {
+        if (routing && typeof routing === "object") {
           setSlotModels((prev) => {
             const next = { ...prev };
             for (const slot of ["fast", "batch", "deep", "tts", "transcribe"]) {
-              const m = routes[slot]?.model;
+              const m = routing[slot]?.model;
               if (typeof m === "string" && m.trim()) next[slot] = m.trim();
             }
             return next;
           });
-        }
-        const openai = cfgRes.value.openai_compat as
-          | { base_url?: string }
-          | undefined;
-        if (openai?.base_url) {
-          setWorkerOpenAiBaseUrl(openai.base_url);
+          setSlotProviders((prev) => {
+            const next = { ...prev };
+            for (const slot of ["fast", "batch", "deep", "tts", "transcribe"]) {
+              const p = routing[slot]?.provider;
+              if (typeof p === "string" && p.trim()) next[slot] = p.trim();
+            }
+            return next;
+          });
+          const oaiUrl = (routing as { openai_compat_base_url?: string })
+            .openai_compat_base_url;
+          if (typeof oaiUrl === "string" && oaiUrl.trim()) {
+            setWorkerOpenAiBaseUrl(oaiUrl.trim());
+          }
         }
       }
       if (modRes.status === "fulfilled" && modRes.value) {
-        const raw = modRes.value.models;
-        if (Array.isArray(raw)) {
-          const ids = raw
-            .map((item) =>
-              typeof item === "string"
-                ? item
-                : typeof (item as { id?: unknown })?.id === "string"
-                ? ((item as { id: string }).id)
-                : ""
-            )
-            .filter(Boolean);
-          if (ids.length > 0) {
-            setDiscoveredModels(Array.from(new Set(ids)));
+        const ids: string[] = [];
+        const providers = modRes.value.providers as
+          | Record<string, Array<{ id?: string }>>
+          | undefined;
+        if (providers && typeof providers === "object") {
+          for (const entries of Object.values(providers)) {
+            if (Array.isArray(entries)) {
+              for (const entry of entries) {
+                if (typeof entry?.id === "string" && entry.id.trim()) {
+                  ids.push(entry.id.trim());
+                }
+              }
+            }
           }
+        }
+        const custom = modRes.value.custom_models;
+        if (Array.isArray(custom)) {
+          for (const m of custom) {
+            if (typeof m === "string" && m.trim()) ids.push(m.trim());
+          }
+        }
+        if (ids.length > 0) {
+          setDiscoveredModels(Array.from(new Set(ids)));
         }
       }
       if (statusRes.status === "fulfilled" && statusRes.value) {
@@ -400,18 +423,22 @@ export function SettingsConsole({
     setIsSavingRoutes(true);
     setRouteSaveFeedback(null);
     try {
-      const payload: Record<string, unknown> = {
-        routes: Object.fromEntries(
-          Object.entries(slotModels).map(([slot, model]) => [
-            slot,
-            { model: model.trim() },
-          ])
-        ),
-      };
+      const routing: Record<string, unknown> = Object.fromEntries(
+        Object.entries(slotModels).map(([slot, model]) => [
+          slot,
+          {
+            provider: slotProviders[slot] ?? "antigravity",
+            model: model.trim(),
+          },
+        ])
+      );
       if (workerOpenAiBaseUrl.trim()) {
-        payload.openai_base_url = workerOpenAiBaseUrl.trim();
-        payload.approve_openai_base_url = approveOpenAiBaseUrl;
+        routing.openai_compat_base_url = workerOpenAiBaseUrl.trim();
       }
+      const payload: Record<string, unknown> = {
+        routing,
+        approve_openai_base_url: approveOpenAiBaseUrl,
+      };
       await api.updateWorkerAiConfig(payload);
       setRouteSaveFeedback("5 个模型路由槽位已更新到个人计算节点");
     } catch (err) {
