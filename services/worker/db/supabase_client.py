@@ -2105,6 +2105,7 @@ class OfflineSupabaseStore(DatabaseStore):
         lease_seconds: int = 180,
         checkpoint: dict[str, Any] | None = None,
     ) -> tuple[bool, WorkerJobRunRow]:
+        self.ensure_default_profile(UserCognitiveProfile(user_id=user_id))
         now = _utc_now()
         now_iso = normalize_utc_iso(now)
         exp_iso = normalize_utc_iso(now + timedelta(seconds=max(30, int(lease_seconds))))
