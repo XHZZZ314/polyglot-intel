@@ -38,15 +38,35 @@ DEFAULT_OUT_DIR = REPO_ROOT / ".local_data" / "dicts"
 
 # Official open-license dictionary source URLs (with ordered fallbacks)
 ECDICT_FULL_URLS: tuple[str, ...] = (
-    "https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-csv-28.zip",
     "https://raw.githubusercontent.com/skywind3000/ECDICT/master/ecdict.csv",
 )
 ECDICT_MINI_URLS: tuple[str, ...] = (
     "https://raw.githubusercontent.com/skywind3000/ECDICT/master/ecdict.mini.csv",
 )
 
+# Compact per-language zh-wiktionary Kaikki splits (Simplified + Traditional headings)
+# Order Simplified first so Simplified Chinese glosses are preferred when merging.
+KAIKKI_ZH_JA_URL_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "zh-ja-simp.jsonl.gz",
+        ("https://kaikki.org/zhwiktionary/%E6%97%A5%E8%AF%AD/kaikki.org-dictionary-%E6%97%A5%E8%AF%AD.jsonl.gz",),
+    ),
+    (
+        "zh-ja-trad.jsonl.gz",
+        ("https://kaikki.org/zhwiktionary/%E6%97%A5%E8%AA%9E/kaikki.org-dictionary-%E6%97%A5%E8%AA%9E.jsonl.gz",),
+    ),
+)
+KAIKKI_ZH_DE_URL_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "zh-de-simp.jsonl.gz",
+        ("https://kaikki.org/zhwiktionary/%E5%BE%B7%E8%AF%AD/kaikki.org-dictionary-%E5%BE%B7%E8%AF%AD.jsonl.gz",),
+    ),
+    (
+        "zh-de-trad.jsonl.gz",
+        ("https://kaikki.org/zhwiktionary/%E5%BE%B7%E8%AA%9E/kaikki.org-dictionary-%E5%BE%B7%E8%AA%9E.jsonl.gz",),
+    ),
+)
 KAIKKI_ZH_URLS: tuple[str, ...] = (
-    "https://kaikki.org/zh/rawdata/zh-extract.jsonl.gz",
     "https://kaikki.org/zhwiktionary/raw-wiktextract-data.jsonl.gz",
 )
 KAIKKI_JA_EN_URLS: tuple[str, ...] = (
@@ -54,17 +74,22 @@ KAIKKI_JA_EN_URLS: tuple[str, ...] = (
     "https://kaikki.org/dictionary/Japanese/kaikki.org-dictionary-Japanese.jsonl",
 )
 JMDICT_EN_URLS: tuple[str, ...] = (
-    "http://ftp.edrdg.org/pub/Nihongo/JMdict_e.gz",
     "https://www.edrdg.org/pub/Nihongo/JMdict_e.gz",
+    "http://ftp.edrdg.org/pub/Nihongo/JMdict_e.gz",
 )
 KAIKKI_DE_URLS: tuple[str, ...] = (
     "https://kaikki.org/dictionary/German/kaikki.org-dictionary-German.jsonl.gz",
-    "https://kaikki.org/de/rawdata/de-extract.jsonl.gz",
 )
 
 _INFLECTION_CODES: frozenset[str] = frozenset({"p", "d", "i", "3", "r", "t", "s"})
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _JLPT_RE = re.compile(r"JLPT\s*N([1-5])", re.IGNORECASE)
+_DE_HEAD_GENDER_RE = re.compile(r"\s+(m|f|n)\s*(?:\(|$)")
+_DE_ZH_INFLECTION_GLOSS_RE = re.compile(
+    r"(?:^[A-Za-zÄÖÜäöüß-]+\s*的(?:变格|變格|变位|變位|屈折|复数|複數|单数|單數|"
+    r"比较级|比較級|最高级|最高級|过去式|過去式|过去分词|過去分詞|现在分词|現在分詞)|"
+    r"的(?:变格|變格|变位|變位|屈折)形式)"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -117,13 +142,20 @@ def download_first_available(
         for url in urls:
             tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
             try:
+                print(f"[DL] {url} -> {dest_path.name}", flush=True)
+                total_written = 0
                 with client.stream("GET", url) as resp:
                     resp.raise_for_status()
                     with tmp_path.open("wb") as fh:
                         for chunk in resp.iter_bytes(chunk_size=1024 * 128):
                             if chunk:
                                 fh.write(chunk)
+                                total_written += len(chunk)
                 tmp_path.replace(dest_path)
+                print(
+                    f"[DL] Saved {dest_path.name} ({total_written / 1_048_576:.2f} MB)",
+                    flush=True,
+                )
                 return dest_path
             except Exception as exc:
                 errors.append(f"{url}: {exc}")
@@ -180,14 +212,19 @@ def _dedup_meanings(items: Iterable[str], *, limit: int = 5) -> list[str]:
     return out
 
 
+def _peek_magic(path: Path) -> bytes:
+    with path.open("rb") as fh:
+        return fh.read(4)
+
+
 def _open_text_lines(path: Path) -> Iterable[str]:
-    """Yield UTF-8 lines from plain text, .gz, or the first .csv/.jsonl inside a .zip."""
-    suffix = path.suffix.lower()
-    if suffix == ".gz":
+    """Yield UTF-8 lines from plain text, gzip, or the first .csv/.jsonl inside a zip."""
+    magic = _peek_magic(path)
+    if magic[:2] == b"\x1f\x8b":
         with gzip.open(path, "rt", encoding="utf-8-sig", errors="replace") as fh:
             yield from fh
         return
-    if suffix == ".zip":
+    if magic[:4] == b"PK\x03\x04":
         with zipfile.ZipFile(path, "r") as zf:
             names = [
                 n for n in zf.namelist()
@@ -386,6 +423,34 @@ def build_en_sqlite_from_csv(csv_path: Path, out_path: Path) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+def _apply_ja_ruby(lemma: str, ruby: Any) -> str:
+    """Reconstruct full hiragana reading from Kaikki `forms[].ruby`, preserving okurigana."""
+    if not isinstance(ruby, list) or not ruby:
+        return ""
+    out: list[str] = []
+    cursor = 0
+    for pair in ruby:
+        if not isinstance(pair, (list, tuple)) or not pair:
+            return ""
+        base = str(pair[0] or "")
+        kana = str(pair[1]).strip() if len(pair) > 1 and pair[1] else base
+        if not base:
+            continue
+        pos = lemma.find(base, cursor)
+        if pos < 0:
+            return ""
+        if pos > cursor:
+            out.append(lemma[cursor:pos])
+        out.append(kana)
+        cursor = pos + len(base)
+    if cursor < len(lemma):
+        out.append(lemma[cursor:])
+    cand = _katakana_to_hiragana("".join(out).strip())
+    if not cand or cand == lemma or _CJK_RE.search(cand):
+        return ""
+    return cand
+
+
 def _extract_kaikki_ja_record(obj: dict[str, Any]) -> dict[str, Any] | None:
     lang_code = str(obj.get("lang_code") or "").lower()
     lang_name = str(obj.get("lang") or "").lower()
@@ -405,8 +470,12 @@ def _extract_kaikki_ja_record(obj: dict[str, Any]) -> dict[str, Any] | None:
             continue
         tags = {str(t).lower() for t in (form.get("tags") or [])}
         if tags & {"canonical", "hiragana", "katakana", "kana", "furigana"}:
+            ruby_cand = _apply_ja_ruby(lemma, form.get("ruby"))
+            if ruby_cand:
+                reading = ruby_cand
+                break
             cand = str(form.get("form") or "").strip()
-            if cand and cand != lemma:
+            if cand and cand != lemma and not _CJK_RE.search(cand):
                 reading = _katakana_to_hiragana(cand)
                 break
     if not reading:
@@ -426,6 +495,9 @@ def _extract_kaikki_ja_record(obj: dict[str, Any]) -> dict[str, Any] | None:
 
     for sense in obj.get("senses") or []:
         if not isinstance(sense, dict):
+            continue
+        stags = {str(t).lower() for t in (sense.get("tags") or [])}
+        if "form-of" in stags or sense.get("form_of"):
             continue
         if not jlpt:
             for tag in sense.get("tags") or []:
@@ -457,7 +529,7 @@ def _extract_kaikki_ja_record(obj: dict[str, Any]) -> dict[str, Any] | None:
 def _iter_jmdict_xml_records(xml_path: Path) -> Iterable[dict[str, Any]]:
     """Memory-bounded streaming parser for JMdict XML (`.xml` or `.xml.gz`)."""
     fh: Any
-    if xml_path.suffix.lower() == ".gz":
+    if _peek_magic(xml_path)[:2] == b"\x1f\x8b":
         fh = gzip.open(xml_path, "rb")
     else:
         fh = xml_path.open("rb")
@@ -634,27 +706,66 @@ def _extract_kaikki_de_record(obj: dict[str, Any]) -> dict[str, Any] | None:
         return None
     pos = str(obj.get("pos") or "").strip()
 
-    # Extract article/gender + plural form cleanly
+    # Extract article/gender + plural form cleanly (nouns only)
     gender = ""
     plural = ""
-    raw_tags = {str(t).lower() for t in (obj.get("tags") or [])}
-    for form in obj.get("forms") or []:
-        if not isinstance(form, dict):
-            continue
-        ftags = {str(t).lower() for t in (form.get("tags") or [])}
-        if "canonical" in ftags:
-            raw_tags |= ftags
-        if "plural" in ftags and "nominative" in ftags and not plural:
-            plural = str(form.get("form") or "").strip()
-        elif "plural" in ftags and not plural:
-            plural = str(form.get("form") or "").strip()
+    is_noun = pos.lower() in ("noun", "n")
+    if is_noun:
+        raw_tags = {str(t).lower() for t in (obj.get("tags") or [])}
+        for form in obj.get("forms") or []:
+            if not isinstance(form, dict):
+                continue
+            ftags = {str(t).lower() for t in (form.get("tags") or [])}
+            if ftags & {"table-tags", "inflection-template"}:
+                continue
+            if "canonical" in ftags:
+                raw_tags |= ftags
+            cand_form = str(form.get("form") or "").strip()
+            if not cand_form or cand_form in ("-", "none", "—"):
+                continue
+            if "plural" in ftags and "nominative" in ftags and not plural:
+                plural = cand_form
+            elif "plural" in ftags and not plural:
+                plural = cand_form
 
-    if "masculine" in raw_tags:
-        gender = "der"
-    elif "feminine" in raw_tags:
-        gender = "die"
-    elif "neuter" in raw_tags:
-        gender = "das"
+        if "masculine" in raw_tags:
+            gender = "der"
+        elif "feminine" in raw_tags:
+            gender = "die"
+        elif "neuter" in raw_tags:
+            gender = "das"
+
+        if not gender:
+            gender_map = {"m": "der", "f": "die", "n": "das"}
+            for ht in obj.get("head_templates") or []:
+                if not isinstance(ht, dict):
+                    continue
+                ht_name = str(ht.get("name") or "").lower()
+                if ht_name.startswith("de-noun"):
+                    arg1 = str((ht.get("args") or {}).get("1") or "").strip().lower()
+                    if arg1:
+                        token = re.split(r"[,;:|/.\s]", arg1, maxsplit=1)[0]
+                        if token in gender_map:
+                            gender = gender_map[token]
+                            break
+                expansion = str(ht.get("expansion") or "")
+                m = _DE_HEAD_GENDER_RE.search(expansion)
+                if m:
+                    gender = gender_map[m.group(1)]
+                    break
+
+        if not gender:
+            for cat in obj.get("categories") or []:
+                cl = str(cat).lower()
+                if "german masculine nouns" in cl or "德語陽性名詞" in cl or "德语阳性名词" in cl:
+                    gender = "der"
+                    break
+                if "german feminine nouns" in cl or "德語陰性名詞" in cl or "德语阴性名词" in cl:
+                    gender = "die"
+                    break
+                if "german neuter nouns" in cl or "德語中性名詞" in cl or "德语中性名词" in cl:
+                    gender = "das"
+                    break
 
     gender_plural_parts = []
     if gender:
@@ -674,11 +785,16 @@ def _extract_kaikki_de_record(obj: dict[str, Any]) -> dict[str, Any] | None:
     for sense in obj.get("senses") or []:
         if not isinstance(sense, dict):
             continue
+        stags = {str(t).lower() for t in (sense.get("tags") or [])}
+        if "form-of" in stags or sense.get("form_of"):
+            continue
         for gloss in sense.get("glosses") or []:
             g = str(gloss).strip()
             if not g:
                 continue
             if _CJK_RE.search(g):
+                if _DE_ZH_INFLECTION_GLOSS_RE.search(g):
+                    continue
                 zh_meanings.append(g)
             else:
                 en_meanings.append(g)
@@ -1132,24 +1248,35 @@ def _build_from_network_or_local(args: argparse.Namespace, langs: Sequence[str],
                     ext = ".zip" if urls[0].endswith(".zip") else ".csv"
                     src = download_first_available(urls, tmp_dir / f"ecdict{ext}", timeout=args.timeout)
                 stats = build_en_sqlite_from_csv(src, out_dir / "en.sqlite")
-                print(f"[BUILT] en.sqlite -> {stats}")
+                print(f"[BUILT] en.sqlite -> {stats}", flush=True)
 
             elif lang == "ja":
                 kaikki_paths: list[Path] = []
                 if args.ja_kaikki_source:
                     kaikki_paths.append(Path(args.ja_kaikki_source))
                 else:
-                    try:
-                        kaikki_paths.append(_ensure_zh_kaikki())
-                    except Exception as exc:
-                        print(f"[WARN] zh-wiktionary download failed ({exc}); trying EN Japanese Kaikki...")
-                        kaikki_paths.append(
-                            download_first_available(
-                                KAIKKI_JA_EN_URLS,
-                                tmp_dir / "ja-kaikki.jsonl.gz",
-                                timeout=args.timeout,
+                    for fname, group_urls in KAIKKI_ZH_JA_URL_GROUPS:
+                        try:
+                            kaikki_paths.append(
+                                download_first_available(group_urls, tmp_dir / fname, timeout=args.timeout)
                             )
-                        )
+                        except Exception as exc:
+                            print(f"[WARN] zh-wiktionary JA split {fname} failed ({exc}).", flush=True)
+                    if not kaikki_paths:
+                        try:
+                            kaikki_paths.append(_ensure_zh_kaikki())
+                        except Exception as exc:
+                            print(
+                                f"[WARN] zh-wiktionary download failed ({exc}); trying EN Japanese Kaikki...",
+                                flush=True,
+                            )
+                            kaikki_paths.append(
+                                download_first_available(
+                                    KAIKKI_JA_EN_URLS,
+                                    tmp_dir / "ja-kaikki.jsonl.gz",
+                                    timeout=args.timeout,
+                                )
+                            )
                 jmdict_path: Path | None = None
                 if args.ja_jmdict_source:
                     jmdict_path = Path(args.ja_jmdict_source)
@@ -1161,19 +1288,32 @@ def _build_from_network_or_local(args: argparse.Namespace, langs: Sequence[str],
                             timeout=args.timeout,
                         )
                     except Exception as exc:
-                        print(f"[WARN] JMdict download failed ({exc}); continuing with Kaikki only.")
+                        print(f"[WARN] JMdict download failed ({exc}); continuing with Kaikki only.", flush=True)
                 stats = build_ja_sqlite_from_sources(kaikki_paths, jmdict_path, out_dir / "ja.sqlite")
-                print(f"[BUILT] ja.sqlite -> {stats}")
+                print(f"[BUILT] ja.sqlite -> {stats}", flush=True)
 
             elif lang == "de":
                 kaikki_paths = []
                 if args.de_source:
                     kaikki_paths.append(Path(args.de_source))
                 else:
-                    try:
-                        kaikki_paths.append(_ensure_zh_kaikki())
-                    except Exception as exc:
-                        print(f"[WARN] zh-wiktionary download failed ({exc}); using DE Kaikki only.")
+                    zh_de_ok = False
+                    for fname, group_urls in KAIKKI_ZH_DE_URL_GROUPS:
+                        try:
+                            kaikki_paths.append(
+                                download_first_available(group_urls, tmp_dir / fname, timeout=args.timeout)
+                            )
+                            zh_de_ok = True
+                        except Exception as exc:
+                            print(f"[WARN] zh-wiktionary DE split {fname} failed ({exc}).", flush=True)
+                    if not zh_de_ok:
+                        try:
+                            kaikki_paths.append(_ensure_zh_kaikki())
+                        except Exception as exc:
+                            print(
+                                f"[WARN] zh-wiktionary download failed ({exc}); using DE Kaikki only.",
+                                flush=True,
+                            )
                     kaikki_paths.append(
                         download_first_available(
                             KAIKKI_DE_URLS,
@@ -1182,7 +1322,7 @@ def _build_from_network_or_local(args: argparse.Namespace, langs: Sequence[str],
                         )
                     )
                 stats = build_de_sqlite_from_sources(kaikki_paths, out_dir / "de.sqlite")
-                print(f"[BUILT] de.sqlite -> {stats}")
+                print(f"[BUILT] de.sqlite -> {stats}", flush=True)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
