@@ -299,17 +299,15 @@ async def test_antigravity_describe_figure_sends_real_ga_image_and_pdf_uses_llm(
     assert out == "LLM routed figure intuition"
 
 
-async def test_tts_mid_article_gemini_failure_falls_back_cleanly_whole_article(tmp_path: Path) -> None:
+async def test_tts_mid_article_gemini_failure_falls_back_per_segment(tmp_path: Path) -> None:
     wav_file = tmp_path / "ok.wav"
     generate_synthetic_wav(wav_file, duration_sec=0.3)
     b64_wav = base64.b64encode(wav_file.read_bytes()).decode("ascii")
 
-    calls = [0]
-
     class _FlakyInteractions:
         async def create(self, **kwargs):
-            calls[0] += 1
-            if calls[0] == 1:
+            text = kwargs["input"][0]["content"][0]["text"]
+            if "First sentence" in text:
                 return SimpleNamespace(
                     output_audio=SimpleNamespace(data=b64_wav, mime_type="audio/wav")
                 )
@@ -330,10 +328,11 @@ async def test_tts_mid_article_gemini_failure_falls_back_cleanly_whole_article(t
             TTSSegmentInput(segment_id="s2", text="Second sentence fails on Gemini.", lang="en"),
         ]
     )
-    # Must NOT mix gemini_tts + offline_tone; entire article cleanly falls back to offline_tone!
-    assert res.backend_used == "offline_tone"
-    assert res.backend_counts == {"offline_tone": 2}
+    # Per-segment fallback: segment 1 keeps Gemini TTS, segment 2 falls back without discarding segment 1!
+    assert res.backend_counts == {"gemini_tts": 1, "offline_tone": 1}
     assert len(res.segments) == 2
+    assert res.segments[0].audio_start_sec == 0.0
+    assert res.segments[1].audio_start_sec == res.segments[0].audio_end_sec
     assert res.opus_bytes[:4] == b"OggS"
 
 

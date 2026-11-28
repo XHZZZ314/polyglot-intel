@@ -13,7 +13,14 @@ from pydantic import BaseModel
 from config import DEFAULT_USER_ID, WorkerSettings
 from db.supabase_client import OfflineSupabaseStore
 from pipelines.ingest_funnel import run_ingest_pipeline
-from pipelines.morning_digest import DIGEST_MAX_CHARS, DIGEST_MIN_CHARS, run_morning_digest
+from pipelines.morning_digest import (
+    DIGEST_MAX_CHARS,
+    DIGEST_MAX_WORDS,
+    DIGEST_MIN_CHARS,
+    DIGEST_MIN_WORDS,
+    count_digest_words,
+    run_morning_digest,
+)
 from pipelines.pdf_cleaner import clean_pdf_document
 from pipelines.sla_annotator import annotate_article
 from providers._genai_helpers import ProviderError
@@ -233,7 +240,8 @@ async def test_ingest_l0_raw_count_max_l2_and_digest_12h_cutoff(tmp_path: Path) 
         cold_text = " ".join(
             s.rawText for p in cold_digest.bundle.paragraphs for s in p.sentences
         ).strip()
-        assert DIGEST_MIN_CHARS <= len(cold_text) <= DIGEST_MAX_CHARS
+        assert DIGEST_MIN_WORDS <= count_digest_words(cold_text, "en") <= DIGEST_MAX_WORDS
+        assert DIGEST_MIN_CHARS == DIGEST_MIN_WORDS and DIGEST_MAX_CHARS == DIGEST_MAX_WORDS
 
         # Strict +12h cutoff enforcement
         now_dt = datetime(2026, 11, 26, 6, 0, 0, tzinfo=timezone.utc)

@@ -29,7 +29,7 @@ FaultDomain = Literal["google", "openai_compat", "edge", "offline"]
 
 PURPOSE_TIMEOUT_SECONDS: dict[PurposeSlot, float] = {
     "fast": 15.0,
-    "batch": 60.0,
+    "batch": 45.0,
     "deep": 120.0,
     "tts": 60.0,
     "transcribe": 90.0,
@@ -236,6 +236,31 @@ def _classify_error(exc: BaseException) -> Literal["auth_quota", "rate_limit", "
     return "other"
 
 
+def _is_custom_tts_mock(provider: Any) -> bool:
+    """Detect injected test doubles / explicitly customized TTS instances vs default TTSProvider."""
+    if provider is None:
+        return False
+    if type(provider) is not TTSProvider:
+        return True
+    if getattr(provider, "_genai_client", None) is not None:
+        return True
+    edge_cls = getattr(provider, "_edge_communicator_cls", None)
+    if edge_cls is not None and getattr(edge_cls, "__module__", "") != "edge_tts.communicate":
+        return True
+    return False
+
+
+def _is_custom_transcribe_mock(provider: Any) -> bool:
+    """Detect injected test doubles / explicitly customized Transcribe instances vs default TranscribeProvider."""
+    if provider is None:
+        return False
+    if type(provider) is not TranscribeProvider:
+        return True
+    if getattr(provider, "_genai_client", None) is not None:
+        return True
+    return False
+
+
 class ModelRouter(LLMProvider):
     """Unified multi-provider AI/Vision/TTS/Transcribe router with pooled clients & fault-domain failover."""
 
@@ -250,6 +275,8 @@ class ModelRouter(LLMProvider):
         provider_overrides: dict[tuple[str, str], LLMProvider] | None = None,
         tts_provider: TTSProvider | None = None,
         transcribe_provider: TranscribeProvider | None = None,
+        pin_tts_override: bool | None = None,
+        pin_transcribe_override: bool | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._config = routing_config or RoutingConfig()
@@ -262,9 +289,19 @@ class ModelRouter(LLMProvider):
         )
         self.circuits = circuit_breaker or CircuitBreakerRegistry()
         self._overrides: dict[tuple[str, str], LLMProvider] = dict(provider_overrides or {})
-        self._pool: dict[tuple[int, str, str, str], LLMProvider] = {}
+        self._pool: dict[tuple[int, str, str, str, bool, bool], LLMProvider] = {}
         self._tts_override = tts_provider
+        self._tts_override_pinned = (
+            bool(pin_tts_override)
+            if pin_tts_override is not None
+            else _is_custom_tts_mock(tts_provider)
+        )
         self._transcribe_override = transcribe_provider
+        self._transcribe_override_pinned = (
+            bool(pin_transcribe_override)
+            if pin_transcribe_override is not None
+            else _is_custom_transcribe_mock(transcribe_provider)
+        )
         self._stats_lock = threading.Lock()
         self._daily_stats: dict[str, dict[str, Any]] = {}
 
@@ -331,7 +368,25 @@ class ModelRouter(LLMProvider):
         )
         self._config = bumped
         self._pool.clear()
+        if not self._tts_override_pinned:
+            self._tts_override = None
+        if not self._transcribe_override_pinned:
+            self._transcribe_override = None
         return bumped
+
+    def set_tts_override(
+        self, provider: TTSProvider | None, *, pinned: bool = True
+    ) -> None:
+        """Explicitly inject or clear a TTS provider override (for tests or forced mocks)."""
+        self._tts_override = provider
+        self._tts_override_pinned = bool(pinned) if provider is not None else False
+
+    def set_transcribe_override(
+        self, provider: TranscribeProvider | None, *, pinned: bool = True
+    ) -> None:
+        """Explicitly inject or clear a Transcribe provider override (for tests or forced mocks)."""
+        self._transcribe_override = provider
+        self._transcribe_override_pinned = bool(pinned) if provider is not None else False
 
     def _get_or_create_provider(self, target: RouteTarget, *, timeout_sec: float) -> LLMProvider:
         override = self._overrides.get((target.provider, target.model))
@@ -339,7 +394,14 @@ class ModelRouter(LLMProvider):
             return override
 
         base_url_key = (target.base_url or self._config.openai_compat_base_url or "").strip()
-        cache_key = (self._config.config_version, target.provider, target.model, base_url_key)
+        cache_key = (
+            self._config.config_version,
+            target.provider,
+            target.model,
+            base_url_key,
+            target.supports_vision,
+            target.supports_json_schema,
+        )
         cached = self._pool.get(cache_key)
         if cached is not None:
             return cached
@@ -369,6 +431,7 @@ class ModelRouter(LLMProvider):
                 api_key=self._resolve_openai_key(),
                 trusted_endpoints=self._trusted,
                 supports_vision=target.supports_vision,
+                supports_json_object=target.supports_json_schema,
                 timeout_sec=timeout_sec,
             )
         else:
@@ -416,12 +479,21 @@ class ModelRouter(LLMProvider):
         if self._config.openai_compat_base_url and (
             not require_vision or self._config.openai_compat_supports_vision
         ):
+            default_oai_model = self._config.openai_compat_default_model
+            oai_supports_json = next(
+                (
+                    bool(item.get("supports_json_schema", True))
+                    for item in BUILTIN_DISCOVERABLE_MODELS.get("openai_compat", [])
+                    if item.get("id") == default_oai_model
+                ),
+                True,
+            )
             oai_target = RouteTarget(
                 provider="openai_compat",
-                model=self._config.openai_compat_default_model,
+                model=default_oai_model,
                 base_url=self._config.openai_compat_base_url,
                 supports_vision=self._config.openai_compat_supports_vision,
-                supports_json_schema=True,
+                supports_json_schema=oai_supports_json,
             )
             if (oai_target.provider, oai_target.model) != (primary.provider, primary.model):
                 chain.append(oai_target)
@@ -657,16 +729,18 @@ class ModelRouter(LLMProvider):
         if self._tts_override is not None:
             return self._tts_override
         target = self._config.tts
-        backend: Literal["auto", "gemini", "edge", "offline"] = (
-            "offline"
-            if self._settings.is_offline_mode or target.provider == "offline"
-            else "edge"
-            if target.provider == "edge_tts"
-            else "auto"
-        )
+        resolved_key = self._resolve_gemini_key()
+        if target.provider == "offline":
+            backend: Literal["auto", "gemini", "edge", "offline"] = "offline"
+        elif target.provider == "edge_tts":
+            backend = "edge"
+        elif self._settings.is_offline_mode and not resolved_key:
+            backend = "offline"
+        else:
+            backend = "auto"
         return TTSProvider(
             settings=self._settings,
-            api_key=self._resolve_gemini_key(),
+            api_key=resolved_key,
             model=target.model,
             backend=backend,
         )

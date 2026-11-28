@@ -232,7 +232,7 @@ def build_dashboard_metrics_response(
             EscapeCurvePoint(
                 date=snap.snapshot_date,
                 coverage_pct=cov_val,
-                articles_sampled=max(snap.articles_completed, len(articles)),
+                articles_sampled=snap.articles_completed,
                 coverage_is_estimated=snap.coverage_is_estimated,
             )
         )

@@ -31,22 +31,27 @@ MAX_GEMINI_TTS_INPUT_TOKENS = 8192
 SAFE_TTS_CHUNK_MAX_CHARS = 2400
 SAFE_TTS_CHUNK_MAX_TOKENS = 1800
 
-DEFAULT_GEMINI_VOICES: dict[CoreLang, str] = {
+TTSLang = Literal["en", "ja", "de", "zh"]
+
+DEFAULT_GEMINI_VOICES: dict[TTSLang, str] = {
     "en": "Kore",
     "ja": "Aoede",
     "de": "Charon",
+    "zh": "Leda",
 }
 
-DEFAULT_EDGE_VOICES: dict[CoreLang, str] = {
+DEFAULT_EDGE_VOICES: dict[TTSLang, str] = {
     "en": "en-US-AndrewMultilingualNeural",
     "ja": "ja-JP-NanamiNeural",
     "de": "de-DE-KatjaNeural",
+    "zh": "zh-CN-XiaoxiaoNeural",
 }
 
-DEFAULT_EDGE_ALT_VOICES: dict[CoreLang, str] = {
+DEFAULT_EDGE_ALT_VOICES: dict[TTSLang, str] = {
     "en": "en-US-AvaMultilingualNeural",
     "ja": "ja-JP-KeitaNeural",
     "de": "de-DE-ConradNeural",
+    "zh": "zh-CN-YunxiNeural",
 }
 
 
@@ -72,7 +77,7 @@ class TTSSegmentInput(BaseModel):
     speaker: str | None = None
     style: str | None = None
     voice: str | None = None
-    lang: CoreLang = "en"
+    lang: TTSLang = "en"
 
     @field_validator("text")
     @classmethod
@@ -582,11 +587,11 @@ class TTSProvider:
         if not chunks:
             chunks = [seg.text]
         files: list[Path] = []
-        used = chosen_backend
+        active_backend: Literal["gemini_tts", "edge_tts", "offline_tone"] = chosen_backend
 
         for sub_idx, chunk_text in enumerate(chunks):
             stem = f"seg_{seg_index:04d}_{sub_idx:02d}"
-            if chosen_backend == "gemini_tts":
+            if active_backend == "gemini_tts":
                 voice = seg.voice or DEFAULT_GEMINI_VOICES.get(seg.lang, "Kore")
                 gemini_ok = False
                 last_exc: Exception | None = None
@@ -614,9 +619,9 @@ class TTSProvider:
                 if not self._settings.tts_fallback_enabled:
                     assert last_exc is not None
                     raise last_exc
-                used = "edge_tts"
+                active_backend = "edge_tts"
 
-            if used == "edge_tts":
+            if active_backend == "edge_tts":
                 edge_voice = _resolve_edge_voice(seg)
                 try:
                     mp3_path = await self._synthesize_edge_chunk(
@@ -629,15 +634,15 @@ class TTSProvider:
                 except Exception:
                     if not self._settings.is_offline_mode:
                         raise
-                    used = "offline_tone"
+                    active_backend = "offline_tone"
 
             wav_path = self._synthesize_offline_chunk(
                 chunk_text, out_wav_path=work_dir / f"{stem}.wav"
             )
             files.append(wav_path)
-            used = "offline_tone"
+            active_backend = "offline_tone"
 
-        return files, used
+        return files, active_backend
 
     async def synthesize_segments(
         self,
@@ -645,13 +650,13 @@ class TTSProvider:
         output_path: Path | None = None,
         *,
         backend_override: Literal["auto", "gemini", "edge", "offline"] | None = None,
+        max_concurrency: int = 3,
         _request_payload_override: dict[str, Any] | None = None,
     ) -> TTSResult:
-        """Synthesize each segment, encode 28kbps Opus, and return exact cumulative timings."""
+        """Synthesize segments with bounded concurrency + per-segment fallback, encode 28kbps Opus & exact timings."""
         if not segments:
             raise ValueError("synthesize_segments requires at least one TTSSegmentInput.")
         chosen_backend = self._choose_backend(backend_override)
-        actual_backend: Literal["gemini_tts", "edge_tts", "offline_tone"] = chosen_backend
         request_payload = (
             _request_payload_override
             if _request_payload_override is not None
@@ -661,35 +666,44 @@ class TTSProvider:
 
         with tempfile.TemporaryDirectory(dir=self._scratch_base_dir()) as tmp_str:
             tmp_dir = Path(tmp_str)
+            sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+            async def _render_indexed(
+                idx: int, seg: TTSSegmentInput
+            ) -> tuple[list[Path], Literal["gemini_tts", "edge_tts", "offline_tone"]]:
+                async with sem:
+                    return await self._render_single_segment(
+                        seg,
+                        chosen_backend=chosen_backend,
+                        work_dir=tmp_dir,
+                        seg_index=idx,
+                    )
+
+            rendered = await asyncio.gather(
+                *(_render_indexed(idx, seg) for idx, seg in enumerate(segments))
+            )
+
             all_files: list[Path] = []
             seg_file_counts: list[int] = []
             backend_counts: dict[str, int] = {}
 
-            for idx, seg in enumerate(segments):
-                seg_files, used = await self._render_single_segment(
-                    seg,
-                    chosen_backend=chosen_backend,
-                    work_dir=tmp_dir,
-                    seg_index=idx,
-                )
-                # Prevent mixed-voice Frankenstein audio: if Gemini failed mid-article,
-                # cleanly re-synthesize the entire article on the fallback backend so voice stays uniform.
-                if chosen_backend == "gemini_tts" and used != "gemini_tts" and idx > 0:
-                    fallback_override: Literal["edge", "offline"] = (
-                        "offline" if used == "offline_tone" else "edge"
-                    )
-                    return await self.synthesize_segments(
-                        segments,
-                        output_path=output_path,
-                        backend_override=fallback_override,
-                        _request_payload_override=request_payload,
-                    )
-                if chosen_backend == "gemini_tts" and used != "gemini_tts":
-                    chosen_backend = used
-                actual_backend = used
+            for seg_files, used in rendered:
                 backend_counts[used] = backend_counts.get(used, 0) + 1
                 all_files.extend(seg_files)
                 seg_file_counts.append(len(seg_files))
+
+            priority_order: tuple[Literal["gemini_tts", "edge_tts", "offline_tone"], ...] = (
+                "gemini_tts",
+                "edge_tts",
+                "offline_tone",
+            )
+            actual_backend: Literal["gemini_tts", "edge_tts", "offline_tone"] = max(
+                priority_order,
+                key=lambda b: (
+                    backend_counts.get(b, 0),
+                    1 if b == chosen_backend else 0,
+                ),
+            )
 
             target_opus = (
                 Path(output_path)
@@ -844,7 +858,7 @@ class TTSProvider:
         self,
         text: str,
         *,
-        lang: CoreLang = "en",
+        lang: TTSLang = "en",
         style: str | None = None,
         voice: str | None = None,
     ) -> tuple[bytes, float]:
@@ -866,9 +880,11 @@ class TTSProvider:
 
 
 __all__ = [
+    "DEFAULT_EDGE_ALT_VOICES",
     "DEFAULT_EDGE_VOICES",
     "DEFAULT_GEMINI_VOICES",
     "MAX_GEMINI_TTS_INPUT_TOKENS",
+    "TTSLang",
     "TTSProvider",
     "TTSResult",
     "TTSSegmentInput",
