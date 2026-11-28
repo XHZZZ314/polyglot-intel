@@ -1,5 +1,6 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { X } from "lucide-react";
+import { registerAndroidBackHandler } from "@/features/reader/wordLookupHelper";
 import { useAppStore } from "@/store/useAppStore";
 import { IngestionPanel } from "./IngestionPanel";
 
@@ -7,26 +8,42 @@ export interface IngestionModalProps {
   open: boolean;
   onClose: () => void;
   onImported?: () => void;
+  mode?: "mobile" | "desktop";
 }
 
 export function IngestionModal({
   open,
   onClose,
   onImported,
+  mode,
 }: IngestionModalProps) {
   const ingestUrl = useAppStore((s) => s.ingestUrl);
   const ingestBookmarklet = useAppStore((s) => s.ingestBookmarklet);
   const ingestPdf = useAppStore((s) => s.ingestPdf);
+  const queueArticleForPc = useAppStore((s) => s.queueArticleForPc);
+  const [queuedReady, setQueuedReady] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setQueuedReady(false);
+      return;
+    }
+
+    const unregisterBack = registerAndroidBackHandler(() => {
+      onClose();
+      return true;
+    });
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         onClose();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      unregisterBack();
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, [open, onClose]);
 
   if (!open) return null;
@@ -52,21 +69,50 @@ export function IngestionModal({
             type="button"
             aria-label="关闭导入弹窗"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
+            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-5 max-h-[80vh] overflow-y-auto">
+        <div className="p-5 max-h-[80vh] overflow-y-auto space-y-3">
           <IngestionPanel
+            mode={mode}
             onIngestUrl={ingestUrl}
             onIngestBookmarklet={ingestBookmarklet}
             onIngestPdf={ingestPdf}
-            onSuccess={() => {
-              onImported?.();
+            onQueueForPc={queueArticleForPc}
+            onSuccess={(res) => {
+              if (res.queuedForPc) {
+                setQueuedReady(true);
+              } else {
+                onImported?.();
+              }
             }}
           />
+
+          {queuedReady && (
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+              >
+                留在当前页
+              </button>
+              <button
+                type="button"
+                data-testid="queued-open-reader-btn"
+                onClick={() => {
+                  setQueuedReady(false);
+                  onImported?.();
+                }}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white cursor-pointer"
+              >
+                预览文章
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

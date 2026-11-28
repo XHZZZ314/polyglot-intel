@@ -4,7 +4,6 @@ import {
   BookmarkPlus,
   Check,
   Command,
-  FileText,
   Flag,
   Headphones,
   Languages,
@@ -29,6 +28,7 @@ import type {
   StudyArticleRow,
   StudySentence,
 } from "@polyglot-intel/contracts";
+import { SettingsConsole } from "@/features/settings";
 import { useAppStore } from "@/store/useAppStore";
 import { sliceByCodePoints } from "@/features/commute/sentenceSegmentation";
 import {
@@ -65,6 +65,8 @@ export interface WorkbenchViewProps {
   initialAnchor?: { articleId: string; paragraphId: string } | null;
   onOpenImport?: () => void;
   onNavigateNotes?: () => void;
+  onOpenSettings?: () => void;
+  onNavigateTab?: (tab: "read" | "review" | "notes" | "progress") => void;
   initialView?: "feed" | "reader";
 }
 
@@ -95,6 +97,8 @@ export function WorkbenchView({
   initialAnchor = null,
   onOpenImport,
   onNavigateNotes,
+  onOpenSettings,
+  onNavigateTab,
   initialView,
 }: WorkbenchViewProps) {
   const articles = useAppStore((s) => s.articles);
@@ -116,6 +120,7 @@ export function WorkbenchView({
   const resolveFlag = useAppStore((s) => s.resolveFlag);
   const recordLookup = useAppStore((s) => s.recordLookup);
   const lookupAnyWord = useAppStore((s) => s.lookupAnyWord);
+  const lookupWordInContext = useAppStore((s) => s.lookupWordInContext);
   const addWordToLexicalLedger = useAppStore((s) => s.addWordToLexicalLedger);
   const translateSentence = useAppStore((s) => s.translateSentence);
   const recordSelfInfer = useAppStore((s) => s.recordSelfInfer);
@@ -178,12 +183,16 @@ export function WorkbenchView({
   const [studyDrawerOpen, setStudyDrawerOpen] = useState(false);
   const [studyDrawerTab, setStudyDrawerTab] =
     useState<StudyDrawerTab>("trackA");
-  const [showBilingual, setShowBilingual] = useState(false);
+  const [showBilingual, setShowBilingual] = useState(
+    () => prefs.readingLayer === "bilingual"
+  );
   const [showSyntaxGlobal, setShowSyntaxGlobal] = useState(false);
-  const [activeLens, setActiveLens] = useState<ReaderLens>("clean");
+  const [activeLens, setActiveLens] = useState<ReaderLens>(() =>
+    prefs.readingLayer === "bilingual" ? "veil" : "clean"
+  );
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [showPdfView, setShowPdfView] = useState(false);
+  const [localSettingsOpen, setLocalSettingsOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [isPurifyOpen, setIsPurifyOpen] = useState(false);
@@ -250,13 +259,6 @@ export function WorkbenchView({
     }
   }, [audioState.isPlaying, audioState.articleId]);
 
-  // Reset PDF toggle when switching to an article without local PDF
-  useEffect(() => {
-    if (!activeBundle?.sourceMeta.hasLocalPdf) {
-      setShowPdfView(false);
-    }
-  }, [activeBundle?.articleId, activeBundle?.sourceMeta.hasLocalPdf]);
-
   // Close top-bar popovers on Escape or outside click
   useEffect(() => {
     if (!appearanceOpen && !moreMenuOpen) return;
@@ -311,7 +313,6 @@ export function WorkbenchView({
   const activeCoreLang = normalizeCoreLang(
     activeBundle?.lang ?? activeArticle?.lang ?? "en"
   );
-  const hasLocalPdf = activeBundle?.sourceMeta.hasLocalPdf === true;
 
   const visibleArticles = useMemo(
     () => articles.filter((a) => a.funnel_stage !== "COLD_ARCHIVE"),
@@ -349,6 +350,51 @@ export function WorkbenchView({
       onOpenImport();
     } else {
       setLocalImportOpen(true);
+    }
+  };
+
+  const handleOpenSettings = () => {
+    if (onOpenSettings) {
+      onOpenSettings();
+      return;
+    }
+    const shellBtn =
+      typeof document !== "undefined"
+        ? document.querySelector<HTMLButtonElement>(
+            '[data-testid="sync-settings-btn"]'
+          )
+        : null;
+    if (shellBtn) {
+      shellBtn.click();
+    } else {
+      setLocalSettingsOpen(true);
+    }
+  };
+
+  const handleNavigateTab = (tab: "read" | "review" | "notes" | "progress") => {
+    if (onNavigateTab) {
+      onNavigateTab(tab);
+      return;
+    }
+    if (tab === "read") {
+      setDesktopTab("workbench");
+      setViewMode("feed");
+      return;
+    }
+    if (tab === "notes") {
+      setDesktopTab("dossiers");
+      onNavigateNotes?.();
+      return;
+    }
+    if (tab === "progress") {
+      setDesktopTab("dashboard");
+      return;
+    }
+    if (tab === "review" && typeof document !== "undefined") {
+      const reviewTabBtn = document.querySelector<HTMLButtonElement>(
+        '[data-testid="nav-tab-review"]'
+      );
+      reviewTabBtn?.click();
     }
   };
 
@@ -1133,10 +1179,11 @@ export function WorkbenchView({
                     <div className="text-xs font-medium text-[var(--text-secondary)]">
                       主题
                     </div>
-                    <div className="grid grid-cols-3 gap-1.5">
+                    <div className="grid grid-cols-2 gap-1.5">
                       {(
                         [
                           { id: "paper", label: "宣纸" },
+                          { id: "sepia", label: "暖羊皮" },
                           { id: "ink", label: "纯白" },
                           { id: "night", label: "暗夜" },
                         ] as Array<{ id: ReadingTheme; label: string }>
@@ -1295,21 +1342,6 @@ export function WorkbenchView({
                     <span>保存为笔记</span>
                   </button>
 
-                  {hasLocalPdf && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setShowPdfView((v) => !v);
-                        setMoreMenuOpen(false);
-                      }}
-                      className="w-full px-3.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
-                    >
-                      <FileText className="w-3.5 h-3.5 text-[var(--highlight-ink)]" />
-                      <span>{showPdfView ? "隐藏原 PDF" : "查看原 PDF"}</span>
-                    </button>
-                  )}
-
                   <div className="my-1 border-t border-[var(--border-subtle)]" />
 
                   <button
@@ -1400,6 +1432,7 @@ export function WorkbenchView({
                 }
                 onSpeakText={speakText}
                 onLookupAnyWord={lookupAnyWord}
+                onLookupWordInContext={lookupWordInContext}
                 onAddWordToLedger={addWordToLexicalLedger}
                 onTranslateSentence={translateSentence}
                 onRecordSelfInfer={recordSelfInfer}
@@ -1407,8 +1440,6 @@ export function WorkbenchView({
                 onChangeLens={handleChangeLens}
                 showBilingual={showBilingual}
                 showSyntaxGlobal={showSyntaxGlobal}
-                showPdfView={showPdfView}
-                onTogglePdfView={() => setShowPdfView((v) => !v)}
                 readerFontFamily={prefs.fontFamily}
                 playingParagraphId={
                   audioState.isPlaying &&
@@ -1689,7 +1720,18 @@ export function WorkbenchView({
         onSelectLens={viewMode === "reader" ? handleChangeLens : undefined}
         onSelectTheme={setTheme}
         onOpenImport={handleOpenImport}
+        onOpenSettings={handleOpenSettings}
+        onNavigateTab={handleNavigateTab}
       />
+
+      {/* Fallback Local Settings Console when WorkbenchView is rendered standalone without App shell */}
+      {localSettingsOpen && (
+        <SettingsConsole
+          open={localSettingsOpen}
+          onClose={() => setLocalSettingsOpen(false)}
+          effectiveMode="desktop"
+        />
+      )}
 
       {/* Fallback Local Import Modal when WorkbenchView is rendered standalone without App shell */}
       {!onOpenImport && (
