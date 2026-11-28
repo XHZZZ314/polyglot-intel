@@ -58,10 +58,10 @@ export function EscapeCurveChart({ points }: EscapeCurveChartProps) {
           className="h-[180px] rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 flex flex-col items-center justify-center gap-2 text-center px-5"
         >
           <p className="text-sm font-medium text-[var(--text-secondary)]">
-            暂无阅读理解度记录
+            积累 2 天以上真实学习记录后生成趋势曲线
           </p>
           <p className="text-xs text-[var(--text-tertiary)] max-w-[320px] leading-relaxed">
-            完成文章阅读或生词复习后，这里会自动展示理解度变化趋势。
+            完成文章阅读或生词复习并同步真实快照后，这里仅绘制真实统计曲线。
           </p>
           <div className="flex items-center gap-4 text-[11px] pt-1">
             <span className="text-[var(--highlight-ink)]">
@@ -76,6 +76,56 @@ export function EscapeCurveChart({ points }: EscapeCurveChartProps) {
     );
   }
 
+  // Fewer than 2 real days: show honest single-day reading without fabricating a trend line
+  if (points.length === 1) {
+    const only = points[0];
+    const coverage = Math.min(100, Math.max(0, safeFinite(only.coverage_pct, 0)));
+    const articles = Math.max(0, Math.round(safeFinite(only.articles_sampled, 0)));
+
+    return (
+      <section
+        data-testid="escape-curve-panel"
+        className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-xs)] flex flex-col gap-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-semibold text-[var(--text-primary)]">
+              阅读理解度
+            </h3>
+            <p className="text-xs text-[var(--text-tertiary)] mt-0.5">
+              目标 {target95}% 顺畅 · {target98}% 无障碍
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-xs tabular-nums">
+            <span
+              data-testid="escape-latest-pct"
+              className="px-2.5 py-0.5 rounded-full font-semibold bg-[var(--accent-soft)] text-[var(--accent)]"
+            >
+              {coverage.toFixed(1)}%
+            </span>
+            <span className="text-[var(--text-tertiary)]">{articles} 篇</span>
+          </div>
+        </div>
+
+        <div
+          data-testid="escape-curve-insufficient"
+          className="h-[180px] rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 flex flex-col items-center justify-center gap-2 text-center px-5"
+        >
+          <p className="text-xs text-[var(--text-tertiary)] tabular-nums">
+            {only.date} · 实测理解度{" "}
+            <strong className="text-[var(--text-primary)]">
+              {coverage.toFixed(1)}%
+            </strong>{" "}
+            （{articles} 篇）
+          </p>
+          <p className="text-sm font-medium text-[var(--text-secondary)]">
+            积累 2 天以上真实学习记录后生成趋势曲线
+          </p>
+        </div>
+      </section>
+    );
+  }
+
   const coverages = points.map((p) =>
     Math.min(100, Math.max(0, safeFinite(p.coverage_pct, 0)))
   );
@@ -85,9 +135,7 @@ export function EscapeCurveChart({ points }: EscapeCurveChartProps) {
   const spanY = Math.max(1, maxY - minY);
 
   const getX = (idx: number): number =>
-    points.length === 1
-      ? PAD_L + PLOT_W / 2
-      : PAD_L + (idx / Math.max(1, points.length - 1)) * PLOT_W;
+    PAD_L + (idx / Math.max(1, points.length - 1)) * PLOT_W;
 
   const getY = (val: number): number => {
     const clamped = Math.min(maxY, Math.max(minY, safeFinite(val, minY)));
@@ -110,16 +158,12 @@ export function EscapeCurveChart({ points }: EscapeCurveChartProps) {
     .map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`)
     .join(" ");
   const baselineY = (PAD_T + PLOT_H).toFixed(1);
-  const areaPoints =
-    coords.length > 1
-      ? `${coords[0].x.toFixed(1)},${baselineY} ${linePoints} ${coords[
-          coords.length - 1
-        ].x.toFixed(1)},${baselineY}`
-      : "";
+  const areaPoints = `${coords[0].x.toFixed(1)},${baselineY} ${linePoints} ${coords[
+    coords.length - 1
+  ].x.toFixed(1)},${baselineY}`;
 
   const y95 = getY(target95);
   const y98 = getY(target98);
-  // Keep 95% and 98% labels cleanly separated on the LEFT side so they never overlap each other or the right-hand curve endpoint
   const label98Y = Math.max(14, y98 - 6);
   const label95Y = y95 - y98 < 18 ? y95 + 13 : y95 - 6;
 
@@ -249,20 +293,16 @@ export function EscapeCurveChart({ points }: EscapeCurveChartProps) {
             {target98}% 无障碍线
           </text>
 
-          {areaPoints && (
-            <polygon points={areaPoints} fill="url(#escapeAreaFill)" />
-          )}
+          <polygon points={areaPoints} fill="url(#escapeAreaFill)" />
 
-          {coords.length > 1 && (
-            <polyline
-              fill="none"
-              stroke="var(--accent)"
-              strokeWidth="2.5"
-              strokeLinejoin="round"
-              strokeLinecap="round"
-              points={linePoints}
-            />
-          )}
+          <polyline
+            fill="none"
+            stroke="var(--accent)"
+            strokeWidth="2.5"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            points={linePoints}
+          />
 
           {coords.map((c, idx) => {
             const isSelected = idx === activeIdx;

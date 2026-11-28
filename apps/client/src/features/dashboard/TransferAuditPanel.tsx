@@ -146,7 +146,7 @@ export function TransferAuditPanel({
           </p>
         </div>
         <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2.5">
-          <p className="text-[11px] text-[var(--text-tertiary)]">日德语占比</p>
+          <p className="text-[11px] text-[var(--text-tertiary)]">日/德词条占比</p>
           <p
             data-testid="audit-leverage-pct"
             className="text-base font-semibold text-[var(--text-primary)] mt-0.5 tabular-nums"
@@ -226,6 +226,15 @@ export function TransferAuditPanel({
           </tbody>
         </table>
       </div>
+
+      {lexicalLedger.length === 0 && (
+        <p
+          data-testid="audit-empty-hint"
+          className="text-xs text-[var(--text-tertiary)] text-center"
+        >
+          尚无生词本记录，阅读查词或复习后将实时汇总各语种掌握情况。
+        </p>
+      )}
     </section>
   );
 }

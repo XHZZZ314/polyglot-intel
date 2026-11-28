@@ -244,6 +244,15 @@ export function ConceptHeatmap({ cells }: ConceptHeatmapProps) {
         </table>
       </div>
 
+      {matrix.grandTotal === 0 && !selectedDetail && (
+        <p
+          data-testid="heatmap-empty-hint"
+          className="text-xs text-[var(--text-tertiary)] text-center py-1"
+        >
+          当前领域尚无真实积累记录，完成文章阅读或保存笔记后将自动更新。
+        </p>
+      )}
+
       {selectedDetail && (
         <div
           data-testid="heatmap-selected-detail"

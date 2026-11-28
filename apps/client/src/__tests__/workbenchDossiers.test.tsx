@@ -219,20 +219,20 @@ describe("M4.3 Desktop Reading Workbench & Knowledge Dossiers (F18, F19)", () =>
     );
   });
 
-  it("renders conditional PDF view toggle, folded L1 concept, SVG formula, and sentence selection (F18)", async () => {
+  it("replaces fake PDF panel with honest metadata badge + external link, renders folded L1 concept, SVG formula, and sentence selection (F18)", async () => {
     render(<WorkbenchView initialView="reader" />);
 
     // Study drawer is CLOSED by default on entry
     expect(screen.queryByTestId("study-drawer")).not.toBeInTheDocument();
 
-    // Finance article has hasLocalPdf=false -> PDF toggle must NOT render in More menu
+    // Fake 查看原 PDF menu item must NEVER render
     fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
     expect(
       screen.queryByRole("menuitem", { name: /查看原 PDF/ })
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
 
-    // Switch to AI article (hasLocalPdf=true)
+    // Switch to AI article (hasLocalPdf=true with external arXiv URL)
     fireEvent.change(screen.getByLabelText("切换文章"), {
       target: { value: SEED_ARTICLE_AI_ID },
     });
@@ -240,13 +240,15 @@ describe("M4.3 Desktop Reading Workbench & Knowledge Dossiers (F18, F19)", () =>
       expect(useAppStore.getState().activeArticleId).toBe(SEED_ARTICLE_AI_ID);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
-    const pdfToggleBtn = await screen.findByRole("menuitem", {
-      name: /查看原 PDF/,
-    });
-    fireEvent.click(pdfToggleBtn);
-    const pdfPanel = screen.getByTestId("pdf-comparison-panel");
-    expect(pdfPanel).toHaveTextContent("https://arxiv.org/abs/2601.04192");
+    // Honest metadata badge & direct external source link replace fake PDF panel
+    expect(screen.getByTestId("pdf-source-meta-badge")).toHaveTextContent(
+      "PDF 已提取文本"
+    );
+    expect(screen.getByTestId("article-original-source-link")).toHaveAttribute(
+      "href",
+      "https://arxiv.org/abs/2601.04192"
+    );
+    expect(screen.queryByTestId("pdf-comparison-panel")).not.toBeInTheDocument();
 
     // Expand folded L1 concept banner in p1
     const foldedBtn = screen.getByRole("button", { name: /展开背景/ });
@@ -273,17 +275,22 @@ describe("M4.3 Desktop Reading Workbench & Knowledge Dossiers (F18, F19)", () =>
     );
   });
 
-  it("reveals ONLY the clicked/swiped sentence translation veil and triggers FSRS recordLookup Lapse once (F18)", async () => {
+  it("shows direct paragraph-level cohesive bilingual translation without gray curtains and records FSRS lookup idempotently (F18)", async () => {
     render(<WorkbenchView initialView="reader" />);
 
     // Enable bilingual translation mode via top-bar 译 toggle
     fireEvent.click(screen.getByRole("button", { name: "双语译文" }));
 
+    // Zero gray "轻点或横滑查看译文" curtains should be rendered
+    expect(screen.queryByText("轻点或横滑查看译文")).not.toBeInTheDocument();
+    expect(screen.getByTestId("para-bilingual-p1")).toBeInTheDocument();
+
     const s1Card = screen.getByTestId("glass-compare-p1-s1");
     const s2Card = screen.getByTestId("glass-compare-p2-s2");
 
-    expect(s1Card).toHaveAttribute("data-revealed", "false");
-    expect(s2Card).toHaveAttribute("data-revealed", "false");
+    // Actual Chinese translations are immediately visible
+    expect(s1Card.textContent?.trim().length).toBeGreaterThan(5);
+    expect(s2Card.textContent?.trim().length).toBeGreaterThan(5);
 
     const beforeAnticipate = useAppStore
       .getState()
@@ -291,13 +298,12 @@ describe("M4.3 Desktop Reading Workbench & Knowledge Dossiers (F18, F19)", () =>
     expect(beforeAnticipate.scaffold_tier).toBe(2);
     const initialLapses = beforeAnticipate.lapses;
 
-    // Click p1:s1 veil to reveal
+    // Click p1:s1 translation to log FSRS lookup once
     fireEvent.click(s1Card);
 
     await waitFor(() => {
       expect(s1Card).toHaveAttribute("data-revealed", "true");
     });
-    // Sibling p2:s2 remains veiled
     expect(s2Card).toHaveAttribute("data-revealed", "false");
 
     const afterAnticipate = useAppStore
@@ -308,13 +314,12 @@ describe("M4.3 Desktop Reading Workbench & Knowledge Dossiers (F18, F19)", () =>
     const outboxAfterFirst = useAppStore.getState().pendingOutboxCount;
     expect(outboxAfterFirst).toBeGreaterThanOrEqual(2); // tail + anticipate
 
-    // Re-clicking already revealed p1:s1 must NOT duplicate lapses
+    // Re-clicking already recorded p1:s1 must NOT duplicate lapses
     fireEvent.click(s1Card);
     expect(useAppStore.getState().pendingOutboxCount).toBe(outboxAfterFirst);
 
-    // Horizontal swipe (>= 24px) on p2:s2 reveals only p2:s2
-    fireEvent.pointerDown(s2Card, { clientX: 10 });
-    fireEvent.pointerUp(s2Card, { clientX: 60 });
+    // Clicking p2:s2 records p2:s2 once
+    fireEvent.click(s2Card);
 
     await waitFor(() => {
       expect(s2Card).toHaveAttribute("data-revealed", "true");
@@ -323,7 +328,7 @@ describe("M4.3 Desktop Reading Workbench & Knowledge Dossiers (F18, F19)", () =>
       outboxAfterFirst
     );
 
-    // Switching to tri_relay digest normalizes "tri_relay" -> "en" on reveal
+    // Switching to tri_relay digest normalizes "tri_relay" -> "en" on lookup
     fireEvent.change(screen.getByLabelText("切换文章"), {
       target: { value: SEED_ARTICLE_DIGEST_ID },
     });
@@ -813,10 +818,13 @@ describe("M4.3 Desktop Reading Workbench & Knowledge Dossiers (F18, F19)", () =>
   it("preserves PurifyModal user edits across store dossier updates, renders custom Track B details, and handles empty store + duplicate expressions cleanly", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    // 1. Custom Track B thread renders causal_points, 反方观点, 背后前提 + PurifyModal does not reset on dossiers update
+    // 1. Custom Track B thread shows honest no-AI fallback when offline (no canned boilerplate)
+    //    AND renders rich Markdown + 反方观点 + 背后前提 when real AI analysis is returned
     const wb = render(<WorkbenchView initialView="reader" />);
     fireEvent.click(screen.getByRole("button", { name: "精讲助手" }));
     fireEvent.click(screen.getByRole("tab", { name: "延伸思考" }));
+
+    expect(screen.getByTestId("track-b-no-ai-banner")).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("输入延伸问题"), {
       target: { value: "央行流动性工具能否覆盖非银机构？" },
@@ -824,8 +832,40 @@ describe("M4.3 Desktop Reading Workbench & Knowledge Dossiers (F18, F19)", () =>
     fireEvent.click(screen.getByRole("button", { name: "提问" }));
 
     const customThread = await screen.findByTestId("track-b-subthread-custom");
+    expect(
+      within(customThread).getByTestId("track-b-canned-blocked")
+    ).toHaveTextContent("未连接实时 AI 引擎");
+
+    // Inject a genuine AI Track B item into the custom thread -> renders Markdown + 反方观点 + 背后前提
+    act(() => {
+      const scopeKey = `${SEED_ARTICLE_FINANCE_ID}:custom`;
+      useAppStore.setState((s) => ({
+        trackBThreads: {
+          ...s.trackBThreads,
+          [scopeKey]: [
+            {
+              id: "real-ai-track-b-1",
+              question: "SRF 机制如何覆盖非银机构？",
+              chipType: "custom",
+              domain: "finance",
+              createdAt: new Date().toISOString(),
+              response: {
+                answer_markdown:
+                  "### SRF 覆盖范围\n\n**核心机制**：通过一级交易商间接传导至 `repo` 市场。",
+                causal_points: ["一级交易商可抵押美债换取隔夜流动性"],
+                steelman_counter: "非银机构无法直接接入美联储窗口，季末仍可能出现短暂溢价。",
+                assumptions: ["交易商资产负债表仍有边际中介意愿"],
+              },
+            },
+          ],
+        },
+      }));
+    });
+
     expect(customThread).toHaveTextContent("反方观点");
     expect(customThread).toHaveTextContent("背后前提");
+    expect(customThread.textContent).not.toContain("###");
+    expect(customThread.textContent).not.toContain("**");
 
     // Open PurifyModal, edit coreClaim, and mutate dossiers in store while open
     fireEvent.click(

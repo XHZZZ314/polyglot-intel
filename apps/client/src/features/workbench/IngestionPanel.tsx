@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useMemo,
   useState,
   type ChangeEvent,
@@ -6,9 +7,11 @@ import {
   type FormEvent,
 } from "react";
 import {
+  AlertTriangle,
   Bookmark,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   FileText,
   Link2,
@@ -24,7 +27,16 @@ import type {
   StudyArticleRow,
   StudyBundle,
 } from "@polyglot-intel/contracts";
-import { getEffectiveWorkerUrl } from "@/lib/appSettings";
+import {
+  getEffectiveWorkerUrl,
+  getWorkerBearerToken,
+  useAppSettings,
+} from "@/lib/appSettings";
+import {
+  useAppStore,
+  type QueueArticleForPcInput,
+  type QueueArticleForPcResult,
+} from "@/store/useAppStore";
 
 export interface IngestionPanelProps {
   onIngestUrl: (
@@ -41,24 +53,49 @@ export interface IngestionPanelProps {
     file: File | Blob,
     meta?: IngestPdfMeta
   ) => Promise<{ article: StudyArticleRow; bundle: StudyBundle }>;
+  onQueueForPc?: (
+    input: QueueArticleForPcInput
+  ) => Promise<QueueArticleForPcResult>;
+  mode?: "mobile" | "desktop";
   onSuccess?: (result: {
     article: StudyArticleRow;
     bundle: StudyBundle;
+    queuedForPc?: boolean;
   }) => void;
 }
 
 type IngestTab = "url" | "bookmarklet" | "pdf";
 type LangChoice = "auto" | CoreLang;
 
-function buildBookmarkletSnippet(): string {
-  const configuredBase = getEffectiveWorkerUrl();
+function detectMobileViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.innerWidth > 0 && window.innerWidth < 768;
+}
+
+function inferLangFromSample(text: string): CoreLang {
+  if (/[\u3040-\u30ff]/.test(text)) return "ja";
+  if (/[äöüßÄÖÜ]/.test(text)) return "de";
+  return "en";
+}
+
+function buildBookmarkletSnippet(
+  effectiveWorkerUrl: string,
+  bearerToken: string
+): string {
   const originBase =
     typeof window !== "undefined" && window.location?.origin
       ? window.location.origin
       : "";
-  const base = (configuredBase || originBase).replace(/\/+$/, "");
+  const base = (effectiveWorkerUrl || originBase).replace(/\/+$/, "");
   const endpoint = `${base}/api/ingest/bookmarklet`;
-  return `javascript:(function(){fetch('${endpoint}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:location.href,title:document.title,content_text:document.body.innerText.slice(0,12000)})});})();`;
+  const authValue = bearerToken
+    ? `Bearer ${bearerToken}`
+    : "Bearer YOUR_WORKER_BEARER_TOKEN";
+  const headersLiteral = JSON.stringify({
+    "Content-Type": "application/json",
+    Authorization: authValue,
+  });
+  return `javascript:(function(){fetch(${JSON.stringify(endpoint)},{method:'POST',headers:${headersLiteral},body:JSON.stringify({url:location.href,title:document.title,content_text:document.body.innerText.slice(0,12000)})});})();`;
 }
 
 function isPdfFile(file: File): boolean {
@@ -78,14 +115,34 @@ export function IngestionPanel({
   onIngestUrl,
   onIngestBookmarklet,
   onIngestPdf,
+  onQueueForPc,
+  mode,
   onSuccess,
 }: IngestionPanelProps) {
+  const { settings: appSettings } = useAppSettings();
+  const storeQueueArticleForPc = useAppStore((s) => s.queueArticleForPc);
+  const queueForPc = onQueueForPc ?? storeQueueArticleForPc;
+
+  const [autoMobile, setAutoMobile] = useState<boolean>(() =>
+    detectMobileViewport()
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || mode) return;
+    const onResize = () => setAutoMobile(detectMobileViewport());
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [mode]);
+
+  const isMobile = mode ? mode === "mobile" : autoMobile;
+
   const [activeTab, setActiveTab] = useState<IngestTab>("url");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [statusHint, setStatusHint] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [urlFallbackOffer, setUrlFallbackOffer] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [lastQueuedStatus, setLastQueuedStatus] = useState<string | null>(null);
 
   // URL tab state
   const [urlInput, setUrlInput] = useState("");
@@ -102,13 +159,25 @@ export function IngestionPanel({
   const [showSnippet, setShowSnippet] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
-  // PDF tab state
+  // PDF tab state (desktop only)
   const [pdfTitle, setPdfTitle] = useState("");
   const [pdfDomain, setPdfDomain] = useState<Domain>("ai");
   const [pdfLang, setPdfLang] = useState<LangChoice>("auto");
   const [isDragActive, setIsDragActive] = useState(false);
 
-  const bookmarkletSnippet = useMemo(() => buildBookmarkletSnippet(), []);
+  useEffect(() => {
+    if (isMobile && activeTab === "pdf") {
+      setActiveTab("url");
+    }
+  }, [isMobile, activeTab]);
+
+  const effectiveWorkerUrl = getEffectiveWorkerUrl(appSettings);
+  const workerBearerToken = getWorkerBearerToken(appSettings);
+
+  const bookmarkletSnippet = useMemo(
+    () => buildBookmarkletSnippet(effectiveWorkerUrl, workerBearerToken),
+    [effectiveWorkerUrl, workerBearerToken]
+  );
 
   const switchToPasteWithPrefill = (prefillUrl?: string) => {
     const targetUrl = (prefillUrl ?? urlInput).trim();
@@ -136,8 +205,51 @@ export function IngestionPanel({
     setErrorMsg(null);
     setUrlFallbackOffer(null);
     setSuccessMsg(null);
-    setStatusHint("正在抓取网页正文并自动分段...");
+    setLastQueuedStatus(null);
     setIsSubmitting(true);
+
+    if (isMobile) {
+      setStatusHint("正在将链接加入 PC 精算队列...");
+      try {
+        const resolvedLang: CoreLang =
+          urlLang === "auto"
+            ? inferLangFromSample(`${urlTitle} ${trimmed}`)
+            : urlLang;
+        const res = await queueForPc({
+          url: trimmed,
+          title: urlTitle.trim() || undefined,
+          lang: resolvedLang,
+          domain: urlDomain,
+        });
+        if (res.queuedForPc) {
+          setLastQueuedStatus("已入队等待 PC 深度精算");
+          setSuccessMsg(
+            `已入队等待 PC 深度精算：${res.article.title}${
+              res.uploadedToSync ? "（已同步至云端）" : "（已暂存本机，联网后自动上传）"
+            }`
+          );
+        } else {
+          setSuccessMsg(`已由 PC Worker 完成精算并导入：${res.article.title}`);
+        }
+        setUrlInput("");
+        setUrlTitle("");
+        onSuccess?.({
+          article: res.article,
+          bundle: res.bundle,
+          queuedForPc: res.queuedForPc,
+        });
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : "收藏链接失败，请稍后重试。"
+        );
+      } finally {
+        setIsSubmitting(false);
+        setStatusHint(null);
+      }
+      return;
+    }
+
+    setStatusHint("正在抓取网页正文并自动分段...");
     try {
       const res = await onIngestUrl({
         url: trimmed,
@@ -185,8 +297,53 @@ export function IngestionPanel({
     setErrorMsg(null);
     setUrlFallbackOffer(null);
     setSuccessMsg(null);
-    setStatusHint("正在整理段落与重点词汇...");
+    setLastQueuedStatus(null);
     setIsSubmitting(true);
+
+    if (isMobile) {
+      setStatusHint("正在收藏正文并加入 PC 精算队列...");
+      try {
+        const resolvedLang: CoreLang =
+          bmLang === "auto"
+            ? inferLangFromSample(`${bmTitle} ${trimmedContent}`)
+            : bmLang;
+        const res = await queueForPc({
+          url: trimmedUrl || undefined,
+          title: bmTitle.trim() || undefined,
+          text: trimmedContent || undefined,
+          lang: resolvedLang,
+          domain: bmDomain,
+        });
+        if (res.queuedForPc) {
+          setLastQueuedStatus("已入队等待 PC 深度精算");
+          setSuccessMsg(
+            `已入队等待 PC 深度精算：${res.article.title}${
+              res.uploadedToSync ? "（已同步至云端）" : "（已暂存本机，联网后自动上传）"
+            }`
+          );
+        } else {
+          setSuccessMsg(`已由 PC Worker 完成精算并导入：${res.article.title}`);
+        }
+        setBmUrl("");
+        setBmTitle("");
+        setBmContent("");
+        onSuccess?.({
+          article: res.article,
+          bundle: res.bundle,
+          queuedForPc: res.queuedForPc,
+        });
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : "正文收藏失败，请稍后重试。"
+        );
+      } finally {
+        setIsSubmitting(false);
+        setStatusHint(null);
+      }
+      return;
+    }
+
+    setStatusHint("正在整理段落与重点词汇...");
     try {
       const res = await onIngestBookmarklet({
         url: trimmedUrl,
@@ -273,10 +430,18 @@ export function IngestionPanel({
     <section
       className="flex flex-col gap-4"
       aria-label="导入文章表单"
+      data-testid={isMobile ? "mobile-lightweight-capture" : "desktop-ingestion-panel"}
     >
-      {/* 3-Tab Segmented Control */}
+      {isMobile && (
+        <div className="flex items-center gap-2 rounded-xl bg-[var(--bg-subtle)]/80 border border-[var(--border-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+          <Clock className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+          <span>轻量收藏模式：粘贴链接或文本后自动入队，待 PC 端完成深度精算与语音生成。</span>
+        </div>
+      )}
+
+      {/* Segmented Control: 2 tabs on mobile (URL / Paste), 3 tabs on desktop (URL / Paste / PDF) */}
       <div
-        className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]"
+        className={`grid ${isMobile ? "grid-cols-2" : "grid-cols-3"} gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]`}
         role="tablist"
         aria-label="导入方式"
       >
@@ -314,26 +479,28 @@ export function IngestionPanel({
           <Bookmark className="w-3.5 h-3.5" />
           粘贴正文
         </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "pdf"}
-          onClick={() => {
-            setActiveTab("pdf");
-            setErrorMsg(null);
-          }}
-          className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-[13px] font-medium transition-all ${
-            activeTab === "pdf"
-              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
-              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          <FileText className="w-3.5 h-3.5" />
-          上传 PDF
-        </button>
+        {!isMobile && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "pdf"}
+            onClick={() => {
+              setActiveTab("pdf");
+              setErrorMsg(null);
+            }}
+            className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-[13px] font-medium transition-all ${
+              activeTab === "pdf"
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            上传 PDF
+          </button>
+        )}
       </div>
 
-      {/* Tab 1: URL Import */}
+      {/* Tab 1: URL Import / Lightweight Capture */}
       {activeTab === "url" && (
         <form onSubmit={handleUrlSubmit} className="flex flex-col gap-3">
           <div className="space-y-1.5">
@@ -404,7 +571,15 @@ export function IngestionPanel({
             className="mt-1 w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 py-2.5 text-sm font-medium text-white transition-colors cursor-pointer"
           >
             {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-            <span>{isSubmitting ? "正在抓取网页..." : "导入并阅读"}</span>
+            <span>
+              {isSubmitting
+                ? isMobile
+                  ? "正在提交收藏..."
+                  : "正在抓取网页..."
+                : isMobile
+                ? "加入 PC 精算队列"
+                : "导入并阅读"}
+            </span>
           </button>
 
           <div className="flex items-center justify-between text-xs text-[var(--text-tertiary)] pt-0.5">
@@ -420,7 +595,7 @@ export function IngestionPanel({
         </form>
       )}
 
-      {/* Tab 2: Paste Content / Bookmarklet */}
+      {/* Tab 2: Paste Content (+ Desktop Bookmarklet Snippet with Bearer Auth) */}
       {activeTab === "bookmarklet" && (
         <form
           onSubmit={handleBookmarkletSubmit}
@@ -431,7 +606,7 @@ export function IngestionPanel({
               正文内容
             </label>
             <textarea
-              rows={6}
+              rows={isMobile ? 5 : 6}
               value={bmContent}
               onChange={(e) => setBmContent(e.target.value)}
               placeholder="将英文、日语或德语文章正文粘贴到这里，无需填写链接即可导入..."
@@ -492,44 +667,71 @@ export function IngestionPanel({
             </select>
           </div>
 
-          {/* Collapsible Browser Bookmarklet Script */}
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3 py-2">
-            <button
-              type="button"
-              onClick={() => setShowSnippet((v) => !v)}
-              className="flex items-center justify-between w-full text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          {/* Desktop Only: Collapsible Browser Bookmarklet Script with Bearer Auth */}
+          {!isMobile && (
+            <div
+              data-testid="bookmarklet-snippet-box"
+              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3 py-2"
             >
-              <span className="inline-flex items-center gap-1 font-medium">
-                {showSnippet ? (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronRight className="w-3.5 h-3.5" />
-                )}
-                浏览器剪藏脚本
-              </span>
-              <span className="text-[11px] text-[var(--text-tertiary)]">
-                {showSnippet ? "收起" : "查看"}
-              </span>
-            </button>
-            {showSnippet && (
-              <div className="mt-2 pt-2 border-t border-[var(--border-subtle)] space-y-2">
-                <code
-                  style={{ fontFamily: "var(--font-mono)" }}
-                  className="block text-[11px] text-[var(--text-secondary)] break-all line-clamp-2"
-                >
-                  {bookmarkletSnippet}
-                </code>
-                <button
-                  type="button"
-                  onClick={() => void handleCopySnippet()}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:text-[var(--accent-hover)]"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  {copiedSnippet ? "已复制" : "复制脚本"}
-                </button>
-              </div>
-            )}
-          </div>
+              <button
+                type="button"
+                data-testid="toggle-bookmarklet-snippet-btn"
+                onClick={() => setShowSnippet((v) => !v)}
+                className="flex items-center justify-between w-full text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-1 font-medium">
+                  {showSnippet ? (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  )}
+                  浏览器剪藏脚本
+                </span>
+                <span className="text-[11px] text-[var(--text-tertiary)]">
+                  {showSnippet ? "收起" : "查看"}
+                </span>
+              </button>
+              {showSnippet && (
+                <div className="mt-2 pt-2 border-t border-[var(--border-subtle)] space-y-2">
+                  <code
+                    data-testid="bookmarklet-snippet-code"
+                    style={{ fontFamily: "var(--font-mono)" }}
+                    className="block text-[11px] text-[var(--text-secondary)] break-all line-clamp-3"
+                  >
+                    {bookmarkletSnippet}
+                  </code>
+                  {workerBearerToken ? (
+                    <p
+                      data-testid="bookmarklet-token-configured"
+                      className="text-[11px] text-[var(--success)]"
+                    >
+                      已自动附带当前配置的 Authorization: Bearer 访问令牌，请仅保存在个人浏览器书签栏中。
+                    </p>
+                  ) : (
+                    <p
+                      data-testid="bookmarklet-token-warning"
+                      className="flex items-start gap-1.5 text-[11px] text-[var(--highlight-ink)] bg-[var(--highlight-bg)]/60 rounded-lg px-2 py-1.5"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        未检测到 Worker 访问令牌：脚本内已预留{" "}
+                        <code>Authorization: Bearer YOUR_WORKER_BEARER_TOKEN</code>{" "}
+                        占位符。请先在「设置」填写访问令牌后再复制，或手动替换占位符。
+                      </span>
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleCopySnippet()}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:text-[var(--accent-hover)] cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    {copiedSnippet ? "已复制" : "复制脚本"}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           <button
             type="submit"
@@ -537,13 +739,21 @@ export function IngestionPanel({
             className="mt-1 w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 py-2.5 text-sm font-medium text-white transition-colors cursor-pointer"
           >
             {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-            <span>{isSubmitting ? "正在解析正文..." : "导入正文"}</span>
+            <span>
+              {isSubmitting
+                ? isMobile
+                  ? "正在提交收藏..."
+                  : "正在解析正文..."
+                : isMobile
+                ? "收藏正文并加入 PC 队列"
+                : "导入正文"}
+            </span>
           </button>
         </form>
       )}
 
-      {/* Tab 3: Upload PDF */}
-      {activeTab === "pdf" && (
+      {/* Tab 3: Upload PDF (Desktop Only) */}
+      {!isMobile && activeTab === "pdf" && (
         <div className="flex flex-col gap-3">
           <div className="space-y-1.5">
             <label className="block text-xs font-medium text-[var(--text-secondary)]">
@@ -667,6 +877,9 @@ export function IngestionPanel({
       {successMsg && (
         <div
           role="status"
+          data-testid={
+            lastQueuedStatus ? "mobile-capture-queued-status" : "ingestion-success-status"
+          }
           className="rounded-xl border border-[var(--success-border)] bg-[var(--success-soft)] px-3.5 py-2.5 text-xs text-[var(--success)]"
         >
           {successMsg}

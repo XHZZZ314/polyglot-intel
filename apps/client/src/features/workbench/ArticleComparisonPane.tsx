@@ -2,11 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookmarkPlus,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
   ExternalLink,
-  Eye,
   FileText,
   Flag,
   Headphones,
@@ -48,6 +48,17 @@ import {
   StruggleLifelinePill,
   type ReaderLens,
 } from "@/features/reader";
+import { FullTranslationView } from "@/features/reader/FullTranslationView";
+import {
+  getParagraphCohesiveTranslation,
+  isPlaceholderTranslation,
+} from "@/features/reader/wordLookupHelper";
+import {
+  resolveWordContextLocal,
+  type AddWordToLexicalLedgerParams,
+  type LookupWordInContextOptions,
+  type ResolvedWordContext,
+} from "@/store/useAppStore";
 import {
   DOMAIN_LABELS,
   LANG_LABELS,
@@ -92,13 +103,15 @@ export interface ArticleComparisonPaneProps {
     rawWord: string,
     lang: CoreLang
   ) => Promise<WordLookupResult>;
-  onAddWordToLedger?: (params: {
-    lang: CoreLang;
-    lemma: string;
-    surfaceForm?: string;
-    meaningZh?: string;
-    phonetic?: string;
-  }) => void | Promise<void>;
+  onLookupWordInContext?: (
+    articleId: string,
+    sentenceId: string,
+    surface: string,
+    options?: LookupWordInContextOptions
+  ) => Promise<ResolvedWordContext>;
+  onAddWordToLedger?: (
+    params: AddWordToLexicalLedgerParams
+  ) => void | Promise<void>;
   onTranslateSentence?: (
     articleId: string,
     paragraphId: string,
@@ -255,19 +268,25 @@ type WordPopoverState =
       kind: "target";
       paraPid: string;
       sentSid: string;
+      sentenceText: string;
+      sentenceZh: string;
       key: string;
       surface: string;
       target: StudyTarget;
       lookupResult: WordLookupResult | null;
+      contextResult: ResolvedWordContext | null;
       loading: boolean;
     }
   | {
       kind: "any";
       paraPid: string;
       sentSid: string;
+      sentenceText: string;
+      sentenceZh: string;
       key: string;
       surface: string;
       lookupResult: WordLookupResult | null;
+      contextResult: ResolvedWordContext | null;
       loading: boolean;
     };
 
@@ -363,6 +382,7 @@ export function ArticleComparisonPane({
   onLookupTarget,
   onSpeakText,
   onLookupAnyWord,
+  onLookupWordInContext,
   onAddWordToLedger,
   onTranslateSentence,
   onRecordSelfInfer,
@@ -370,8 +390,6 @@ export function ArticleComparisonPane({
   onChangeLens,
   showBilingual = false,
   showSyntaxGlobal = false,
-  showPdfView = false,
-  onTogglePdfView,
   readerFontFamily = "sans",
   playingParagraphId = null,
   onPlayParagraph,
@@ -423,9 +441,9 @@ export function ArticleComparisonPane({
   const [struggleCount, setStruggleCount] = useState(0);
   const [lifelineDismissed, setLifelineDismissed] = useState(false);
   const [forceWarmupOpen, setForceWarmupOpen] = useState(false);
+  const [readerTab, setReaderTab] = useState<"original" | "full_zh">("original");
+  const [localJumpPid, setLocalJumpPid] = useState<string | null>(null);
 
-  const swipeStartXRef = useRef<Record<string, number>>({});
-  const justSwipedRef = useRef<Record<string, boolean>>({});
   const paragraphRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const lookupReqIdRef = useRef(0);
 
@@ -439,16 +457,28 @@ export function ArticleComparisonPane({
     setLifelineDismissed(false);
     setShowPlainL2(false);
     setForceWarmupOpen(false);
+    setReaderTab("original");
+    setLocalJumpPid(null);
   }, [activeBundle?.articleId, activeArticleId]);
 
-  // Safely scroll to highlighted paragraph if supported
+  // Safely scroll to highlighted or jumped paragraph if supported
   useEffect(() => {
-    if (!highlightedParagraphId) return;
-    const el = paragraphRefs.current[highlightedParagraphId];
+    const targetPid =
+      readerTab === "original" ? localJumpPid ?? highlightedParagraphId : null;
+    if (!targetPid) return;
+    const el = paragraphRefs.current[targetPid];
     if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      try {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      } catch {
+        // jsdom no-op safety
+      }
     }
-  }, [highlightedParagraphId, activeArticleId]);
+    if (localJumpPid) {
+      const timer = setTimeout(() => setLocalJumpPid(null), 1600);
+      return () => clearTimeout(timer);
+    }
+  }, [highlightedParagraphId, localJumpPid, readerTab, activeArticleId]);
 
   const activeArticle = useMemo(
     () => articles.find((a) => a.id === activeArticleId) ?? articles[0] ?? null,
@@ -509,24 +539,54 @@ export function ArticleComparisonPane({
 
   const openAnyWordLookup = (
     paraPid: string,
-    sentSid: string,
+    sent: StudySentence,
     surface: string
   ) => {
-    const popKey = `${articleId}:${paraPid}:${sentSid}:any:${surface.toLowerCase()}`;
+    const popKey = `${articleId}:${paraPid}:${sent.sid}:any:${surface.toLowerCase()}`;
     if (activeWordPopover?.key === popKey) {
       setActiveWordPopover(null);
       return;
     }
     const reqId = ++lookupReqIdRef.current;
+    const localCtx = resolveWordContextLocal(activeBundle, sent.sid, surface);
+    const shouldFetchContext =
+      Boolean(onLookupWordInContext) && !localCtx.contextMeaningZh;
+    const shouldFetchDict =
+      Boolean(onLookupAnyWord) && localCtx.baseMeanings.length === 0;
+
     setActiveWordPopover({
       kind: "any",
       paraPid,
-      sentSid,
+      sentSid: sent.sid,
+      sentenceText: sent.rawText,
+      sentenceZh: sent.zhTranslation,
       key: popKey,
       surface,
       lookupResult: null,
-      loading: Boolean(onLookupAnyWord),
+      contextResult: localCtx,
+      loading: shouldFetchContext || shouldFetchDict,
     });
+
+    if (shouldFetchContext && onLookupWordInContext) {
+      void onLookupWordInContext(articleId, sent.sid, surface, {
+        paragraphId: paraPid,
+        lemma: localCtx.lemma,
+      })
+        .then((ctxRes) => {
+          if (lookupReqIdRef.current !== reqId) return;
+          setActiveWordPopover((curr) =>
+            curr && curr.key === popKey
+              ? { ...curr, contextResult: ctxRes, loading: false }
+              : curr
+          );
+        })
+        .catch(() => {
+          if (lookupReqIdRef.current !== reqId) return;
+          setActiveWordPopover((curr) =>
+            curr && curr.key === popKey ? { ...curr, loading: false } : curr
+          );
+        });
+    }
 
     if (onLookupAnyWord) {
       void onLookupAnyWord(surface, coreLang)
@@ -547,7 +607,7 @@ export function ArticleComparisonPane({
     }
   };
 
-  const renderTranslationRow = (
+  const renderDirectSentenceTranslation = (
     paraPid: string,
     sent: StudySentence,
     revealKey: string,
@@ -557,17 +617,10 @@ export function ArticleComparisonPane({
     return (
       <div
         key={`zh-${revealKey}`}
-        role="button"
-        tabIndex={0}
-        aria-label={`中文译文 ${formatParagraphNumber(paraPid)}`}
         data-testid={`glass-compare-${paraPid}-${sent.sid}`}
         data-sentence-key={revealKey}
         data-revealed={isRevealed ? "true" : "false"}
         onClick={() => {
-          if (justSwipedRef.current[revealKey]) {
-            delete justSwipedRef.current[revealKey];
-            return;
-          }
           if (!isRevealed) {
             void onRevealSentence({
               articleId,
@@ -578,104 +631,30 @@ export function ArticleComparisonPane({
           }
           void triggerOnlineTranslationIfNeeded(paraPid, sent);
         }}
-        onKeyDown={(e) => {
-          if ((e.key === "Enter" || e.key === " ") && !isRevealed) {
-            e.preventDefault();
-            void onRevealSentence({
-              articleId,
-              paragraphId: paraPid,
-              sentence: sent,
-              coreLang,
-            });
-            void triggerOnlineTranslationIfNeeded(paraPid, sent);
-          }
-        }}
-        onPointerDown={(e) => {
-          delete justSwipedRef.current[revealKey];
-          swipeStartXRef.current[revealKey] = e.clientX;
-        }}
-        onPointerUp={(e) => {
-          const startX = swipeStartXRef.current[revealKey];
-          if (
-            typeof startX === "number" &&
-            Math.abs(e.clientX - startX) >= 24 &&
-            !isRevealed &&
-            !justSwipedRef.current[revealKey]
-          ) {
-            justSwipedRef.current[revealKey] = true;
-            void onRevealSentence({
-              articleId,
-              paragraphId: paraPid,
-              sentence: sent,
-              coreLang,
-            });
-            void triggerOnlineTranslationIfNeeded(paraPid, sent);
-          }
-          delete swipeStartXRef.current[revealKey];
-        }}
-        onTouchStart={(e) => {
-          delete justSwipedRef.current[revealKey];
-          const x = e.touches?.[0]?.clientX;
-          if (typeof x === "number") {
-            swipeStartXRef.current[revealKey] = x;
-          }
-        }}
-        onTouchEnd={(e) => {
-          const startX = swipeStartXRef.current[revealKey];
-          const endX = e.changedTouches?.[0]?.clientX;
-          if (
-            typeof startX === "number" &&
-            typeof endX === "number" &&
-            Math.abs(endX - startX) >= 24 &&
-            !isRevealed &&
-            !justSwipedRef.current[revealKey]
-          ) {
-            justSwipedRef.current[revealKey] = true;
-            void onRevealSentence({
-              articleId,
-              paragraphId: paraPid,
-              sentence: sent,
-              coreLang,
-            });
-            void triggerOnlineTranslationIfNeeded(paraPid, sent);
-          }
-          delete swipeStartXRef.current[revealKey];
-        }}
-        className={
-          isRevealed
-            ? "border-l-2 border-[var(--border-subtle)] pl-3.5 py-0.5 text-[15px] leading-[1.75] text-[var(--text-secondary)] select-text"
-            : "rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] border border-[var(--border-subtle)] px-3.5 py-2 cursor-pointer select-none flex items-center gap-2 text-xs text-[var(--text-tertiary)] transition-colors"
-        }
+        className="border-l-2 border-[var(--border-subtle)] pl-3.5 py-0.5 text-[15px] leading-[1.78] text-[var(--text-secondary)] select-text"
       >
-        {isRevealed ? (
-          <div className="flex items-baseline justify-between gap-2">
-            <p className="flex items-center gap-2">
-              {isTranslating && (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
-              )}
-              <span>
-                {isTranslating ? "正在翻译此句..." : sent.zhTranslation}
-              </span>
-            </p>
-            {onTranslateSentence && !isTranslating && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void triggerOnlineTranslationIfNeeded(paraPid, sent, "deep");
-                }}
-                className="shrink-0 text-[11px] text-[var(--text-tertiary)] hover:text-[var(--accent)] cursor-pointer"
-              >
-                精译
-              </button>
+        <div className="flex items-baseline justify-between gap-2">
+          <p className="flex items-center gap-2">
+            {isTranslating && (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
             )}
-          </div>
-        ) : (
-          <>
-            <Eye className="w-3.5 h-3.5 shrink-0" />
-            <span>轻点或横滑查看译文</span>
-          </>
-        )}
+            <span>
+              {isTranslating ? "正在翻译此句..." : sent.zhTranslation}
+            </span>
+          </p>
+          {onTranslateSentence && !isTranslating && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void triggerOnlineTranslationIfNeeded(paraPid, sent, "deep");
+              }}
+              className="shrink-0 text-[11px] text-[var(--text-tertiary)] hover:text-[var(--accent)] cursor-pointer"
+            >
+              精译
+            </button>
+          )}
+        </div>
       </div>
     );
   };
@@ -708,15 +687,27 @@ export function ArticleComparisonPane({
           )}
           {isSafeHttpUrl(activeBundle?.sourceMeta.originalUrl) &&
           activeBundle?.sourceMeta.originalUrl ? (
-            <a
-              href={activeBundle.sourceMeta.originalUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--accent)] ml-auto transition-colors"
-            >
-              <span>原文链接</span>
-              <ExternalLink className="w-3 h-3" />
-            </a>
+            <div className="inline-flex items-center gap-2 ml-auto">
+              {hasLocalPdf && (
+                <span
+                  data-testid="pdf-source-meta-badge"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                >
+                  <FileText className="w-3 h-3" />
+                  <span>PDF 已提取文本</span>
+                </span>
+              )}
+              <a
+                href={activeBundle.sourceMeta.originalUrl}
+                target="_blank"
+                rel="noreferrer"
+                data-testid="article-original-source-link"
+                className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--accent)] transition-colors"
+              >
+                <span>原文链接</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
           ) : (hasLocalPdf ||
               activeBundle?.sourceMeta.originalUrl?.startsWith(
                 "local-pdf://"
@@ -779,122 +770,113 @@ export function ArticleComparisonPane({
         )}
       </header>
 
-      {/* M5: 4-Exclusive Lens Bar + AI Provenance + 30s Pre-Read Warmup + Struggle Lifeline */}
+      {/* Desktop Mode Tabs: Original Prose vs Full-Article Chinese Translation */}
       {activeBundle && (
-        <>
-          {onChangeLens && (
-            <ReaderLensBar
-              activeLens={activeLens}
-              onChangeLens={onChangeLens}
-              aiMeta={activeBundle.aiMeta}
-              hasPlainL2={activeBundle.paragraphs.some((p) =>
-                p.sentences.some((s) => Boolean(s.plainL2Paraphrase))
-              )}
-              plainL2Active={showPlainL2}
-              onTogglePlainL2={() => setShowPlainL2((v) => !v)}
-            />
-          )}
-          <PreReadWarmupSheet
-            bundle={activeBundle}
-            coreLang={coreLang}
-            forceExpanded={forceWarmupOpen}
-            onForceExpandedConsumed={() => setForceWarmupOpen(false)}
-          />
-          <StruggleLifelinePill
-            visible={
-              !lifelineDismissed &&
-              (struggleCount >= 2 ||
-                activeBundle.coverageSummary?.difficultyBand === "hardcore")
-            }
-            plainL2Active={showPlainL2}
-            onTogglePlainL2={() => setShowPlainL2((v) => !v)}
-            onOpenWarmup={() => setForceWarmupOpen(true)}
-            onStartListening={
-              onPlayParagraph
-                ? () =>
-                    void onPlayParagraph(
-                      activeBundle.paragraphs[0]?.pid ?? "p1",
-                      activeBundle.paragraphs[0]?.audioStartSec ?? 0
-                    )
-                : undefined
-            }
-            onDismiss={() => setLifelineDismissed(true)}
-          />
-        </>
-      )}
-
-      {/* Conditional Original PDF Comparison Drawer/Card (ONLY when hasLocalPdf === true) */}
-      {hasLocalPdf && showPdfView && activeBundle && (
         <div
-          data-testid="pdf-comparison-panel"
-          className="mt-6 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-xs)] space-y-2.5"
+          data-testid="desktop-reader-view-tabs"
+          className="mt-4 flex flex-wrap items-center justify-between gap-2"
         >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <FileText className="w-4 h-4 text-[var(--accent)]" />
-              <span>PDF 原文信息</span>
-            </div>
-            {onTogglePdfView && (
-              <button
-                type="button"
-                onClick={onTogglePdfView}
-                className="text-xs text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
-              >
-                收起
-              </button>
-            )}
-          </div>
-          <div className="text-xs text-[var(--text-secondary)] space-y-1.5 leading-relaxed">
-            <div>
-              <span className="text-[var(--text-tertiary)]">来源：</span>
-              <span>{activeBundle.sourceMeta.publisher}</span>
-            </div>
-            <div>
-              <span className="text-[var(--text-tertiary)]">标题：</span>
-              <span className="text-[var(--text-primary)]">
-                {activeBundle.title}
-              </span>
-            </div>
-            {activeBundle.sourceMeta.originalUrl && (
-              <div>
-                <span className="text-[var(--text-tertiary)]">原文地址：</span>
-                {isSafeHttpUrl(activeBundle.sourceMeta.originalUrl) ? (
-                  <a
-                    href={activeBundle.sourceMeta.originalUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-[var(--accent)] hover:underline break-all"
-                  >
-                    {activeBundle.sourceMeta.originalUrl}
-                  </a>
-                ) : (
-                  <span className="text-[var(--text-secondary)] break-all">
-                    本地 PDF（
-                    {activeBundle.sourceMeta.originalUrl.replace(
-                      /^local-pdf:\/\//i,
-                      ""
-                    )}
-                    ）
-                  </span>
-                )}
-              </div>
-            )}
-            <p className="text-[var(--text-tertiary)]">
-              已整理 {activeBundle.paragraphs.length} 段正文与{" "}
-              {activeBundle.paragraphs.reduce(
-                (acc, p) => acc + p.inlineAssets.length,
-                0
-              )}{" "}
-              处图表/公式，方便与下方正文对照核对。
-            </p>
+          <div
+            role="tablist"
+            aria-label="桌面阅读视图切换"
+            className="inline-flex items-center gap-1 p-1 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-subtle)]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={readerTab === "original"}
+              data-testid="desktop-tab-original"
+              onClick={() => setReaderTab("original")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer ${
+                readerTab === "original"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>原文阅读</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={readerTab === "full_zh"}
+              data-testid="desktop-tab-full-zh"
+              onClick={() => setReaderTab("full_zh")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer ${
+                readerTab === "full_zh"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Languages className="w-3.5 h-3.5" />
+              <span>全文译文</span>
+            </button>
           </div>
         </div>
       )}
 
-      {/* Continuous Editorial Prose — ZERO nested paragraph/sentence boxes */}
-      <div className="mt-8 space-y-6">
+      {/* Full-Article Cohesive Chinese Translation View on Desktop */}
+      {activeBundle && readerTab === "full_zh" ? (
+        <FullTranslationView
+          bundle={activeBundle}
+          onJumpToParagraph={(pid) => {
+            setReaderTab("original");
+            setLocalJumpPid(pid);
+          }}
+          onBackToOriginal={() => setReaderTab("original")}
+          className="px-0 pt-5 pb-10"
+        />
+      ) : (
+        <>
+          {/* M5: 4-Exclusive Lens Bar + AI Provenance + 30s Pre-Read Warmup + Struggle Lifeline */}
+          {activeBundle && (
+            <>
+              {onChangeLens && (
+                <ReaderLensBar
+                  activeLens={activeLens}
+                  onChangeLens={onChangeLens}
+                  aiMeta={activeBundle.aiMeta}
+                  hasPlainL2={activeBundle.paragraphs.some((p) =>
+                    p.sentences.some((s) => Boolean(s.plainL2Paraphrase))
+                  )}
+                  plainL2Active={showPlainL2}
+                  onTogglePlainL2={() => setShowPlainL2((v) => !v)}
+                />
+              )}
+              <PreReadWarmupSheet
+                bundle={activeBundle}
+                coreLang={coreLang}
+                forceExpanded={forceWarmupOpen}
+                onForceExpandedConsumed={() => setForceWarmupOpen(false)}
+              />
+              <StruggleLifelinePill
+                visible={
+                  !lifelineDismissed &&
+                  (struggleCount >= 2 ||
+                    activeBundle.coverageSummary?.difficultyBand === "hardcore")
+                }
+                plainL2Active={showPlainL2}
+                onTogglePlainL2={() => setShowPlainL2((v) => !v)}
+                onOpenWarmup={() => setForceWarmupOpen(true)}
+                onStartListening={
+                  onPlayParagraph
+                    ? () =>
+                        void onPlayParagraph(
+                          activeBundle.paragraphs[0]?.pid ?? "p1",
+                          activeBundle.paragraphs[0]?.audioStartSec ?? 0
+                        )
+                    : undefined
+                }
+                onDismiss={() => setLifelineDismissed(true)}
+              />
+            </>
+          )}
+
+          {/* Continuous Editorial Prose — ZERO nested paragraph/sentence boxes */}
+          <div className="mt-8 space-y-6">
         {(activeBundle?.paragraphs ?? []).map((para) => {
-          const isHighlighted = highlightedParagraphId === para.pid;
+          const isHighlighted =
+            highlightedParagraphId === para.pid || localJumpPid === para.pid;
           const isPlayingPara = playingParagraphId === para.pid;
           const isFoldedExpanded = Boolean(expandedFoldedPids[para.pid]);
 
@@ -908,10 +890,14 @@ export function ArticleComparisonPane({
               ? activeWordPopover
               : null;
 
-          const activeTranslationsInPara = para.sentences.filter((s) => {
+          const individuallyOpenedTranslations = para.sentences.filter((s) => {
             const k = `${articleId}:${para.pid}:${s.sid}`;
-            return showBilingual || Boolean(sentenceTranslationsOpen[k]);
+            return Boolean(sentenceTranslationsOpen[k]);
           });
+          const hasExplicitParaZh = !isPlaceholderTranslation(
+            para.zhTranslation
+          );
+          const cohesiveParaZh = getParagraphCohesiveTranslation(para);
 
           const activeSyntaxSentencesInPara = para.sentences.filter((s) => {
             const k = `${articleId}:${para.pid}:${s.sid}`;
@@ -1076,7 +1062,7 @@ export function ArticleComparisonPane({
                                         e.stopPropagation();
                                         openAnyWordLookup(
                                           para.pid,
-                                          sent.sid,
+                                          sent,
                                           tok.text
                                         );
                                       }}
@@ -1116,19 +1102,32 @@ export function ArticleComparisonPane({
                                   setActiveWordPopover(null);
                                   return;
                                 }
+                                const localCtx = resolveWordContextLocal(
+                                  activeBundle,
+                                  sent.sid,
+                                  surface,
+                                  target.lemma
+                                );
+                                const shouldFetchContext =
+                                  Boolean(onLookupWordInContext) &&
+                                  !localCtx.contextMeaningZh;
                                 const shouldEnrich =
                                   Boolean(onLookupAnyWord) &&
-                                  target.inlineGloss.startsWith("点击查词：");
+                                  (target.inlineGloss.startsWith("点击查词：") ||
+                                    localCtx.baseMeanings.length === 0);
                                 const reqId = ++lookupReqIdRef.current;
                                 setActiveWordPopover({
                                   kind: "target",
                                   paraPid: para.pid,
                                   sentSid: sent.sid,
+                                  sentenceText: sent.rawText,
+                                  sentenceZh: sent.zhTranslation,
                                   key: popKey,
                                   surface,
                                   target,
                                   lookupResult: null,
-                                  loading: shouldEnrich,
+                                  contextResult: localCtx,
+                                  loading: shouldFetchContext || shouldEnrich,
                                 });
                                 setStruggleCount((c) => c + 1);
                                 if (target.triageRole !== "SELF_INFER") {
@@ -1138,6 +1137,41 @@ export function ArticleComparisonPane({
                                     surface,
                                     { articleId, pid: para.pid }
                                   );
+                                }
+                                if (shouldFetchContext && onLookupWordInContext) {
+                                  void onLookupWordInContext(
+                                    articleId,
+                                    sent.sid,
+                                    surface,
+                                    {
+                                      paragraphId: para.pid,
+                                      lemma: target.lemma,
+                                    }
+                                  )
+                                    .then((ctxRes) => {
+                                      if (lookupReqIdRef.current !== reqId) {
+                                        return;
+                                      }
+                                      setActiveWordPopover((curr) =>
+                                        curr && curr.key === popKey
+                                          ? {
+                                              ...curr,
+                                              contextResult: ctxRes,
+                                              loading: false,
+                                            }
+                                          : curr
+                                      );
+                                    })
+                                    .catch(() => {
+                                      if (lookupReqIdRef.current !== reqId) {
+                                        return;
+                                      }
+                                      setActiveWordPopover((curr) =>
+                                        curr && curr.key === popKey
+                                          ? { ...curr, loading: false }
+                                          : curr
+                                      );
+                                    });
                                 }
                                 if (shouldEnrich && onLookupAnyWord) {
                                   void onLookupAnyWord(surface, coreLang)
@@ -1182,25 +1216,69 @@ export function ArticleComparisonPane({
                 })}
               </p>
 
-              {/* Lightweight Word Popover (works for BOTH annotated targets & ANY clicked word!) */}
+              {/* Contextual vs Base Word Popover (works for BOTH annotated targets & ANY clicked word!) */}
               {popoverInPara && (() => {
                 const isTarget = popoverInPara.kind === "target";
                 const res = popoverInPara.lookupResult;
+                const ctx = popoverInPara.contextResult;
                 const displayLemma = isTarget
                   ? popoverInPara.target.lemma
-                  : res?.lemma || popoverInPara.surface;
-                const displayPhonetic = res?.phonetic || res?.reading || null;
-                const displayPos = res?.partOfSpeech || null;
+                  : ctx?.lemma || res?.lemma || popoverInPara.surface;
+                const displayPhonetic =
+                  ctx?.ipaOrReading ||
+                  (isTarget ? popoverInPara.target.ipaOrReading : null) ||
+                  res?.phonetic ||
+                  res?.reading ||
+                  null;
+                const displayPos =
+                  ctx?.pos ||
+                  (isTarget ? popoverInPara.target.pos : null) ||
+                  res?.partOfSpeech ||
+                  null;
                 const displayJlpt = res?.jlpt || null;
-                const displayGloss = isTarget
-                  ? res?.zhGloss &&
-                    popoverInPara.target.inlineGloss.startsWith("点击查词：")
-                    ? res.zhGloss
-                    : popoverInPara.target.inlineGloss
-                  : res?.zhGloss ||
-                    (popoverInPara.loading
-                      ? "正在查询词典释义..."
-                      : `已选中「${popoverInPara.surface}」`);
+                const contextMeaning =
+                  ctx?.contextMeaningZh?.trim() ||
+                  (isTarget
+                    ? popoverInPara.target.contextMeaningZh?.trim() ||
+                      (!popoverInPara.target.inlineGloss.startsWith("点击查词：")
+                        ? popoverInPara.target.inlineGloss.trim()
+                        : "")
+                    : "") ||
+                  null;
+                const baseMeanings: string[] = [];
+                for (const m of ctx?.baseMeanings ?? []) {
+                  const clean = m.trim();
+                  if (clean && !baseMeanings.includes(clean)) {
+                    baseMeanings.push(clean);
+                  }
+                }
+                if (isTarget && popoverInPara.target.baseMeaningZh?.trim()) {
+                  const bm = popoverInPara.target.baseMeaningZh.trim();
+                  if (!baseMeanings.includes(bm)) baseMeanings.push(bm);
+                }
+                if (
+                  res?.zhGloss &&
+                  !res.zhGloss.startsWith("当前处于离线") &&
+                  !baseMeanings.includes(res.zhGloss.trim())
+                ) {
+                  baseMeanings.push(res.zhGloss.trim());
+                }
+                const nuanceBridge =
+                  ctx?.nuanceBridgeZh?.trim() ||
+                  (isTarget ? popoverInPara.target.nuanceBridgeZh?.trim() : "") ||
+                  null;
+                const baseContrast = ctx?.baseMeaningContrastZh?.trim() || null;
+                const collocation =
+                  ctx?.collocation?.trim() ||
+                  (isTarget ? popoverInPara.target.collocation?.trim() : "") ||
+                  null;
+                const grammarRole = ctx?.grammarRoleZh?.trim() || null;
+                const fallbackGloss =
+                  contextMeaning ||
+                  baseMeanings[0] ||
+                  (popoverInPara.loading
+                    ? "正在查询语境与词典释义..."
+                    : `已选中「${popoverInPara.surface}」`);
                 const displayEtymology = isTarget
                   ? popoverInPara.target.etymologyOrTransfer ||
                     res?.etymologyOrTransfer ||
@@ -1250,7 +1328,7 @@ export function ArticleComparisonPane({
                           </span>
                         ) : (
                           <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-tertiary)]">
-                            词典查询
+                            语境词典
                           </span>
                         )}
                         <button
@@ -1276,11 +1354,20 @@ export function ArticleComparisonPane({
                                 lemma: displayLemma,
                                 surfaceForm: popoverInPara.surface,
                                 meaningZh:
-                                  res?.zhGloss &&
-                                  !res.zhGloss.startsWith("当前处于离线")
-                                    ? res.zhGloss
-                                    : undefined,
+                                  contextMeaning ??
+                                  baseMeanings[0] ??
+                                  undefined,
                                 phonetic: displayPhonetic ?? undefined,
+                                contextSentence: popoverInPara.sentenceText,
+                                contextTranslationZh:
+                                  popoverInPara.sentenceZh || null,
+                                contextMeaningZh: contextMeaning,
+                                baseMeaningZh:
+                                  baseMeanings.length > 0
+                                    ? baseMeanings.join("；")
+                                    : null,
+                                nuanceBridgeZh: nuanceBridge,
+                                sourceArticleId: articleId,
                               });
                               setAddedLedgerKeys((prev) => ({
                                 ...prev,
@@ -1379,15 +1466,71 @@ export function ArticleComparisonPane({
                         </div>
                       </div>
                     ) : (
-                      <div className="text-sm text-[var(--text-primary)] flex items-center gap-2">
-                        {popoverInPara.loading && (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                      <div className="space-y-2">
+                        {contextMeaning ? (
+                          <div
+                            data-testid="desktop-word-context-meaning"
+                            className="rounded-lg bg-[var(--accent-soft)]/60 border border-[var(--accent-border)] px-3 py-2 space-y-1"
+                          >
+                            <div className="flex items-center gap-1 text-[11px] font-semibold text-[var(--accent)]">
+                              <Sparkles className="w-3 h-3" />
+                              <span>本文语境义</span>
+                            </div>
+                            <p className="text-sm font-medium text-[var(--text-primary)]">
+                              {contextMeaning}
+                            </p>
+                            {nuanceBridge && (
+                              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                                {nuanceBridge}
+                              </p>
+                            )}
+                            {(collocation || grammarRole) && (
+                              <div className="flex flex-wrap gap-1.5 pt-0.5 text-[11px]">
+                                {collocation && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)]">
+                                    搭配：{collocation}
+                                  </span>
+                                )}
+                                {grammarRole && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                                    句中作用：{grammarRole}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="text-sm text-[var(--text-primary)] flex items-center gap-2">
+                            {popoverInPara.loading && (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                            )}
+                            <span>{fallbackGloss}</span>
+                          </div>
                         )}
-                        <span>{displayGloss}</span>
+
+                        {baseMeanings.length > 0 && (
+                          <div
+                            data-testid="desktop-word-base-meanings"
+                            className="rounded-lg bg-[var(--bg-subtle)]/75 border border-[var(--border-subtle)] px-3 py-2 space-y-1"
+                          >
+                            <div className="flex items-center gap-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+                              <BookOpen className="w-3 h-3" />
+                              <span>基础词典义</span>
+                            </div>
+                            <p className="text-xs text-[var(--text-primary)] leading-relaxed">
+                              {baseMeanings.join("；")}
+                            </p>
+                            {baseContrast && (
+                              <p className="text-[11px] text-[var(--highlight-ink)]">
+                                {baseContrast}
+                              </p>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
 
-                    {res?.enDef && res.enDef !== displayGloss && (
+                    {res?.enDef && res.enDef !== fallbackGloss && (
                       <div className="text-xs text-[var(--text-tertiary)] leading-relaxed">
                         {res.enDef}
                       </div>
@@ -1820,20 +1963,103 @@ export function ArticleComparisonPane({
                   </div>
                 )}
 
-              {/* Calm Bilingual Translations (below paragraph, NEVER a cramped side blur smear!) */}
-              {activeTranslationsInPara.length > 0 && (
-                <div className="mt-2.5 space-y-2">
-                  {activeTranslationsInPara.map((sent) => {
-                    const revealKey = `${articleId}:${para.pid}:${sent.sid}`;
-                    const isRevealed = Boolean(revealedSentences[revealKey]);
-                    return renderTranslationRow(
-                      para.pid,
-                      sent,
-                      revealKey,
-                      isRevealed
-                    );
-                  })}
+              {/* Direct Paragraph-Level Cohesive Bilingual Translation (ZERO gray curtains!) */}
+              {showBilingual ? (
+                <div
+                  lang="zh-Hans"
+                  data-testid={`para-bilingual-${para.pid}`}
+                  className="mt-2.5 border-l-2 border-[var(--border-subtle)] pl-3.5 py-0.5 space-y-1 text-[15px] leading-[1.82] text-[var(--text-secondary)] select-text"
+                >
+                  {para.discourseRoleZh && (
+                    <div className="text-[11px] font-medium text-[var(--accent)]">
+                      {para.discourseRoleZh}
+                    </div>
+                  )}
+                  {hasExplicitParaZh ? (
+                    <p
+                      data-testid={
+                        para.sentences.length === 1
+                          ? `glass-compare-${para.pid}-${para.sentences[0].sid}`
+                          : undefined
+                      }
+                      onClick={
+                        para.sentences.length === 1
+                          ? () => {
+                              const sent = para.sentences[0];
+                              const revealKey = `${articleId}:${para.pid}:${sent.sid}`;
+                              if (!revealedSentences[revealKey]) {
+                                void onRevealSentence({
+                                  articleId,
+                                  paragraphId: para.pid,
+                                  sentence: sent,
+                                  coreLang,
+                                });
+                              }
+                            }
+                          : undefined
+                      }
+                    >
+                      {para.zhTranslation}
+                    </p>
+                  ) : (
+                    <p>
+                      {para.sentences.map((sent, sIdx) => {
+                        const revealKey = `${articleId}:${para.pid}:${sent.sid}`;
+                        const isRevealed = Boolean(revealedSentences[revealKey]);
+                        const isTranslating = Boolean(translatingKeys[revealKey]);
+                        const text = isTranslating
+                          ? "正在翻译此句..."
+                          : sent.zhTranslation;
+                        return (
+                          <span
+                            key={`bilingual-${revealKey}`}
+                            data-testid={`glass-compare-${para.pid}-${sent.sid}`}
+                            data-sentence-key={revealKey}
+                            data-revealed={isRevealed ? "true" : "false"}
+                            onClick={() => {
+                              if (!isRevealed) {
+                                void onRevealSentence({
+                                  articleId,
+                                  paragraphId: para.pid,
+                                  sentence: sent,
+                                  coreLang,
+                                });
+                              }
+                              void triggerOnlineTranslationIfNeeded(
+                                para.pid,
+                                sent
+                              );
+                            }}
+                            className="cursor-pointer rounded-[3px] hover:bg-[var(--bg-subtle)]/70 transition-colors"
+                          >
+                            {text}
+                            {sIdx < para.sentences.length - 1 ? " " : ""}
+                          </span>
+                        );
+                      })}
+                      {!cohesiveParaZh && para.sentences.length === 0 && (
+                        <span className="text-xs italic text-[var(--text-tertiary)]">
+                          暂无中文译文
+                        </span>
+                      )}
+                    </p>
+                  )}
                 </div>
+              ) : (
+                individuallyOpenedTranslations.length > 0 && (
+                  <div className="mt-2.5 space-y-2" lang="zh-Hans">
+                    {individuallyOpenedTranslations.map((sent) => {
+                      const revealKey = `${articleId}:${para.pid}:${sent.sid}`;
+                      const isRevealed = Boolean(revealedSentences[revealKey]);
+                      return renderDirectSentenceTranslation(
+                        para.pid,
+                        sent,
+                        revealKey,
+                        isRevealed
+                      );
+                    })}
+                  </div>
+                )
               )}
 
               {/* Editorial Inline Figures & Formulas */}
@@ -1852,6 +2078,8 @@ export function ArticleComparisonPane({
           );
         })}
       </div>
+        </>
+      )}
 
       {/* M5: 60s Post-Read Consolidation Loop + Ephemeral Glossary */}
       {activeBundle && (

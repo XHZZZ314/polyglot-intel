@@ -52,10 +52,61 @@ export function ScissorsChart({ points }: ScissorsChartProps) {
           className="h-[180px] rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 flex flex-col items-center justify-center gap-2 text-center px-5"
         >
           <p className="text-sm font-medium text-[var(--text-secondary)]">
-            暂无阅读速度与查词记录
+            积累 2 天以上真实学习记录后生成趋势曲线
           </p>
           <p className="text-xs text-[var(--text-tertiary)] max-w-[320px] leading-relaxed">
-            积累阅读记录后，这里会展示每千词提示次数与阅读速度的变化。
+            仅根据真实阅读会话统计每千词查词频次与阅读速度，不伪造历史走势。
+          </p>
+        </div>
+      </section>
+    );
+  }
+
+  // Fewer than 2 real days: display honest single-day summary without fabricating a trend line
+  if (points.length === 1) {
+    const only = points[0];
+    const scaff = Math.max(0, safeFinite(only.scaffolds_per_1k, 0));
+    const wpm = Math.max(0, safeFinite(only.reading_wpm, 0));
+
+    return (
+      <section
+        data-testid="scissors-chart-panel"
+        className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-xs)] flex flex-col gap-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h3 className="text-base font-semibold text-[var(--text-primary)]">
+              阅读速度与查词趋势
+            </h3>
+            <p className="text-xs text-[var(--text-tertiary)] mt-0.5">
+              左轴：每千词提示 · 右轴：阅读速度
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
+            <span
+              data-testid="scissors-scaffolds-badge"
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--highlight-bg)] text-[var(--highlight-ink)] font-medium"
+            >
+              提示词 {scaff.toFixed(1)}/千词
+            </span>
+            <span
+              data-testid="scissors-wpm-badge"
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+            >
+              速度 {Math.round(wpm)} 词/分
+            </span>
+          </div>
+        </div>
+
+        <div
+          data-testid="scissors-chart-insufficient"
+          className="h-[180px] rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 flex flex-col items-center justify-center gap-2 text-center px-5"
+        >
+          <p className="text-xs text-[var(--text-tertiary)] tabular-nums">
+            {only.date} · 提示 {scaff.toFixed(1)}/千词 · 速度 {Math.round(wpm)} 词/分
+          </p>
+          <p className="text-sm font-medium text-[var(--text-secondary)]">
+            积累 2 天以上真实学习记录后生成趋势曲线
           </p>
         </div>
       </section>
@@ -78,9 +129,7 @@ export function ScissorsChart({ points }: ScissorsChartProps) {
   const spanWpm = Math.max(1, maxWpm - minWpm);
 
   const getX = (idx: number): number =>
-    points.length === 1
-      ? PAD_L + PLOT_W / 2
-      : PAD_L + (idx / Math.max(1, points.length - 1)) * PLOT_W;
+    PAD_L + (idx / Math.max(1, points.length - 1)) * PLOT_W;
 
   const getScaffY = (val: number): number =>
     PAD_T + ((maxScaff - safeFinite(val, 0)) / spanScaff) * PLOT_H;
@@ -189,26 +238,22 @@ export function ScissorsChart({ points }: ScissorsChartProps) {
             );
           })}
 
-          {coords.length > 1 && (
-            <>
-              <polyline
-                fill="none"
-                stroke="var(--highlight-ink)"
-                strokeWidth="2.25"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                points={scaffLine}
-              />
-              <polyline
-                fill="none"
-                stroke="var(--accent)"
-                strokeWidth="2.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                points={wpmLine}
-              />
-            </>
-          )}
+          <polyline
+            fill="none"
+            stroke="var(--highlight-ink)"
+            strokeWidth="2.25"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            points={scaffLine}
+          />
+          <polyline
+            fill="none"
+            stroke="var(--accent)"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            points={wpmLine}
+          />
 
           {coords.map((c, idx) => {
             const isSelected = idx === activeIdx;
