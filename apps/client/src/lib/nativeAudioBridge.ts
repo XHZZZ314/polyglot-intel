@@ -11,14 +11,76 @@ import type {
 } from "@polyglot-intel/contracts";
 import { getMagazineBackend } from "./offlineMagazine";
 
+export interface AudioSentenceCue {
+  sid: string;
+  pid: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface AbLoopState {
+  active: boolean;
+  startSec: number | null;
+  endSec: number | null;
+}
+
+export interface LoadAndPlayOptions {
+  articleId: string;
+  paragraphId: string;
+  filePath: string;
+  startSec?: number;
+  title?: string;
+  lang?: TtsLang;
+  playbackRate?: number;
+  ttsSegments?: TtsSegment[];
+  sentenceCues?: AudioSentenceCue[];
+}
+
+export interface ExtendedDoubleTapFlagEvent extends DoubleTapFlagEvent {
+  sentenceId?: string;
+}
+
+export interface ExtendedPlaybackProgressEvent extends PlaybackProgressEvent {
+  abLoopActive?: boolean;
+  abLoopStartSec?: number;
+  abLoopEndSec?: number;
+}
+
+export interface ExtendedNativeAudioBridgePlugin extends NativeAudioBridgePlugin {
+  loadAndPlay(options: LoadAndPlayOptions): Promise<void>;
+  stop?(): Promise<void>;
+  setAbLoop?(options: { startSec: number; endSec: number }): Promise<void>;
+  clearAbLoop?(): Promise<void>;
+  addListener(
+    eventName: "onDoubleTapFlag",
+    listenerFunc: (event: ExtendedDoubleTapFlagEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: "onPlaybackProgress",
+    listenerFunc: (event: ExtendedPlaybackProgressEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: "onPlaybackComplete",
+    listenerFunc: (event: PlaybackCompleteEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: "onTtsStatus",
+    listenerFunc: (event: TtsStatusEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+}
+
 export const NativeAudioBridge =
-  registerPlugin<NativeAudioBridgePlugin>("NativeAudioBridge");
+  registerPlugin<ExtendedNativeAudioBridgePlugin>("NativeAudioBridge");
 
 // Valid ASCII base64 representing a minimal OggS/Opus header stub for offline/jsdom memos.
 export const FALLBACK_OPUS_MEMO_BASE64 = "T2dnUwACAAAAAAAAAABPcHVzSGVhZA==";
 
-type DoubleTapListener = (event: DoubleTapFlagEvent) => void;
-type ProgressListener = (event: PlaybackProgressEvent) => void;
+const AB_LOOP_EPSILON_SEC = 0.05;
+const AB_LOOP_GUARD_INTERVAL_MS = 50;
+const AB_LOOP_SEEK_DEBOUNCE_MS = 120;
+
+type DoubleTapListener = (event: ExtendedDoubleTapFlagEvent) => void;
+type ProgressListener = (event: ExtendedPlaybackProgressEvent) => void;
 type CompleteListener = (event: PlaybackCompleteEvent) => void;
 type TtsStatusListener = (event: TtsStatusEvent) => void;
 
@@ -27,6 +89,55 @@ type WebPlaybackEngine = "idle" | "media" | "tts" | "synthetic";
 function clampPlaybackRate(rate: number): number {
   if (!Number.isFinite(rate)) return 1.0;
   return Math.min(2.0, Math.max(0.5, Number(rate.toFixed(2))));
+}
+
+function normalizeSentenceCues(raw?: AudioSentenceCue[]): AudioSentenceCue[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: AudioSentenceCue[] = [];
+  for (const cue of raw) {
+    if (!cue) continue;
+    const sid = typeof cue.sid === "string" ? cue.sid.trim() : "";
+    const pid = typeof cue.pid === "string" ? cue.pid.trim() : "";
+    if (!sid && !pid) continue;
+    if (!Number.isFinite(cue.startSec)) continue;
+    const startSec = Math.max(0, cue.startSec);
+    const endSec =
+      Number.isFinite(cue.endSec) && cue.endSec > startSec
+        ? cue.endSec
+        : startSec + 0.5;
+    out.push({ sid, pid, startSec, endSec });
+  }
+  out.sort((a, b) => a.startSec - b.startSec);
+  return out;
+}
+
+function resolveCueAtPosition(
+  cues: AudioSentenceCue[],
+  positionSec: number
+): AudioSentenceCue | null {
+  if (cues.length === 0) return null;
+  // 1. Half-open [startSec, endSec) for crisp boundary transitions
+  for (const cue of cues) {
+    if (positionSec >= cue.startSec && positionSec < cue.endSec) {
+      return cue;
+    }
+  }
+  // 2. Inclusive endSec boundary
+  for (const cue of cues) {
+    if (positionSec >= cue.startSec && positionSec <= cue.endSec) {
+      return cue;
+    }
+  }
+  // 3. Inter-sentence gap or tail silence: keep latest started cue
+  let latestStarted: AudioSentenceCue | null = null;
+  for (const cue of cues) {
+    if (cue.startSec <= positionSec) {
+      latestStarted = cue;
+    } else {
+      break;
+    }
+  }
+  return latestStarted ?? cues[0];
 }
 
 function toBcp47Locale(lang: TtsLang): string {
@@ -43,13 +154,14 @@ function toBcp47Locale(lang: TtsLang): string {
   }
 }
 
-class NativeAudioBridgeService implements NativeAudioBridgePlugin {
+class NativeAudioBridgeService implements ExtendedNativeAudioBridgePlugin {
   private audioEl: HTMLAudioElement | null = null;
   private audioObjectUrl: string | null = null;
   private memoAudioEl: HTMLAudioElement | null = null;
   private memoAudioObjectUrl: string | null = null;
 
   private progressTimer: ReturnType<typeof setInterval> | null = null;
+  private abLoopTimer: ReturnType<typeof setInterval> | null = null;
   private memoAutoStopTimer: ReturnType<typeof setTimeout> | null = null;
   private ttsWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -69,6 +181,12 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
   private isPlaying = false;
   private playbackRate = 1.0;
   private currentLang: TtsLang = "en";
+
+  private sentenceCues: AudioSentenceCue[] = [];
+  private abLoopActive = false;
+  private abLoopStartSec: number | null = null;
+  private abLoopEndSec: number | null = null;
+  private lastAbLoopSeekAtMs = 0;
 
   private ttsSegments: TtsSegment[] = [];
   private ttsSegmentIndex = 0;
@@ -148,11 +266,54 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
     return preferred ?? null;
   }
 
+  private resolveActiveIds(positionSec: number): {
+    paragraphId: string;
+    sentenceId: string;
+  } {
+    if (this.engine === "media") {
+      const cue = resolveCueAtPosition(this.sentenceCues, positionSec);
+      if (cue) {
+        return { paragraphId: cue.pid, sentenceId: cue.sid };
+      }
+      // Never emit stale initial "p1" when playing media without sentenceCues
+      return { paragraphId: "", sentenceId: "" };
+    }
+    if (this.engine === "tts") {
+      return {
+        paragraphId: this.paragraphId,
+        sentenceId: this.sentenceId,
+      };
+    }
+    if (this.engine === "synthetic") {
+      const cue = resolveCueAtPosition(this.sentenceCues, positionSec);
+      if (cue) {
+        return { paragraphId: cue.pid, sentenceId: cue.sid };
+      }
+      return {
+        paragraphId: this.paragraphId,
+        sentenceId: this.sentenceId,
+      };
+    }
+    const cue = resolveCueAtPosition(this.sentenceCues, positionSec);
+    if (cue) {
+      return { paragraphId: cue.pid, sentenceId: cue.sid };
+    }
+    return { paragraphId: "", sentenceId: "" };
+  }
+
   private emitProgress(): void {
-    const evt: PlaybackProgressEvent = {
+    const resolved = this.resolveActiveIds(this.positionSec);
+    if (
+      this.engine === "media" ||
+      (this.engine === "synthetic" && this.sentenceCues.length > 0)
+    ) {
+      this.paragraphId = resolved.paragraphId;
+      this.sentenceId = resolved.sentenceId;
+    }
+    const evt: ExtendedPlaybackProgressEvent = {
       articleId: this.articleId,
-      paragraphId: this.paragraphId || undefined,
-      sentenceId: this.sentenceId || undefined,
+      paragraphId: resolved.paragraphId,
+      sentenceId: resolved.sentenceId,
       positionSec: Number(this.positionSec.toFixed(2)),
       isPlaying: this.isPlaying,
       engine:
@@ -161,6 +322,15 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
           : this.engine === "synthetic"
           ? "synthetic"
           : "media",
+      abLoopActive: this.abLoopActive,
+      ...(this.abLoopActive &&
+      this.abLoopStartSec !== null &&
+      this.abLoopEndSec !== null
+        ? {
+            abLoopStartSec: this.abLoopStartSec,
+            abLoopEndSec: this.abLoopEndSec,
+          }
+        : {}),
     };
     for (const cb of this.progressListeners) {
       cb(evt);
@@ -195,6 +365,68 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
     }
   }
 
+  private stopWebAbLoopGuard(): void {
+    if (this.abLoopTimer !== null) {
+      clearInterval(this.abLoopTimer);
+      this.abLoopTimer = null;
+    }
+  }
+
+  private startWebAbLoopGuard(): void {
+    this.stopWebAbLoopGuard();
+    if (!this.abLoopActive || !this.isPlaying || this.engine !== "media") {
+      return;
+    }
+    this.abLoopTimer = setInterval(() => {
+      if (!this.abLoopActive || !this.isPlaying || this.engine !== "media") {
+        this.stopWebAbLoopGuard();
+        return;
+      }
+      if (this.enforceWebAbLoopIfNeeded()) {
+        this.emitProgress();
+      }
+    }, AB_LOOP_GUARD_INTERVAL_MS);
+  }
+
+  private enforceWebAbLoopIfNeeded(): boolean {
+    if (
+      !this.abLoopActive ||
+      this.abLoopStartSec === null ||
+      this.abLoopEndSec === null
+    ) {
+      return false;
+    }
+    const triggerSec = this.abLoopEndSec - AB_LOOP_EPSILON_SEC;
+    if (triggerSec <= this.abLoopStartSec) {
+      return false;
+    }
+    if (this.engine === "media" && this.audioEl) {
+      const pos = Number.isFinite(this.audioEl.currentTime)
+        ? this.audioEl.currentTime
+        : this.positionSec;
+      const now = Date.now();
+      if (
+        pos >= triggerSec &&
+        now - this.lastAbLoopSeekAtMs >= AB_LOOP_SEEK_DEBOUNCE_MS
+      ) {
+        this.lastAbLoopSeekAtMs = now;
+        this.positionSec = this.abLoopStartSec;
+        try {
+          this.audioEl.currentTime = this.abLoopStartSec;
+        } catch {
+          // Ignore unseekable media stub
+        }
+        return true;
+      }
+    } else if (this.engine === "synthetic") {
+      if (this.positionSec >= triggerSec) {
+        this.positionSec = this.abLoopStartSec;
+        return true;
+      }
+    }
+    return false;
+  }
+
   private startWebProgressTicker(): void {
     this.stopWebProgressTicker();
     this.progressTimer = setInterval(() => {
@@ -203,7 +435,7 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
         this.engine === "media" &&
         this.audioEl &&
         Number.isFinite(this.audioEl.currentTime) &&
-        this.audioEl.currentTime > 0
+        this.audioEl.currentTime >= 0
       ) {
         this.positionSec = this.audioEl.currentTime;
       } else if (this.engine === "tts") {
@@ -224,6 +456,7 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
       } else {
         this.positionSec += 0.25 * this.playbackRate;
       }
+      this.enforceWebAbLoopIfNeeded();
       this.emitProgress();
     }, 250);
   }
@@ -233,6 +466,7 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
       try {
         this.audioEl.onended = null;
         this.audioEl.onerror = null;
+        this.audioEl.ontimeupdate = null;
         this.audioEl.pause();
       } catch {
         // Ignore
@@ -409,6 +643,33 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
     if (finished) {
       this.positionSec = Math.max(this.positionSec, finished.endSec);
     }
+    if (
+      this.abLoopActive &&
+      this.abLoopStartSec !== null &&
+      this.abLoopEndSec !== null &&
+      this.abLoopEndSec > this.abLoopStartSec + AB_LOOP_EPSILON_SEC
+    ) {
+      const nextSeg = this.ttsSegments[this.ttsSegmentIndex + 1];
+      const reachedLoopEnd =
+        !nextSeg ||
+        this.positionSec >= this.abLoopEndSec - AB_LOOP_EPSILON_SEC ||
+        nextSeg.startSec >= this.abLoopEndSec - AB_LOOP_EPSILON_SEC;
+      if (reachedLoopEnd) {
+        const loopIdx = this.findSegmentIndexForPosition(
+          this.ttsSegments,
+          "",
+          this.abLoopStartSec
+        );
+        const loopSeg = this.ttsSegments[loopIdx];
+        this.ttsSegmentIndex = loopIdx;
+        this.positionSec = Math.max(this.abLoopStartSec, loopSeg.startSec);
+        this.paragraphId = loopSeg.paragraphId || this.paragraphId;
+        this.sentenceId = loopSeg.sentenceId ?? "";
+        this.emitProgress();
+        this.speakCurrentWebTtsSegment();
+        return;
+      }
+    }
     const nextIdx = this.ttsSegmentIndex + 1;
     if (nextIdx >= this.ttsSegments.length) {
       this.isPlaying = false;
@@ -468,16 +729,11 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
     }
   }
 
-  async loadAndPlay(options: {
-    articleId: string;
-    paragraphId: string;
-    filePath: string;
-    startSec?: number;
-    title?: string;
-    lang?: TtsLang;
-    playbackRate?: number;
-    ttsSegments?: TtsSegment[];
-  }): Promise<void> {
+  async loadAndPlay(options: LoadAndPlayOptions): Promise<void> {
+    // Automatically clear A-B loop when switching to a different article
+    if (this.articleId && this.articleId !== options.articleId) {
+      this.clearAbLoopInternal(false);
+    }
     this.articleId = options.articleId;
     this.paragraphId = options.paragraphId;
     this.sentenceId = "";
@@ -491,6 +747,7 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
     this.ttsSegments = Array.isArray(options.ttsSegments)
       ? options.ttsSegments
       : [];
+    this.sentenceCues = normalizeSentenceCues(options.sentenceCues);
 
     if (Capacitor.isNativePlatform()) {
       await NativeAudioBridge.loadAndPlay({
@@ -498,6 +755,7 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
         lang: this.currentLang,
         playbackRate: this.playbackRate,
         ttsSegments: this.ttsSegments,
+        sentenceCues: this.sentenceCues,
       });
       this.isPlaying = true;
       return;
@@ -505,6 +763,7 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
 
     this.disposeAudioEl();
     this.cancelWebSpeech();
+    this.stopWebAbLoopGuard();
 
     if (
       typeof navigator !== "undefined" &&
@@ -560,11 +819,16 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
         }
         this.audioEl = audio;
         this.engine = "media";
+        if (this.sentenceCues.length === 0) {
+          this.paragraphId = "";
+          this.sentenceId = "";
+        }
 
         const fallbackToTtsIfCurrent = () => {
           if (this.audioEl !== audio || !this.isPlaying) return;
+          this.stopWebAbLoopGuard();
           if (this.isTtsAvailable() && this.ttsSegments.length > 0) {
-            this.startWebTtsPlayback(this.paragraphId, this.positionSec);
+            this.startWebTtsPlayback(options.paragraphId, this.positionSec);
           } else {
             this.disposeAudioEl();
             this.engine = "synthetic";
@@ -574,10 +838,37 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
         audio.onerror = () => {
           fallbackToTtsIfCurrent();
         };
+        audio.ontimeupdate = () => {
+          if (this.audioEl !== audio || !this.isPlaying) return;
+          if (Number.isFinite(audio.currentTime) && audio.currentTime >= 0) {
+            this.positionSec = audio.currentTime;
+          }
+          if (this.enforceWebAbLoopIfNeeded()) {
+            this.emitProgress();
+          }
+        };
         audio.onended = () => {
           if (this.audioEl !== audio) return;
+          if (this.abLoopActive && this.abLoopStartSec !== null) {
+            this.lastAbLoopSeekAtMs = Date.now();
+            this.positionSec = this.abLoopStartSec;
+            try {
+              audio.currentTime = this.abLoopStartSec;
+            } catch {
+              // Ignore
+            }
+            const loopPlay = audio.play();
+            if (loopPlay && typeof loopPlay.catch === "function") {
+              loopPlay.catch(() => {
+                fallbackToTtsIfCurrent();
+              });
+            }
+            this.emitProgress();
+            return;
+          }
           this.isPlaying = false;
           this.stopWebProgressTicker();
+          this.stopWebAbLoopGuard();
           this.emitProgress();
           this.emitComplete(this.articleId);
         };
@@ -585,6 +876,9 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
         this.isPlaying = true;
         this.emitProgress();
         this.startWebProgressTicker();
+        if (this.abLoopActive) {
+          this.startWebAbLoopGuard();
+        }
 
         const playPromise = audio.play();
         if (playPromise && typeof playPromise.catch === "function") {
@@ -623,6 +917,31 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
       this.cancelWebSpeech();
     }
     this.stopWebProgressTicker();
+    this.stopWebAbLoopGuard();
+    this.emitProgress();
+  }
+
+  async stop(): Promise<void> {
+    this.clearAbLoopInternal(false);
+    if (Capacitor.isNativePlatform()) {
+      if (typeof NativeAudioBridge.stop === "function") {
+        await NativeAudioBridge.stop();
+      } else {
+        await NativeAudioBridge.clearAbLoop?.();
+        await NativeAudioBridge.pause();
+      }
+      this.isPlaying = false;
+      return;
+    }
+    this.isPlaying = false;
+    this.stopWebProgressTicker();
+    this.stopWebAbLoopGuard();
+    this.cancelWebSpeech();
+    this.disposeAudioEl();
+    this.engine = "idle";
+    this.positionSec = 0;
+    this.paragraphId = "";
+    this.sentenceId = "";
     this.emitProgress();
   }
 
@@ -631,6 +950,32 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
       await NativeAudioBridge.resume();
       this.isPlaying = true;
       return;
+    }
+    if (
+      this.abLoopActive &&
+      this.abLoopStartSec !== null &&
+      this.abLoopEndSec !== null &&
+      this.abLoopEndSec > this.abLoopStartSec + AB_LOOP_EPSILON_SEC
+    ) {
+      if (
+        this.positionSec < this.abLoopStartSec ||
+        this.positionSec >= this.abLoopEndSec - AB_LOOP_EPSILON_SEC
+      ) {
+        this.positionSec = this.abLoopStartSec;
+        if (this.audioEl) {
+          try {
+            this.audioEl.currentTime = this.abLoopStartSec;
+          } catch {
+            // Ignore
+          }
+        } else if (this.engine === "tts" && this.ttsSegments.length > 0) {
+          this.ttsSegmentIndex = this.findSegmentIndexForPosition(
+            this.ttsSegments,
+            "",
+            this.abLoopStartSec
+          );
+        }
+      }
     }
     this.isPlaying = true;
     if (this.engine === "tts" && this.ttsSegments.length > 0) {
@@ -656,6 +1001,119 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
     }
     this.emitProgress();
     this.startWebProgressTicker();
+    if (this.abLoopActive) {
+      this.startWebAbLoopGuard();
+    }
+  }
+
+  setAbLoop(startSec: number, endSec: number): Promise<void>;
+  setAbLoop(options: { startSec: number; endSec: number }): Promise<void>;
+  async setAbLoop(
+    startOrOptions: number | { startSec: number; endSec: number },
+    maybeEndSec?: number
+  ): Promise<void> {
+    const rawStart =
+      typeof startOrOptions === "number"
+        ? startOrOptions
+        : startOrOptions?.startSec;
+    const rawEnd =
+      typeof startOrOptions === "number"
+        ? maybeEndSec
+        : startOrOptions?.endSec;
+
+    if (
+      typeof rawStart !== "number" ||
+      typeof rawEnd !== "number" ||
+      !Number.isFinite(rawStart) ||
+      !Number.isFinite(rawEnd)
+    ) {
+      throw new Error("startSec and endSec must be finite numbers");
+    }
+
+    const clampedStart = Number(Math.max(0, rawStart).toFixed(3));
+    const clampedEnd = Number(rawEnd.toFixed(3));
+    if (clampedEnd <= clampedStart + AB_LOOP_EPSILON_SEC) {
+      throw new Error("endSec must be greater than startSec by more than 0.05s");
+    }
+
+    this.abLoopActive = true;
+    this.abLoopStartSec = clampedStart;
+    this.abLoopEndSec = clampedEnd;
+    this.lastAbLoopSeekAtMs = 0;
+
+    if (Capacitor.isNativePlatform()) {
+      await NativeAudioBridge.setAbLoop?.({
+        startSec: clampedStart,
+        endSec: clampedEnd,
+      });
+      return;
+    }
+
+    const currentPos =
+      this.engine === "media" &&
+      this.audioEl &&
+      Number.isFinite(this.audioEl.currentTime)
+        ? this.audioEl.currentTime
+        : this.positionSec;
+    if (
+      currentPos < clampedStart ||
+      currentPos >= clampedEnd - AB_LOOP_EPSILON_SEC
+    ) {
+      this.positionSec = clampedStart;
+      if (this.engine === "media" && this.audioEl) {
+        try {
+          this.audioEl.currentTime = clampedStart;
+        } catch {
+          // Ignore unseekable media stub
+        }
+      } else if (this.engine === "tts" && this.ttsSegments.length > 0) {
+        const targetIdx = this.findSegmentIndexForPosition(
+          this.ttsSegments,
+          "",
+          clampedStart
+        );
+        this.ttsSegmentIndex = targetIdx;
+        const seg = this.ttsSegments[targetIdx];
+        this.paragraphId = seg.paragraphId || this.paragraphId;
+        this.sentenceId = seg.sentenceId ?? "";
+        if (this.isPlaying) {
+          this.cancelWebSpeech();
+          this.speakCurrentWebTtsSegment();
+        }
+      }
+    }
+    if (this.isPlaying && this.engine === "media") {
+      this.startWebAbLoopGuard();
+    }
+    this.emitProgress();
+  }
+
+  async clearAbLoop(): Promise<void> {
+    this.clearAbLoopInternal(false);
+    if (Capacitor.isNativePlatform()) {
+      await NativeAudioBridge.clearAbLoop?.();
+      return;
+    }
+    this.emitProgress();
+  }
+
+  private clearAbLoopInternal(emit: boolean): void {
+    this.abLoopActive = false;
+    this.abLoopStartSec = null;
+    this.abLoopEndSec = null;
+    this.lastAbLoopSeekAtMs = 0;
+    this.stopWebAbLoopGuard();
+    if (emit) {
+      this.emitProgress();
+    }
+  }
+
+  getAbLoopState(): AbLoopState {
+    return {
+      active: this.abLoopActive,
+      startSec: this.abLoopStartSec,
+      endSec: this.abLoopEndSec,
+    };
   }
 
   async seekTo(options: { positionSec: number }): Promise<void> {
@@ -1146,11 +1604,22 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
     }
   }
 
-  emitSimulatedDoubleTapFlag(partial?: Partial<DoubleTapFlagEvent>): void {
-    const evt: DoubleTapFlagEvent = {
+  emitSimulatedDoubleTapFlag(
+    partial?: Partial<ExtendedDoubleTapFlagEvent>
+  ): void {
+    const pos = partial?.currentPositionSec ?? this.positionSec;
+    const resolved = this.resolveActiveIds(pos);
+    const evt: ExtendedDoubleTapFlagEvent = {
       articleId: partial?.articleId ?? this.articleId,
-      paragraphId: partial?.paragraphId ?? this.paragraphId,
-      currentPositionSec: partial?.currentPositionSec ?? this.positionSec,
+      paragraphId:
+        partial?.paragraphId !== undefined
+          ? partial.paragraphId
+          : resolved.paragraphId,
+      sentenceId:
+        partial?.sentenceId !== undefined
+          ? partial.sentenceId
+          : resolved.sentenceId,
+      currentPositionSec: pos,
       timestampMs: partial?.timestampMs ?? Date.now(),
     };
     for (const cb of this.doubleTapListeners) {
@@ -1160,6 +1629,7 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
 
   resetForTesting(): void {
     this.stopWebProgressTicker();
+    this.stopWebAbLoopGuard();
     this.clearTtsWatchdog();
     this.cancelWebSpeech();
     if (this.memoAutoStopTimer !== null) {
@@ -1181,6 +1651,11 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
     this.isPlaying = false;
     this.playbackRate = 1.0;
     this.currentLang = "en";
+    this.sentenceCues = [];
+    this.abLoopActive = false;
+    this.abLoopStartSec = null;
+    this.abLoopEndSec = null;
+    this.lastAbLoopSeekAtMs = 0;
     this.ttsSegments = [];
     this.ttsSegmentIndex = 0;
     this.ttsSegmentStartedAtMs = 0;

@@ -62,13 +62,21 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
     @Volatile
     private var lastArticleId: String = ""
     @Volatile
-    private var lastParagraphId: String = "p1"
+    private var lastParagraphId: String = ""
+    @Volatile
+    private var lastSentenceId: String = ""
     @Volatile
     private var lastPositionSec: Double = 0.0
     @Volatile
     private var lastIsPlaying: Boolean = false
     @Volatile
     private var lastPlaybackRate: Float = 1.0f
+    @Volatile
+    private var lastAbLoopActive: Boolean = false
+    @Volatile
+    private var lastAbLoopStartSec: Double? = null
+    @Volatile
+    private var lastAbLoopEndSec: Double? = null
 
     override fun load() {
         super.load()
@@ -195,6 +203,31 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         return out
     }
 
+    private fun parseSentenceCues(rawArray: JSArray?): List<SentenceCueItem> {
+        if (rawArray == null) return emptyList()
+        val out = mutableListOf<SentenceCueItem>()
+        for (idx in 0 until rawArray.length()) {
+            val item = rawArray.optJSONObject(idx) ?: continue
+            val sid = item.optString("sid", "").ifBlank { item.optString("sentenceId", "") }.trim()
+            val pid = item.optString("pid", "").ifBlank { item.optString("paragraphId", "") }.trim()
+            if (sid.isEmpty() && pid.isEmpty()) continue
+            val rawStart = item.optDouble("startSec", Double.NaN)
+            val rawEnd = item.optDouble("endSec", Double.NaN)
+            if (!rawStart.isFinite()) continue
+            val startSec = max(0.0, rawStart)
+            val endSec = if (rawEnd.isFinite() && rawEnd > startSec) rawEnd else startSec + 0.5
+            out.add(
+                SentenceCueItem(
+                    sid = sid,
+                    pid = pid,
+                    startSec = startSec,
+                    endSec = endSec,
+                )
+            )
+        }
+        return out.sortedBy { it.startSec }
+    }
+
     @PluginMethod
     fun loadAndPlay(call: PluginCall) {
         val articleId = call.getString("articleId") ?: ""
@@ -205,14 +238,22 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         val lang = call.getString("lang") ?: "en"
         val rate = CommuteMediaService.clampPlaybackRate((call.getDouble("playbackRate") ?: lastPlaybackRate.toDouble()).toFloat())
         val ttsSegments = parseTtsSegments(call.getArray("ttsSegments"), lang)
+        val sentenceCues = parseSentenceCues(call.getArray("sentenceCues"))
 
         if (articleId.isBlank()) {
             call.reject("articleId is required")
             return
         }
 
+        if (lastArticleId.isNotBlank() && lastArticleId != articleId) {
+            lastAbLoopActive = false
+            lastAbLoopStartSec = null
+            lastAbLoopEndSec = null
+        }
+
         lastArticleId = articleId
-        lastParagraphId = paragraphId
+        lastParagraphId = if (sentenceCues.isEmpty()) "" else paragraphId
+        lastSentenceId = ""
         lastPositionSec = max(0.0, startSec)
         lastIsPlaying = true
         lastPlaybackRate = rate
@@ -230,6 +271,7 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
                     lang = lang,
                     playbackRate = rate,
                     segments = ttsSegments,
+                    cues = sentenceCues,
                 )
             } else if (controller != null) {
                 val resolvedUri = CommuteMediaService.resolveMediaUri(context, articleId, filePath)
@@ -251,6 +293,49 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
             }
             call.resolve()
         }
+    }
+
+    @PluginMethod
+    fun stop(call: PluginCall) {
+        lastIsPlaying = false
+        lastAbLoopActive = false
+        lastAbLoopStartSec = null
+        lastAbLoopEndSec = null
+        lastParagraphId = ""
+        lastSentenceId = ""
+        CommuteMediaService.currentInstance()?.stopPlayback()
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun setAbLoop(call: PluginCall) {
+        val rawStart = call.getDouble("startSec")
+        val rawEnd = call.getDouble("endSec")
+        if (rawStart == null || rawEnd == null || !rawStart.isFinite() || !rawEnd.isFinite()) {
+            call.reject("startSec and endSec must be finite numbers")
+            return
+        }
+        val startSec = max(0.0, rawStart)
+        if (rawEnd <= startSec + 0.05) {
+            call.reject("endSec must be greater than startSec by more than 0.05s")
+            return
+        }
+        lastAbLoopActive = true
+        lastAbLoopStartSec = startSec
+        lastAbLoopEndSec = rawEnd
+        ensureServiceAndController { service, _ ->
+            service?.setAbLoop(startSec, rawEnd)
+            call.resolve()
+        }
+    }
+
+    @PluginMethod
+    fun clearAbLoop(call: PluginCall) {
+        lastAbLoopActive = false
+        lastAbLoopStartSec = null
+        lastAbLoopEndSec = null
+        CommuteMediaService.currentInstance()?.clearAbLoop()
+        call.resolve()
     }
 
     @PluginMethod
@@ -384,9 +469,21 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         val snapshot = CommuteMediaService.currentInstance()?.getPlaybackSnapshot()
         val positionSec = snapshot?.positionSec ?: lastPositionSec
         val isPlaying = snapshot?.isPlaying ?: lastIsPlaying
+        val paragraphId = snapshot?.paragraphId ?: lastParagraphId
+        val sentenceId = snapshot?.sentenceId ?: lastSentenceId
+        val abLoopActive = snapshot?.abLoopActive ?: lastAbLoopActive
+        val abLoopStartSec = snapshot?.abLoopStartSec ?: lastAbLoopStartSec
+        val abLoopEndSec = snapshot?.abLoopEndSec ?: lastAbLoopEndSec
         val result = JSObject()
             .put("positionSec", positionSec)
             .put("isPlaying", isPlaying)
+            .put("paragraphId", paragraphId)
+            .put("sentenceId", sentenceId)
+            .put("abLoopActive", abLoopActive)
+        if (abLoopActive && abLoopStartSec != null && abLoopEndSec != null) {
+            result.put("abLoopStartSec", abLoopStartSec)
+            result.put("abLoopEndSec", abLoopEndSec)
+        }
         call.resolve(result)
     }
 
@@ -644,10 +741,12 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         paragraphId: String,
         currentPositionSec: Double,
         timestampMs: Long,
+        sentenceId: String,
     ) {
         val payload = JSObject()
             .put("articleId", articleId)
             .put("paragraphId", paragraphId)
+            .put("sentenceId", sentenceId)
             .put("currentPositionSec", currentPositionSec)
             .put("timestampMs", timestampMs)
         notifyListeners("onDoubleTapFlag", payload)
@@ -660,23 +759,29 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         paragraphId: String,
         sentenceId: String,
         engine: String,
+        abLoopActive: Boolean,
+        abLoopStartSec: Double?,
+        abLoopEndSec: Double?,
     ) {
         lastArticleId = articleId
-        if (paragraphId.isNotBlank()) {
-            lastParagraphId = paragraphId
-        }
+        lastParagraphId = paragraphId
+        lastSentenceId = sentenceId
         lastPositionSec = positionSec
         lastIsPlaying = isPlaying
+        lastAbLoopActive = abLoopActive
+        lastAbLoopStartSec = abLoopStartSec
+        lastAbLoopEndSec = abLoopEndSec
         val payload = JSObject()
             .put("articleId", articleId)
             .put("positionSec", positionSec)
             .put("isPlaying", isPlaying)
             .put("engine", engine)
-        if (paragraphId.isNotBlank()) {
-            payload.put("paragraphId", paragraphId)
-        }
-        if (sentenceId.isNotBlank()) {
-            payload.put("sentenceId", sentenceId)
+            .put("paragraphId", paragraphId)
+            .put("sentenceId", sentenceId)
+            .put("abLoopActive", abLoopActive)
+        if (abLoopActive && abLoopStartSec != null && abLoopEndSec != null) {
+            payload.put("abLoopStartSec", abLoopStartSec)
+            payload.put("abLoopEndSec", abLoopEndSec)
         }
         notifyListeners("onPlaybackProgress", payload)
     }
