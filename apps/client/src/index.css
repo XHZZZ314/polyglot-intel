@@ -1,105 +1,187 @@
 @import "tailwindcss";
 
+/* ==========================================================================
+   Book-Editorial Design System (v3.0)
+   3 Tactile Themes: Warm Paper (default) | Pure Ink | Obsidian Night
+   4 WCAG AA+/AAA Semantic Families:
+     --sem-lang-*     (Indigo — interactive & linguistic cues)
+     --sem-learn-*    (Ochre — active vocabulary & blocker attention)
+     --sem-master-*   (Sage — mastered, synced & verified states)
+     --sem-friction-* (Terracotta — friction, lapses & alerts)
+   ========================================================================== */
+
 :root,
+[data-theme="paper"],
 [data-theme="light"] {
   color-scheme: light;
 
   /* Surfaces — Warm Paper Editorial Palette */
-  --bg-canvas: #FAF8F5;
-  --bg-surface: #FFFFFF;
-  --bg-subtle: #F3F0EA;
-  --bg-muted: #EAE5DC;
-  --bg-overlay: rgba(28, 25, 23, 0.36);
+  --bg-canvas: #F7F4EE;
+  --bg-surface: #FBF9F5;
+  --bg-subtle: #EFEAE0;
+  --bg-muted: #E5DED1;
+  --bg-overlay: rgba(31, 29, 26, 0.42);
 
-  /* Ink — Warm Charcoal (never pure #000) */
-  --text-primary: #1C1917;
-  --text-secondary: #57534E;
-  --text-tertiary: #78716C;
-  --text-inverse: #FAF8F5;
+  /* Ink — Warm Obsidian Charcoal (14.6:1 AAA on #F7F4EE) */
+  --text-primary: #1F1D1A;
+  --text-secondary: #565047;
+  --text-tertiary: #766F64;
+  --text-inverse: #F7F4EE;
 
-  /* Hairline Borders */
-  --border-subtle: #E7E2D9;
-  --border-strong: #D6CFC4;
+  /* Hairline Paper Borders */
+  --border-subtle: #E3DDD1;
+  --border-strong: #CEC5B6;
 
-  /* Editorial Accent & Semantic Tokens */
-  --accent: #2563EB;
-  --accent-hover: #1D4ED8;
-  --accent-solid: #2563EB;
-  --accent-solid-hover: #1D4ED8;
-  --accent-soft: #EFF6FF;
-  --accent-border: #BFDBFE;
+  /* 4 Semantic Families (WCAG AA+/AAA) */
+  --sem-lang-ink: #24478F;
+  --sem-lang-solid: #284E9E;
+  --sem-lang-solid-hover: #1E3D7D;
+  --sem-lang-soft: #EBF0FA;
+  --sem-lang-border: #C3D2EE;
 
-  --highlight-bg: #FEF3C7;
-  --highlight-ink: #B45309;
-  --highlight-border: #FDE68A;
+  --sem-learn-ink: #8C4A08;
+  --sem-learn-bg: #FBF1DC;
+  --sem-learn-border: #E9CF98;
 
-  --success: #15803D;
-  --success-soft: #F0FDF4;
-  --success-border: #BBF7D0;
+  --sem-master-ink: #1D6344;
+  --sem-master-soft: #EAF5EF;
+  --sem-master-border: #B9DEC8;
 
-  --danger: #BE123C;
-  --danger-soft: #FFF1F2;
-  --danger-border: #FECDD3;
+  --sem-friction-ink: #A62B38;
+  --sem-friction-soft: #FBECEF;
+  --sem-friction-border: #EDC0C7;
+
+  /* Legacy Semantic Aliases (100% compatible across all components) */
+  --accent: var(--sem-lang-ink);
+  --accent-hover: var(--sem-lang-solid-hover);
+  --accent-solid: var(--sem-lang-solid);
+  --accent-solid-hover: var(--sem-lang-solid-hover);
+  --accent-soft: var(--sem-lang-soft);
+  --accent-border: var(--sem-lang-border);
+
+  --highlight-bg: var(--sem-learn-bg);
+  --highlight-ink: var(--sem-learn-ink);
+  --highlight-border: var(--sem-learn-border);
+
+  --success: var(--sem-master-ink);
+  --success-soft: var(--sem-master-soft);
+  --success-border: var(--sem-master-border);
+
+  --danger: var(--sem-friction-ink);
+  --danger-soft: var(--sem-friction-soft);
+  --danger-border: var(--sem-friction-border);
 
   /* Soft Paper Shadows */
-  --shadow-xs: 0 1px 2px rgba(28, 25, 23, 0.04);
-  --shadow-sm: 0 2px 8px rgba(28, 25, 23, 0.06);
-  --shadow-md: 0 8px 24px rgba(28, 25, 23, 0.09);
-  --shadow-sheet: 0 -4px 24px rgba(28, 25, 23, 0.10);
+  --shadow-xs: 0 1px 2px rgba(31, 29, 26, 0.04);
+  --shadow-sm: 0 2px 8px rgba(31, 29, 26, 0.06);
+  --shadow-md: 0 10px 28px rgba(31, 29, 26, 0.11);
+  --shadow-sheet: 0 -4px 24px rgba(31, 29, 26, 0.12);
 
-  /* Typography System */
-  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
-  --font-serif: "Charter", "Georgia", "Iowan Old Style", "Source Han Serif SC", "Noto Serif SC", "Songti SC", "Hiragino Mincho ProN", serif;
+  /* Multi-Script Typography Stacks */
+  --font-sans-latin: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-serif-latin: "Newsreader", "Charter", "Iowan Old Style", "Georgia", "Times New Roman", serif;
+  --font-sans-ja: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", "Noto Sans JP", "Source Han Sans JP", sans-serif;
+  --font-serif-ja: "Hiragino Mincho ProN", "Yu Mincho", "YuMincho", "Noto Serif JP", "Source Han Serif JP", serif;
+  --font-sans-zh: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  --font-serif-zh: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STSong", serif;
+
+  --font-sans: var(--font-sans-latin), var(--font-sans-zh);
+  --font-serif: var(--font-serif-latin), var(--font-serif-zh);
   --font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", Menlo, Consolas, monospace;
 
   /* Reading Comfort Defaults (controlled via src/lib/theme.ts) */
   --reader-font-size: 17px;
-  --reader-line-height: 1.8;
-  --reader-max-width: 680px;
-  --reader-font-family: var(--font-sans);
+  --reader-line-height: 1.82;
+  --reader-max-width: 65ch;
+  --reader-font-family: var(--font-serif);
 }
 
+[data-theme="ink"] {
+  color-scheme: light;
+
+  /* Surfaces — Pure Ink Print Palette */
+  --bg-canvas: #FFFFFF;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F4F4F5;
+  --bg-muted: #E4E4E7;
+  --bg-overlay: rgba(23, 23, 23, 0.42);
+
+  /* Ink — Crisp Print Charcoal */
+  --text-primary: #171717;
+  --text-secondary: #52525B;
+  --text-tertiary: #71717A;
+  --text-inverse: #FFFFFF;
+
+  --border-subtle: #E4E4E7;
+  --border-strong: #D4D4D8;
+
+  /* 4 Semantic Families (Crisp Print) */
+  --sem-lang-ink: #1D4ED8;
+  --sem-lang-solid: #1D4ED8;
+  --sem-lang-solid-hover: #1E40AF;
+  --sem-lang-soft: #EFF6FF;
+  --sem-lang-border: #BFDBFE;
+
+  --sem-learn-ink: #92400E;
+  --sem-learn-bg: #FEF3C7;
+  --sem-learn-border: #FDE68A;
+
+  --sem-master-ink: #15803D;
+  --sem-master-soft: #F0FDF4;
+  --sem-master-border: #BBF7D0;
+
+  --sem-friction-ink: #B91C1C;
+  --sem-friction-soft: #FEF2F2;
+  --sem-friction-border: #FECACA;
+
+  --shadow-xs: 0 1px 2px rgba(23, 23, 23, 0.04);
+  --shadow-sm: 0 2px 8px rgba(23, 23, 23, 0.06);
+  --shadow-md: 0 10px 28px rgba(23, 23, 23, 0.10);
+  --shadow-sheet: 0 -4px 24px rgba(23, 23, 23, 0.10);
+}
+
+[data-theme="night"],
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* Calm Dark Paper (Apple Books / WeRead Night) */
-  --bg-canvas: #16171A;
-  --bg-surface: #1F2024;
-  --bg-subtle: #282A30;
-  --bg-muted: #32353D;
-  --bg-overlay: rgba(0, 0, 0, 0.58);
+  /* Calm Obsidian Night (zero OLED halation, warm paper ink) */
+  --bg-canvas: #121316;
+  --bg-surface: #1A1C21;
+  --bg-subtle: #23262D;
+  --bg-muted: #2D313A;
+  --bg-overlay: rgba(0, 0, 0, 0.64);
 
-  --text-primary: #EAE7E1;
-  --text-secondary: #A8A39B;
-  --text-tertiary: #7C7871;
-  --text-inverse: #16171A;
+  --text-primary: #E6E2D8;
+  --text-secondary: #A7A196;
+  --text-tertiary: #7F7A70;
+  --text-inverse: #121316;
 
-  --border-subtle: #2D2F36;
-  --border-strong: #3E414B;
+  --border-subtle: #2B2E37;
+  --border-strong: #3C404C;
 
-  --accent: #60A5FA;
-  --accent-hover: #93C5FD;
-  --accent-solid: #2563EB;
-  --accent-solid-hover: #1D4ED8;
-  --accent-soft: rgba(96, 165, 250, 0.14);
-  --accent-border: rgba(96, 165, 250, 0.30);
+  /* 4 Semantic Families (Night WCAG AA+) */
+  --sem-lang-ink: #8AB4F8;
+  --sem-lang-solid: #2E59B3;
+  --sem-lang-solid-hover: #254894;
+  --sem-lang-soft: rgba(138, 180, 248, 0.14);
+  --sem-lang-border: rgba(138, 180, 248, 0.30);
 
-  --highlight-bg: rgba(245, 158, 11, 0.16);
-  --highlight-ink: #FBBF24;
-  --highlight-border: rgba(245, 158, 11, 0.32);
+  --sem-learn-ink: #F0B95C;
+  --sem-learn-bg: rgba(240, 185, 92, 0.15);
+  --sem-learn-border: rgba(240, 185, 92, 0.32);
 
-  --success: #4ADE80;
-  --success-soft: rgba(74, 222, 128, 0.12);
-  --success-border: rgba(74, 222, 128, 0.28);
+  --sem-master-ink: #6EE0A8;
+  --sem-master-soft: rgba(110, 224, 168, 0.13);
+  --sem-master-border: rgba(110, 224, 168, 0.28);
 
-  --danger: #FB7185;
-  --danger-soft: rgba(251, 113, 133, 0.12);
-  --danger-border: rgba(251, 113, 133, 0.28);
+  --sem-friction-ink: #F28B96;
+  --sem-friction-soft: rgba(242, 139, 150, 0.13);
+  --sem-friction-border: rgba(242, 139, 150, 0.28);
 
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.22);
-  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.30);
-  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
-  --shadow-sheet: 0 -4px 24px rgba(0, 0, 0, 0.48);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.36);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --shadow-sheet: 0 -6px 28px rgba(0, 0, 0, 0.54);
 }
 
 @layer base {
@@ -153,21 +235,79 @@
   box-shadow: var(--shadow-xs);
 }
 
-/* Safe fallback alias so no legacy component bleeds dark terminal navy */
 .terminal-panel {
   background-color: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-xs);
 }
 
-/* Editorial Reading Typography */
+/* Editorial Reading Typography & Multi-Script Isolation */
 .editorial-prose {
-  font-family: var(--reader-font-family, var(--font-sans));
+  font-family: var(--reader-font-family, var(--font-serif));
   font-size: var(--reader-font-size, 17px);
-  line-height: var(--reader-line-height, 1.8);
-  max-width: var(--reader-max-width, 680px);
+  line-height: var(--reader-line-height, 1.82);
+  max-width: var(--reader-max-width, 65ch);
   color: var(--text-primary);
   letter-spacing: 0.005em;
+  hanging-punctuation: first allow-end last;
+}
+
+.editorial-prose:lang(en),
+[lang="en"] .editorial-prose {
+  font-kerning: normal;
+  hyphens: none;
+}
+
+/* German compound-word hyphenation eliminates ragged mobile lines */
+.editorial-prose:lang(de),
+[lang="de"] .editorial-prose,
+article:lang(de) {
+  hyphens: auto;
+  -webkit-hyphens: auto;
+  hyphenate-limit-chars: 8 3 3;
+  overflow-wrap: break-word;
+}
+
+/* Japanese script isolation: JP fonts strictly precede ZH fonts; ruby-safe line height 2.28 */
+.editorial-prose:lang(ja),
+[lang="ja"] .editorial-prose,
+article:lang(ja) {
+  font-family: var(--font-serif-ja), var(--font-serif-zh);
+  font-feature-settings: "palt" 1;
+  line-height: 2.28;
+  line-break: strict;
+  word-break: normal;
+}
+
+[data-reader-font="sans"] .editorial-prose:lang(ja),
+[data-reader-font="sans"] [lang="ja"] .editorial-prose,
+[data-reader-font="sans"] article:lang(ja) {
+  font-family: var(--font-sans-ja), var(--font-sans-zh);
+}
+
+.editorial-prose :lang(zh-Hans),
+.editorial-prose :lang(zh) {
+  font-family: var(--font-sans-zh);
+  font-size: 0.9em;
+}
+
+/* Inline Japanese Furigana (<ruby>/<rt>) — never copies into clipboard, never collides */
+ruby {
+  ruby-position: over;
+  ruby-align: center;
+}
+
+rt {
+  font-size: 0.56em;
+  font-weight: 400;
+  line-height: 1;
+  color: var(--text-tertiary);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+[data-furigana-mode="hide"] rt {
+  display: none;
 }
 
 .reader-font-sans {
@@ -178,14 +318,14 @@
   font-family: var(--font-serif);
 }
 
-/* LingQ-style Subtle Word-Tier Markings (never break prose rhythm) */
+/* Subtle 5-Zone Word Markings (95% pure ink restraint; zero neon rainbow) */
 .word-tier-0 {
   text-decoration-line: underline;
   text-decoration-style: dotted;
-  text-decoration-color: var(--highlight-ink);
-  text-decoration-thickness: 2px;
+  text-decoration-color: var(--sem-learn-ink);
+  text-decoration-thickness: 1.75px;
   text-underline-offset: 4px;
-  background-color: color-mix(in srgb, var(--highlight-bg) 58%, transparent);
+  background-color: color-mix(in srgb, var(--sem-learn-bg) 52%, transparent);
   border-radius: 3px;
   padding: 0 2px;
   cursor: pointer;
@@ -193,13 +333,13 @@
 }
 
 .word-tier-0:hover {
-  background-color: var(--highlight-bg);
+  background-color: var(--sem-learn-bg);
 }
 
 .word-tier-1 {
   text-decoration-line: underline;
   text-decoration-style: solid;
-  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-decoration-color: color-mix(in srgb, var(--sem-lang-ink) 52%, transparent);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 4px;
   border-radius: 3px;
@@ -208,7 +348,7 @@
 }
 
 .word-tier-1:hover {
-  background-color: var(--accent-soft);
+  background-color: var(--sem-lang-soft);
 }
 
 .word-tier-2 {
@@ -225,33 +365,28 @@
   cursor: pointer;
 }
 
-/* Calm Click-to-Reveal Translation Veil */
+/* Opaque Warm Paper Translation Veil (replaces GPU-heavy blur(5px) & prevents glyph leakage) */
 .translation-veil,
 .glass-comparison-blur {
-  filter: blur(5px);
-  opacity: 0.58;
-  transition: filter 0.2s ease, opacity 0.2s ease;
+  background-color: var(--bg-subtle);
+  color: transparent;
+  border-radius: 0.5rem;
+  border: 1px dashed var(--border-strong);
+  user-select: none;
+  -webkit-user-select: none;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
 }
 
-.translation-veil:hover,
 .translation-veil[data-revealed="true"],
-.glass-comparison-blur:hover,
 .glass-comparison-blur[data-revealed="true"] {
-  filter: blur(0px);
-  opacity: 1;
+  background-color: transparent;
+  color: var(--text-secondary);
+  border-color: transparent;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
-/* Dark-Mode Filled Accent Contrast Guard (WCAG AA >= 5.17:1 for white on #2563EB) */
-[data-theme="dark"] .bg-\[var\(--accent\)\].text-white {
-  background-color: var(--accent-solid);
-}
-
-[data-theme="dark"] .bg-\[var\(--accent\)\].text-white:hover,
-[data-theme="dark"] .hover\:bg-\[var\(--accent\)\].hover\:text-white:hover {
-  background-color: var(--accent-solid-hover);
-}
-
-/* Mobile Safe-Area Utilities (Capacitor iOS/Android) */
+/* Mobile Safe-Area Utilities (Capacitor iOS/Android notch & gesture bar) */
 .safe-top {
   padding-top: env(safe-area-inset-top);
 }

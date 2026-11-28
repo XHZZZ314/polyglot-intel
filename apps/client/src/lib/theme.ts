@@ -1,22 +1,32 @@
 import { useCallback, useEffect, useState } from "react";
 
-export type ReadingTheme = "light" | "dark";
+export type ReadingTheme = "paper" | "ink" | "night";
+export type LegacyReadingTheme = ReadingTheme | "light" | "dark";
 export type ReaderFontSize = "sm" | "md" | "lg";
 export type ReaderFontFamily = "sans" | "serif";
+export type ReaderMeasure = "narrow" | "standard" | "wide";
+export type FuriganaMode = "auto" | "show" | "hide";
+export type ReadingLens = "calm" | "vocab" | "veil" | "xray";
 
 export interface ReadingPrefs {
   theme: ReadingTheme;
   fontSize: ReaderFontSize;
   fontFamily: ReaderFontFamily;
+  measure: ReaderMeasure;
+  furiganaMode: FuriganaMode;
+  readingLens: ReadingLens;
 }
 
 const PREFS_STORAGE_KEY = "app-reading-prefs";
 const THEME_STORAGE_KEY = "app-reading-theme";
 
 const DEFAULT_PREFS: ReadingPrefs = {
-  theme: "light",
+  theme: "paper",
   fontSize: "md",
-  fontFamily: "sans",
+  fontFamily: "serif",
+  measure: "standard",
+  furiganaMode: "auto",
+  readingLens: "vocab",
 };
 
 const FONT_SIZE_PX: Record<ReaderFontSize, string> = {
@@ -27,14 +37,23 @@ const FONT_SIZE_PX: Record<ReaderFontSize, string> = {
 
 const LINE_HEIGHT_BY_SIZE: Record<ReaderFontSize, string> = {
   sm: "1.75",
-  md: "1.8",
-  lg: "1.85",
+  md: "1.82",
+  lg: "1.88",
+};
+
+const MEASURE_CH: Record<ReaderMeasure, string> = {
+  narrow: "58ch",
+  standard: "65ch",
+  wide: "74ch",
 };
 
 const listeners = new Set<(prefs: ReadingPrefs) => void>();
 
-function isValidTheme(v: unknown): v is ReadingTheme {
-  return v === "light" || v === "dark";
+export function normalizeTheme(v: unknown): ReadingTheme {
+  if (v === "paper" || v === "light") return "paper";
+  if (v === "ink") return "ink";
+  if (v === "night" || v === "dark") return "night";
+  return DEFAULT_PREFS.theme;
 }
 
 function isValidFontSize(v: unknown): v is ReaderFontSize {
@@ -45,13 +64,36 @@ function isValidFontFamily(v: unknown): v is ReaderFontFamily {
   return v === "sans" || v === "serif";
 }
 
-function sanitizePrefs(raw: Partial<ReadingPrefs> | null | undefined): ReadingPrefs {
+function isValidMeasure(v: unknown): v is ReaderMeasure {
+  return v === "narrow" || v === "standard" || v === "wide";
+}
+
+function isValidFuriganaMode(v: unknown): v is FuriganaMode {
+  return v === "auto" || v === "show" || v === "hide";
+}
+
+function isValidReadingLens(v: unknown): v is ReadingLens {
+  return v === "calm" || v === "vocab" || v === "veil" || v === "xray";
+}
+
+function sanitizePrefs(
+  raw: Partial<Record<keyof ReadingPrefs, unknown>> | null | undefined
+): ReadingPrefs {
   return {
-    theme: isValidTheme(raw?.theme) ? raw.theme : DEFAULT_PREFS.theme,
-    fontSize: isValidFontSize(raw?.fontSize) ? raw.fontSize : DEFAULT_PREFS.fontSize,
+    theme: normalizeTheme(raw?.theme),
+    fontSize: isValidFontSize(raw?.fontSize)
+      ? raw.fontSize
+      : DEFAULT_PREFS.fontSize,
     fontFamily: isValidFontFamily(raw?.fontFamily)
       ? raw.fontFamily
       : DEFAULT_PREFS.fontFamily,
+    measure: isValidMeasure(raw?.measure) ? raw.measure : DEFAULT_PREFS.measure,
+    furiganaMode: isValidFuriganaMode(raw?.furiganaMode)
+      ? raw.furiganaMode
+      : DEFAULT_PREFS.furiganaMode,
+    readingLens: isValidReadingLens(raw?.readingLens)
+      ? raw.readingLens
+      : DEFAULT_PREFS.readingLens,
   };
 }
 
@@ -63,13 +105,15 @@ export function loadReadingPrefs(): ReadingPrefs {
   try {
     const rawJson = window.localStorage.getItem(PREFS_STORAGE_KEY);
     if (rawJson) {
-      const parsed = JSON.parse(rawJson) as Partial<ReadingPrefs>;
+      const parsed = JSON.parse(rawJson) as Partial<
+        Record<keyof ReadingPrefs, unknown>
+      >;
       return sanitizePrefs(parsed);
     }
 
     const legacyTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (isValidTheme(legacyTheme)) {
-      return { ...DEFAULT_PREFS, theme: legacyTheme };
+    if (legacyTheme) {
+      return { ...DEFAULT_PREFS, theme: normalizeTheme(legacyTheme) };
     }
   } catch {
     // Ignore storage read restrictions (e.g. private mode / jsdom edge cases)
@@ -87,13 +131,17 @@ export function applyReadingPrefs(prefs: ReadingPrefs): void {
   root.dataset.theme = clean.theme;
   root.dataset.readerSize = clean.fontSize;
   root.dataset.readerFont = clean.fontFamily;
-  root.classList.toggle("dark", clean.theme === "dark");
+  root.dataset.readerMeasure = clean.measure;
+  root.dataset.furiganaMode = clean.furiganaMode;
+  root.dataset.readingLens = clean.readingLens;
+  root.classList.toggle("dark", clean.theme === "night");
 
   root.style.setProperty("--reader-font-size", FONT_SIZE_PX[clean.fontSize]);
   root.style.setProperty(
     "--reader-line-height",
     LINE_HEIGHT_BY_SIZE[clean.fontSize]
   );
+  root.style.setProperty("--reader-max-width", MEASURE_CH[clean.measure]);
   root.style.setProperty(
     "--reader-font-family",
     clean.fontFamily === "serif" ? "var(--font-serif)" : "var(--font-sans)"
@@ -161,8 +209,8 @@ export function useReadingPrefs() {
   );
 
   const setTheme = useCallback(
-    (theme: ReadingTheme) => {
-      updatePrefs((curr) => ({ ...curr, theme }));
+    (theme: LegacyReadingTheme) => {
+      updatePrefs((curr) => ({ ...curr, theme: normalizeTheme(theme) }));
     },
     [updatePrefs]
   );
@@ -170,7 +218,7 @@ export function useReadingPrefs() {
   const toggleTheme = useCallback(() => {
     updatePrefs((curr) => ({
       ...curr,
-      theme: curr.theme === "light" ? "dark" : "light",
+      theme: curr.theme === "night" ? "paper" : "night",
     }));
   }, [updatePrefs]);
 
@@ -188,11 +236,35 @@ export function useReadingPrefs() {
     [updatePrefs]
   );
 
+  const setMeasure = useCallback(
+    (measure: ReaderMeasure) => {
+      updatePrefs((curr) => ({ ...curr, measure }));
+    },
+    [updatePrefs]
+  );
+
+  const setFuriganaMode = useCallback(
+    (furiganaMode: FuriganaMode) => {
+      updatePrefs((curr) => ({ ...curr, furiganaMode }));
+    },
+    [updatePrefs]
+  );
+
+  const setReadingLens = useCallback(
+    (readingLens: ReadingLens) => {
+      updatePrefs((curr) => ({ ...curr, readingLens }));
+    },
+    [updatePrefs]
+  );
+
   return {
     prefs,
     setTheme,
     toggleTheme,
     setFontSize,
     setFontFamily,
+    setMeasure,
+    setFuriganaMode,
+    setReadingLens,
   };
 }

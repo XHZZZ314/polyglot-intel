@@ -972,18 +972,19 @@ export function WorkbenchView({
                     <div className="text-xs font-medium text-[var(--text-secondary)]">
                       主题
                     </div>
-                    <div className="grid grid-cols-2 gap-1.5">
+                    <div className="grid grid-cols-3 gap-1.5">
                       {(
                         [
-                          { id: "light", label: "纸感浅色" },
-                          { id: "dark", label: "护眼深色" },
+                          { id: "paper", label: "宣纸" },
+                          { id: "ink", label: "纯白" },
+                          { id: "night", label: "暗夜" },
                         ] as Array<{ id: ReadingTheme; label: string }>
                       ).map((opt) => (
                         <button
                           key={opt.id}
                           type="button"
                           onClick={() => setTheme(opt.id)}
-                          className={`py-1.5 px-2.5 rounded-lg text-xs font-medium border transition-colors ${
+                          className={`py-1.5 px-2 rounded-lg text-xs font-medium border transition-colors ${
                             prefs.theme === opt.id
                               ? "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]"
                               : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-transparent hover:text-[var(--text-primary)]"

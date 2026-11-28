@@ -1,0 +1,916 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  CloudOff,
+  Cpu,
+  Laptop,
+  Radio,
+  RefreshCw,
+  Server,
+  Sparkles,
+  Type,
+  UploadCloud,
+  X,
+} from "lucide-react";
+import {
+  testWorkerConnection,
+  useAppSettings,
+  type AiProviderKind,
+  type WorkerConnectionTestResult,
+} from "@/lib/appSettings";
+import { isSupabaseConfigured } from "@/lib/supabase";
+import {
+  useReadingPrefs,
+  type FuriganaMode,
+  type ReaderFontFamily,
+  type ReaderFontSize,
+  type ReaderMeasure,
+  type ReadingTheme,
+} from "@/lib/theme";
+import { useAppStore, type ViewModeOverride } from "@/store/useAppStore";
+
+export interface SettingsConsoleProps {
+  open: boolean;
+  onClose: () => void;
+  effectiveMode: "mobile" | "desktop";
+}
+
+const VIEW_MODES: Array<{ id: ViewModeOverride; label: string }> = [
+  { id: "auto", label: "自动" },
+  { id: "mobile", label: "移动" },
+  { id: "desktop", label: "桌面" },
+];
+
+const THEME_OPTIONS: Array<{
+  id: ReadingTheme;
+  label: string;
+  swatch: string;
+  ring: string;
+}> = [
+  { id: "paper", label: "宣纸", swatch: "#F7F4EE", ring: "#CEC5B6" },
+  { id: "ink", label: "纯白", swatch: "#FFFFFF", ring: "#D4D4D8" },
+  { id: "night", label: "暗夜", swatch: "#121316", ring: "#3C404C" },
+];
+
+const FONT_SIZE_OPTIONS: Array<{ id: ReaderFontSize; label: string }> = [
+  { id: "sm", label: "小" },
+  { id: "md", label: "中" },
+  { id: "lg", label: "大" },
+];
+
+const FONT_FAMILY_OPTIONS: Array<{ id: ReaderFontFamily; label: string }> = [
+  { id: "serif", label: "衬线体" },
+  { id: "sans", label: "无衬线" },
+];
+
+const MEASURE_OPTIONS: Array<{ id: ReaderMeasure; label: string }> = [
+  { id: "narrow", label: "窄栏" },
+  { id: "standard", label: "标准 65ch" },
+  { id: "wide", label: "宽栏" },
+];
+
+const FURIGANA_OPTIONS: Array<{ id: FuriganaMode; label: string }> = [
+  { id: "auto", label: "智能" },
+  { id: "show", label: "常显" },
+  { id: "hide", label: "隐藏" },
+];
+
+const MODEL_ROUTE_SLOTS: Array<{
+  slot: string;
+  label: string;
+  defaultModel: string;
+  note: string;
+}> = [
+  {
+    slot: "fast",
+    label: "速查 / 实时翻译",
+    defaultModel: "gemini-3.5-flash",
+    note: "15s 超时 · 自由切换",
+  },
+  {
+    slot: "batch",
+    label: "每日筛选 / 导读",
+    defaultModel: "gemini-3.5-flash",
+    note: "60s 超时 · 自由切换",
+  },
+  {
+    slot: "deep",
+    label: "深度精析 / 图表视觉",
+    defaultModel: "gemini-4-hydrogen",
+    note: "60-120s · 自由切换",
+  },
+  {
+    slot: "tts",
+    label: "三语朗读 / 点火音频",
+    defaultModel: "gemini-3.8-flash-tts",
+    note: "整篇音色一致",
+  },
+  {
+    slot: "transcribe",
+    label: "10秒语音转写",
+    defaultModel: "gemini-3.5-transcribe",
+    note: "自动回传解析",
+  },
+];
+
+export function SettingsConsole({
+  open,
+  onClose,
+  effectiveMode,
+}: SettingsConsoleProps) {
+  const viewModeOverride = useAppStore((s) => s.viewModeOverride);
+  const setViewModeOverride = useAppStore((s) => s.setViewModeOverride);
+  const isOfflineSimulated = useAppStore((s) => s.isOfflineSimulated);
+  const setOfflineSimulated = useAppStore((s) => s.setOfflineSimulated);
+  const pendingOutboxCount = useAppStore((s) => s.pendingOutboxCount);
+  const flushOutbox = useAppStore((s) => s.flushOutbox);
+  const storageTelemetry = useAppStore((s) => s.storageTelemetry);
+  const syncOfflineMagazine = useAppStore((s) => s.syncOfflineMagazine);
+  const refreshArticles = useAppStore((s) => s.refreshArticles);
+
+  const {
+    prefs,
+    setTheme,
+    setFontSize,
+    setFontFamily,
+    setMeasure,
+    setFuriganaMode,
+  } = useReadingPrefs();
+
+  const {
+    settings: appSettings,
+    updateSettings: updateAppSettings,
+    resetSettings: resetAppSettings,
+    workerConfigured,
+    aiConfigured,
+  } = useAppSettings();
+
+  const supabaseReady = isSupabaseConfigured();
+
+  const [connectionPanelOpen, setConnectionPanelOpen] = useState(false);
+  const [isFlushing, setIsFlushing] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+
+  const [draftWorkerUrl, setDraftWorkerUrl] = useState(appSettings.workerUrl);
+  const [draftAiProvider, setDraftAiProvider] = useState<AiProviderKind>(
+    appSettings.aiProvider
+  );
+  const [draftAiBaseUrl, setDraftAiBaseUrl] = useState(appSettings.aiBaseUrl);
+  const [draftAiApiKey, setDraftAiApiKey] = useState(appSettings.aiApiKey);
+  const [draftAiModel, setDraftAiModel] = useState(appSettings.aiModel);
+  const [isTestingWorker, setIsTestingWorker] = useState(false);
+  const [workerTestResult, setWorkerTestResult] =
+    useState<WorkerConnectionTestResult | null>(null);
+  const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
+
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setDraftWorkerUrl(appSettings.workerUrl);
+    setDraftAiProvider(appSettings.aiProvider);
+    setDraftAiBaseUrl(appSettings.aiBaseUrl);
+    setDraftAiApiKey(appSettings.aiApiKey);
+    setDraftAiModel(appSettings.aiModel);
+  }, [appSettings]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (dialogRef.current?.contains(target)) return;
+      if (target.closest('[data-testid="sync-settings-btn"]')) return;
+      onClose();
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("mousedown", handlePointerDown);
+    };
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const connectionStatusLabel = workerConfigured
+    ? "已配置个人服务"
+    : supabaseReady
+    ? "独立模式 · 云端同步就绪"
+    : "本地独立模式";
+
+  const targetNodeLabel = workerConfigured
+    ? draftWorkerUrl.includes("mac")
+      ? "Mac mini 节点"
+      : "已连接个人节点"
+    : "本机设备";
+
+  const handleFlushOutbox = async () => {
+    setIsFlushing(true);
+    setSyncFeedback(null);
+    try {
+      const res = await flushOutbox();
+      if (res.remainingCount === 0) {
+        setSyncFeedback(`已同步 ${res.flushedCount} 条记录`);
+      } else if (!workerConfigured && !supabaseReady) {
+        setSyncFeedback(
+          `当前为本地独立模式，${res.remainingCount} 条记录已安全保存在本机`
+        );
+      } else {
+        setSyncFeedback(`仍有 ${res.remainingCount} 条待联网同步`);
+      }
+    } finally {
+      setIsFlushing(false);
+    }
+  };
+
+  const handleSyncOffline = async () => {
+    setIsSyncing(true);
+    setSyncFeedback(null);
+    try {
+      if (isOfflineSimulated) {
+        await syncOfflineMagazine();
+        setSyncFeedback("离线内容已更新");
+      } else {
+        await refreshArticles();
+        setSyncFeedback(
+          workerConfigured ? "文章列表与离线缓存已刷新" : "离线内容已更新到本地缓存"
+        );
+      }
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const handleSaveConnectionSettings = () => {
+    updateAppSettings({
+      workerUrl: draftWorkerUrl,
+      aiProvider: draftAiProvider,
+      aiBaseUrl: draftAiBaseUrl,
+      aiApiKey: draftAiApiKey,
+      aiModel: draftAiModel,
+    });
+    setWorkerTestResult(null);
+    setSettingsSavedMsg("连接与 AI 设置已保存在本机");
+    setTimeout(() => {
+      setSettingsSavedMsg((curr) =>
+        curr === "连接与 AI 设置已保存在本机" ? null : curr
+      );
+    }, 2400);
+  };
+
+  const handleResetConnectionSettings = () => {
+    resetAppSettings();
+    setWorkerTestResult(null);
+    setSettingsSavedMsg("已恢复为默认独立模式");
+    setTimeout(() => {
+      setSettingsSavedMsg((curr) =>
+        curr === "已恢复为默认独立模式" ? null : curr
+      );
+    }, 2400);
+  };
+
+  const handleTestWorker = async () => {
+    setIsTestingWorker(true);
+    setWorkerTestResult(null);
+    try {
+      const result = await testWorkerConnection(
+        draftWorkerUrl.trim() || undefined
+      );
+      setWorkerTestResult(result);
+    } finally {
+      setIsTestingWorker(false);
+    }
+  };
+
+  const isDesktop = effectiveMode === "desktop";
+
+  return (
+    <div
+      className={`fixed inset-0 z-50 bg-[var(--bg-overlay)] flex ${
+        isDesktop ? "items-center justify-center p-4" : "items-end justify-center"
+      }`}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="同步与界面设置"
+        data-testid="sync-settings-popover"
+        className={`flex flex-col border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-md)] overflow-hidden ${
+          isDesktop
+            ? "w-[min(92vw,760px)] max-h-[min(86vh,640px)] rounded-2xl"
+            : "w-full max-h-[90vh] rounded-t-3xl safe-bottom"
+        }`}
+      >
+        {/* Top Modal / Sheet Bar */}
+        <div className="shrink-0 flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="text-[15px] font-semibold tracking-tight">
+              设置与控制台
+            </span>
+            <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--bg-subtle)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isOfflineSimulated
+                    ? "bg-[var(--highlight-ink)]"
+                    : "bg-[var(--success)]"
+                }`}
+              />
+              {connectionStatusLabel}
+            </span>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭设置面板"
+            onClick={onClose}
+            className="w-9 h-9 rounded-xl inline-flex items-center justify-center text-[var(--text-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Responsive 4-Section Console Body */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Section 1: Reading Appearance & Typography */}
+            <section
+              aria-label="阅读外观与偏好"
+              data-testid="settings-section-appearance"
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 p-4 space-y-3.5"
+            >
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                <Type className="w-4 h-4 text-[var(--accent)]" />
+                <span>阅读外观与排印</span>
+              </div>
+
+              {/* 3 Tactile Book Themes */}
+              <div className="space-y-1.5">
+                <span className="block text-[11px] text-[var(--text-secondary)]">
+                  书刊护眼主题
+                </span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {THEME_OPTIONS.map((opt) => {
+                    const active = prefs.theme === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`console-theme-${opt.id}`}
+                        aria-pressed={active}
+                        onClick={() => setTheme(opt.id)}
+                        className={`flex items-center justify-center gap-1.5 min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
+                          active
+                            ? "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]"
+                            : "bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <span
+                          className="w-3.5 h-3.5 rounded-full shrink-0 border"
+                          style={{
+                            backgroundColor: opt.swatch,
+                            borderColor: opt.ring,
+                          }}
+                        />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Font Family & Font Size */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1.5">
+                  <span className="block text-[11px] text-[var(--text-secondary)]">
+                    正文字体
+                  </span>
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+                    {FONT_FAMILY_OPTIONS.map((opt) => {
+                      const active = prefs.fontFamily === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setFontFamily(opt.id)}
+                          className={`py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                            active
+                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                              : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="block text-[11px] text-[var(--text-secondary)]">
+                    字号
+                  </span>
+                  <div className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+                    {FONT_SIZE_OPTIONS.map((opt) => {
+                      const active = prefs.fontSize === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setFontSize(opt.id)}
+                          className={`py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                            active
+                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                              : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Measure & Furigana */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1.5">
+                  <span className="block text-[11px] text-[var(--text-secondary)]">
+                    版心栏宽
+                  </span>
+                  <div className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+                    {MEASURE_OPTIONS.map((opt) => {
+                      const active = prefs.measure === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setMeasure(opt.id)}
+                          className={`py-1.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                            active
+                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                              : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {opt.label.split(" ")[0]}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="block text-[11px] text-[var(--text-secondary)]">
+                    日语假名
+                  </span>
+                  <div className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+                    {FURIGANA_OPTIONS.map((opt) => {
+                      const active = prefs.furiganaMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setFuriganaMode(opt.id)}
+                          className={`py-1.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                            active
+                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                              : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Viewport Mode Override */}
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                <span className="text-xs text-[var(--text-secondary)]">
+                  界面视图
+                </span>
+                <div
+                  role="group"
+                  aria-label="界面视图切换"
+                  className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 border border-[var(--border-subtle)]"
+                >
+                  {VIEW_MODES.map((mode) => {
+                    const active = viewModeOverride === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        data-testid={`view-mode-${mode.id}`}
+                        aria-pressed={active}
+                        onClick={() => setViewModeOverride(mode.id)}
+                        className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                          active
+                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)]"
+                            : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </section>
+
+            {/* Section 2: Offline Cache, Sync & Private Podcast RSS */}
+            <section
+              aria-label="播客 RSS 与离线缓存"
+              data-testid="settings-section-sync"
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 p-4 space-y-3"
+            >
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                <Radio className="w-4 h-4 text-[var(--accent)]" />
+                <span>离线缓存与播客同步</span>
+              </div>
+
+              {/* Offline Mode Switch */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                  {isOfflineSimulated ? (
+                    <CloudOff className="w-4 h-4 text-[var(--highlight-ink)]" />
+                  ) : (
+                    <Cloud className="w-4 h-4 text-[var(--success)]" />
+                  )}
+                  <span>离线模式</span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="offline-toggle"
+                  aria-pressed={isOfflineSimulated}
+                  onClick={() => setOfflineSimulated(!isOfflineSimulated)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-colors cursor-pointer ${
+                    isOfflineSimulated
+                      ? "bg-[var(--highlight-bg)] border-[var(--highlight-border)] text-[var(--highlight-ink)]"
+                      : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {isOfflineSimulated ? "已开启" : "已关闭"}
+                </button>
+              </div>
+
+              {/* Pending Outbox & Flush */}
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                <span
+                  data-testid="outbox-badge"
+                  className="text-xs text-[var(--text-secondary)] tabular-nums"
+                >
+                  待同步 {pendingOutboxCount} 条
+                </span>
+                <button
+                  type="button"
+                  data-testid="flush-outbox-btn"
+                  disabled={
+                    isOfflineSimulated || pendingOutboxCount === 0 || isFlushing
+                  }
+                  onClick={() => void handleFlushOutbox()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--bg-surface)] hover:bg-[var(--bg-muted)] border border-[var(--border-subtle)] text-[var(--text-primary)] disabled:opacity-45 transition-colors cursor-pointer"
+                >
+                  <UploadCloud className="w-3.5 h-3.5" />
+                  立即同步
+                </button>
+              </div>
+
+              {/* Offline Cache Telemetry */}
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  data-testid="magazine-telemetry"
+                  className="text-xs text-[var(--text-tertiary)] tabular-nums"
+                >
+                  缓存 {storageTelemetry.totalMB.toFixed(1)} MB ·{" "}
+                  {storageTelemetry.articleCount} 篇
+                </span>
+                <button
+                  type="button"
+                  data-testid="sync-magazine-btn"
+                  disabled={isSyncing}
+                  onClick={() => void handleSyncOffline()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--accent-soft)] hover:bg-[var(--accent-border)]/40 text-[var(--accent)] disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${isSyncing ? "animate-spin" : ""}`}
+                  />
+                  更新离线内容
+                </button>
+              </div>
+
+              {syncFeedback && (
+                <p className="text-xs text-[var(--accent)] bg-[var(--accent-soft)] rounded-lg px-2.5 py-1.5">
+                  {syncFeedback}
+                </p>
+              )}
+
+              {/* Private Podcast RSS Info Card */}
+              <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-[var(--text-secondary)]">
+                    私有播客 RSS（近 72h 音频）
+                  </span>
+                  <span className="text-[var(--text-tertiary)]">
+                    独立公开桶隔离
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-[var(--text-tertiary)]">
+                  连接个人计算节点后可一键复制或轮换专属订阅链接，支持 Apple
+                  Podcasts / Pocket Casts 通勤订阅。
+                </p>
+              </div>
+            </section>
+
+            {/* Section 3: AI Model Routing & Collapsible Local Connection Settings */}
+            <section
+              aria-label="AI 模型路由与连接设置"
+              data-testid="settings-section-ai"
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 p-4 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                  <Sparkles className="w-4 h-4 text-[var(--accent)]" />
+                  <span>AI 模型路由</span>
+                </div>
+                <span
+                  data-testid="key-target-node-badge"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)]" />
+                  密钥写入：{targetNodeLabel}
+                </span>
+              </div>
+
+              {/* 5 Purpose Slots Summary */}
+              <div className="space-y-1.5">
+                {MODEL_ROUTE_SLOTS.map((item) => (
+                  <div
+                    key={item.slot}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--text-primary)] truncate">
+                        {item.label}
+                      </div>
+                      <div className="text-[10px] text-[var(--text-tertiary)]">
+                        {item.note}
+                      </div>
+                    </div>
+                    <span className="shrink-0 font-mono text-[10px] px-2 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                      {item.defaultModel}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {/* Collapsible Connection & Local Fallback AI Settings (preserves contract!) */}
+              <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2.5">
+                <button
+                  type="button"
+                  data-testid="connection-settings-toggle"
+                  aria-expanded={connectionPanelOpen}
+                  onClick={() => setConnectionPanelOpen((prev) => !prev)}
+                  className="w-full flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <Server className="w-3.5 h-3.5 text-[var(--text-tertiary)]" />
+                    <span>连接与 AI 设置</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-tertiary)]">
+                    <span>{aiConfigured ? "已配 AI" : "可选"}</span>
+                    {connectionPanelOpen ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    )}
+                  </span>
+                </button>
+
+                {connectionPanelOpen && (
+                  <div
+                    data-testid="connection-settings-body"
+                    className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3 space-y-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-tertiary)]">
+                        运行状态
+                      </span>
+                      <span
+                        data-testid="connection-mode-badge"
+                        className="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)]"
+                      >
+                        {connectionStatusLabel}
+                      </span>
+                    </div>
+
+                    {/* Optional Custom Worker URL */}
+                    <div className="space-y-1.5">
+                      <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                        个人服务地址（可选，留空独立运行）
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="url"
+                          aria-label="自定义服务地址"
+                          value={draftWorkerUrl}
+                          onChange={(e) => setDraftWorkerUrl(e.target.value)}
+                          placeholder="https://worker.example.com"
+                          className="flex-1 min-w-0 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          data-testid="test-worker-btn"
+                          disabled={isTestingWorker}
+                          onClick={() => void handleTestWorker()}
+                          className="shrink-0 px-2.5 py-1.5 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-muted)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          {isTestingWorker ? "测试中" : "测试连接"}
+                        </button>
+                      </div>
+                      {workerTestResult && (
+                        <p
+                          data-testid="worker-test-result"
+                          className={`text-[11px] rounded-lg px-2 py-1 ${
+                            workerTestResult.ok
+                              ? "bg-[var(--success-soft)] text-[var(--success)]"
+                              : "bg-[var(--highlight-bg)] text-[var(--highlight-ink)]"
+                          }`}
+                        >
+                          {workerTestResult.message}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Optional Direct AI Fallback (BYOK stored locally only) */}
+                    <div className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
+                      <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                        离家直连兜底通道（可选 · 密钥仅存本机）
+                      </label>
+                      <select
+                        aria-label="AI 解析引擎"
+                        value={draftAiProvider}
+                        onChange={(e) =>
+                          setDraftAiProvider(e.target.value as AiProviderKind)
+                        }
+                        className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      >
+                        <option value="none">不使用（优先走个人节点或离线）</option>
+                        <option value="gemini">Gemini</option>
+                        <option value="openai">OpenAI 兼容接口</option>
+                      </select>
+
+                      {draftAiProvider !== "none" && (
+                        <div className="space-y-2">
+                          <input
+                            type="password"
+                            aria-label="AI 密钥"
+                            value={draftAiApiKey}
+                            onChange={(e) => setDraftAiApiKey(e.target.value)}
+                            placeholder="输入 API Key（仅保存在本机）"
+                            className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
+                          />
+                          <input
+                            type="url"
+                            aria-label="AI 接口地址"
+                            value={draftAiBaseUrl}
+                            onChange={(e) => setDraftAiBaseUrl(e.target.value)}
+                            placeholder={
+                              draftAiProvider === "gemini"
+                                ? "接口地址（可选，默认官方地址）"
+                                : "接口地址（如 https://api.openai.com/v1）"
+                            }
+                            className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            aria-label="AI 模型名称"
+                            value={draftAiModel}
+                            onChange={(e) => setDraftAiModel(e.target.value)}
+                            placeholder={
+                              draftAiProvider === "gemini"
+                                ? "模型（可选，默认 gemini-3.5-flash）"
+                                : "模型（可选，如 deepseek-chat / gpt-4o-mini）"
+                            }
+                            className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleResetConnectionSettings}
+                        className="px-2.5 py-1 rounded-lg text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] transition-colors cursor-pointer"
+                      >
+                        恢复默认
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="save-app-settings-btn"
+                        onClick={handleSaveConnectionSettings}
+                        className="px-3 py-1 rounded-lg bg-[var(--accent-solid)] hover:bg-[var(--accent-solid-hover)] text-white text-[11px] font-medium transition-colors cursor-pointer"
+                      >
+                        保存设置
+                      </button>
+                    </div>
+
+                    {settingsSavedMsg && (
+                      <p className="text-[11px] text-[var(--success)] bg-[var(--success-soft)] rounded-lg px-2 py-1">
+                        {settingsSavedMsg}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Section 4: Compute Nodes & Daily Schedule */}
+            <section
+              aria-label="计算节点与后台任务"
+              data-testid="settings-section-nodes"
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 p-4 space-y-3"
+            >
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                <Cpu className="w-4 h-4 text-[var(--accent)]" />
+                <span>计算节点与每日调度</span>
+              </div>
+
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Server className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--text-primary)] truncate">
+                        Mac mini 主节点
+                      </div>
+                      <div className="text-[10px] text-[var(--text-tertiary)]">
+                        优先级 10 · 7×24 常驻
+                      </div>
+                    </div>
+                  </div>
+                  <span className="shrink-0 text-[10px] px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-tertiary)]">
+                    待接入
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Laptop className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--text-primary)] truncate">
+                        Windows 笔记本节点
+                      </div>
+                      <div className="text-[10px] text-[var(--text-tertiary)]">
+                        优先级 20 · 唤醒补跑
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 text-[10px] px-2 py-0.5 rounded-full ${
+                      workerConfigured
+                        ? "bg-[var(--success-soft)] text-[var(--success)]"
+                        : "bg-[var(--bg-subtle)] text-[var(--text-tertiary)]"
+                    }`}
+                  >
+                    {workerConfigured ? "已配置" : "独立模式"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5 text-[11px] text-[var(--text-secondary)]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--text-tertiary)]">自动精算时刻</span>
+                  <span className="font-medium tabular-nums">
+                    每日 06:00 (Asia/Shanghai)
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--text-tertiary)]">三语学习起点</span>
+                  <span className="font-medium">
+                    EN 中阶 · JA / DE 入门初级
+                  </span>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
