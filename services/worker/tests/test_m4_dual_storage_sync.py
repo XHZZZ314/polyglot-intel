@@ -71,7 +71,8 @@ async def test_dual_storage_mirror_active_cache_mobile_staging_and_purge(tmp_pat
         )
         assert active_bundle is not None and json.loads(active_bundle)["articleId"] == art.id
         assert active_audio is not None and active_audio.startswith(b"OggS")
-        assert active_primer is not None and active_primer.startswith(b"OggS")
+        # primer.opus is no longer auto-generated (text-only overview/primer)
+        assert active_primer is None
 
         # 3. Mobile 10s voice memo staged in polyglot-sync is transcribed & deleted by flag_prewarmer
         flag_id = str(uuid.uuid4())

@@ -444,9 +444,10 @@ def build_ja_bunsetsu_tokens(
 
         entry = ledger.get(tok.surface.lower()) or ledger.get(tok.lemma.lower())
         known_tier = entry[0].scaffold_tier if entry else 0
-        # Satori compound rule: hide furigana only when the whole word/compound is mastered
+        # Satori compound rule: hide furigana hint when the whole word/compound is mastered,
+        # while ALWAYS retaining accurate hiragana reading so the frontend controls visibility.
         hide_furi = known_tier >= 1
-        reading = tok.reading_hira if (not hide_furi and tok.reading_hira) else None
+        reading = tok.reading_hira or None
         out.append(
             BunsetsuToken(
                 surface=tok.surface,
@@ -547,73 +548,53 @@ def detect_de_satzklammer(raw_text: str) -> tuple[SatzklammerArc | None, str]:
     return None, "simplemma_rules"
 
 
-def split_de_compounds(text: str, *, max_splits: int = 5) -> list[CompoundSplit]:
-    """Split long German compound words into meaningful stems with Fugen-s handling."""
+def split_de_compounds(
+    text: str,
+    *,
+    max_splits: int = 5,
+    dict_store: Any | None = None,
+) -> list[CompoundSplit]:
+    """Split German compound words via dictionary DP (handles Fugenelemente, never slices blindly)."""
+    # Lazy import avoids circular dependency because local_dictionary imports get_ja_tagger from here.
+    from pipelines.local_dictionary import split_de_compound_dp
+
     splits: list[CompoundSplit] = []
     seen: set[str] = set()
-    sorted_stems = sorted(_DE_COMPOUND_STEMS, key=len, reverse=True)
 
     for word in _DE_WORD_RE.findall(text):
-        if len(word) < 11 or word.lower() in seen:
-            continue
         low = word.lower()
-        parts: list[str] = []
-        cursor = 0
+        if low in seen:
+            continue
+        if len(word) < 8 and "-" not in word:
+            continue
 
-        if "-" in word:
-            hyphen_parts = [p for p in word.split("-") if p]
-            if len(hyphen_parts) >= 2:
-                seen.add(low)
-                splits.append(
-                    CompoundSplit(
-                        word=word,
-                        parts=hyphen_parts,
-                        meaningZh=f"{word} 复合词拆解",
-                    )
-                )
-                continue
+        dp_parts = split_de_compound_dp(word, store=dict_store)
+        if len(dp_parts) < 2:
+            continue
 
-        while cursor < len(word):
-            matched = False
-            for stem in sorted_stems:
-                if low.startswith(stem, cursor):
-                    end = cursor + len(stem)
-                    # Absorb linking Fugen-s / -n when followed by >= 4 remaining chars
-                    if end < len(word) - 3 and low[end] in ("s", "n") and not stem.endswith(("s", "n")):
-                        end += 1
-                    parts.append(word[cursor:end])
-                    cursor = end
-                    matched = True
-                    break
-            if not matched:
-                if not parts:
-                    # Try suffix stem match from right side
-                    right_hit = None
-                    for stem in sorted_stems:
-                        if len(stem) >= 4 and low.endswith(stem) and len(word) - len(stem) >= 4:
-                            right_hit = len(word) - len(stem)
-                            break
-                    if right_hit is not None:
-                        parts = [word[:right_hit], word[right_hit:]]
-                    else:
-                        mid = len(word) // 2
-                        parts = [word[:mid], word[mid:]]
-                else:
-                    parts.append(word[cursor:])
-                break
+        parts = [str(p.get("part") or "").strip() for p in dp_parts if str(p.get("part") or "").strip()]
+        if len(parts) < 2:
+            continue
 
-        cleaned_parts = [p for p in parts if len(p) >= 2]
-        if len(cleaned_parts) >= 2:
-            seen.add(low)
-            splits.append(
-                CompoundSplit(
-                    word=word,
-                    parts=cleaned_parts,
-                    meaningZh=f"{word} 复合词拆解",
-                )
+        meaning_bits = [
+            str(p.get("meaningZh") or "").strip() or str(p.get("lemma") or p.get("part") or "").strip()
+            for p in dp_parts
+        ]
+        meaning_bits = [bit for bit in meaning_bits if bit]
+        has_real_gloss = any(str(p.get("meaningZh") or "").strip() for p in dp_parts)
+        if not has_real_gloss or not meaning_bits:
+            continue
+
+        seen.add(low)
+        splits.append(
+            CompoundSplit(
+                word=word,
+                parts=parts,
+                meaningZh=" + ".join(meaning_bits),
             )
-            if len(splits) >= max_splits:
-                break
+        )
+        if len(splits) >= max_splits:
+            break
 
     return splits
 

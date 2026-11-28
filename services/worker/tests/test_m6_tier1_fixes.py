@@ -157,8 +157,9 @@ async def test_sla_short_words_token_candidates_xray_and_false_friends() -> None
     )
     assert [c.lemma for c in pool.candidates] == ["novel_token"]
 
+    # Mechanical deterministic X-Ray is disabled (leaves spans empty unless LLM-provided)
     xray = build_deterministic_xray("Central banks monitor liquidity across global markets.")
-    assert xray.subjectRanges and xray.verbRanges and xray.objectRanges and xray.dimClauseRanges
+    assert xray.subjectRanges == [] and xray.verbRanges == [] and xray.objectRanges == [] and xray.dimClauseRanges == []
 
     bundle = await annotate_article(
         title="Tier check",

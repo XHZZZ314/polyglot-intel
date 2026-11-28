@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 import platform
@@ -9,6 +10,7 @@ import re
 import socket
 from typing import Any, Literal
 import uuid
+from zoneinfo import ZoneInfo
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -238,6 +240,18 @@ class WorkerSettings(BaseSettings):
             user_id=self.user_id,
             display_name=self.display_name,
         )
+
+    def local_now(self) -> datetime:
+        """Return current timezone-aware datetime in the configured schedule_timezone."""
+        try:
+            tz = ZoneInfo(self.schedule_timezone)
+        except Exception:
+            tz = timezone.utc
+        return datetime.now(tz)
+
+    def local_date_str(self) -> str:
+        """Return YYYY-MM-DD in the configured schedule_timezone."""
+        return self.local_now().strftime("%Y-%m-%d")
 
 
 Settings = WorkerSettings
