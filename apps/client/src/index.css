@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 /* ==========================================================================
-   Book-Editorial Design System (v3.0)
-   3 Tactile Themes: Warm Paper (default) | Pure Ink | Obsidian Night
+   Book-Editorial Design System (v3.1)
+   4 Tactile Themes: Warm Paper (default) | Warm Sepia | Pure Ink | Obsidian Night
    4 WCAG AA+/AAA Semantic Families:
      --sem-lang-*     (Indigo — interactive & linguistic cues)
      --sem-learn-*    (Ochre — active vocabulary & blocker attention)
@@ -26,6 +26,7 @@
   --text-primary: #1F1D1A;
   --text-secondary: #565047;
   --text-tertiary: #766F64;
+  --text-bilingual: #635C52;
   --text-inverse: #F7F4EE;
 
   /* Hairline Paper Borders */
@@ -96,6 +97,51 @@
   --reader-font-family: var(--font-serif);
 }
 
+[data-theme="sepia"] {
+  color-scheme: light;
+
+  /* Surfaces — Warm Sepia Long-Form Reading Palette */
+  --bg-canvas: #F2E7D3;
+  --bg-surface: #F8F0E0;
+  --bg-subtle: #EAE0CA;
+  --bg-muted: #DFD2B8;
+  --bg-overlay: rgba(43, 35, 24, 0.42);
+
+  /* Ink — Aged Book Espresso */
+  --text-primary: #2B2318;
+  --text-secondary: #5B4E3D;
+  --text-tertiary: #7A6B57;
+  --text-bilingual: #6E5F4B;
+  --text-inverse: #F8F0E0;
+
+  --border-subtle: #DFD3BC;
+  --border-strong: #C9B99D;
+
+  /* 4 Semantic Families (Sepia WCAG AA+) */
+  --sem-lang-ink: #234B82;
+  --sem-lang-solid: #26518E;
+  --sem-lang-solid-hover: #1C3F70;
+  --sem-lang-soft: #E5ECF6;
+  --sem-lang-border: #BCCDE6;
+
+  --sem-learn-ink: #9C4E0A;
+  --sem-learn-bg: #F7E8CC;
+  --sem-learn-border: #E5C78F;
+
+  --sem-master-ink: #1D6344;
+  --sem-master-soft: #E5F2E9;
+  --sem-master-border: #B3D6BF;
+
+  --sem-friction-ink: #A62B38;
+  --sem-friction-soft: #F7E5E7;
+  --sem-friction-border: #E8B8BE;
+
+  --shadow-xs: 0 1px 2px rgba(43, 35, 24, 0.05);
+  --shadow-sm: 0 2px 8px rgba(43, 35, 24, 0.07);
+  --shadow-md: 0 10px 28px rgba(43, 35, 24, 0.12);
+  --shadow-sheet: 0 -4px 24px rgba(43, 35, 24, 0.13);
+}
+
 [data-theme="ink"] {
   color-scheme: light;
 
@@ -110,6 +156,7 @@
   --text-primary: #171717;
   --text-secondary: #52525B;
   --text-tertiary: #71717A;
+  --text-bilingual: #5A5A62;
   --text-inverse: #FFFFFF;
 
   --border-subtle: #E4E4E7;
@@ -154,6 +201,7 @@
   --text-primary: #E6E2D8;
   --text-secondary: #A7A196;
   --text-tertiary: #7F7A70;
+  --text-bilingual: #999388;
   --text-inverse: #121316;
 
   --border-subtle: #2B2E37;
@@ -252,8 +300,15 @@
   hanging-punctuation: first allow-end last;
 }
 
+.editorial-prose .editorial-paragraph-block {
+  margin-bottom: 20px;
+}
+
 .editorial-prose:lang(en),
-[lang="en"] .editorial-prose {
+[lang="en"] .editorial-prose,
+article.editorial-prose[lang="en"] {
+  font-family: var(--reader-font-family, var(--font-serif));
+  line-height: var(--reader-line-height, 1.82);
   font-kerning: normal;
   hyphens: none;
 }
@@ -261,20 +316,23 @@
 /* German compound-word hyphenation eliminates ragged mobile lines */
 .editorial-prose:lang(de),
 [lang="de"] .editorial-prose,
-article:lang(de) {
+article:lang(de),
+article.editorial-prose[lang="de"] {
+  line-height: var(--reader-line-height, 1.82);
   hyphens: auto;
   -webkit-hyphens: auto;
   hyphenate-limit-chars: 8 3 3;
   overflow-wrap: break-word;
 }
 
-/* Japanese script isolation: JP fonts strictly precede ZH fonts; ruby-safe line height 2.28 */
+/* Japanese script isolation: JP fonts strictly precede ZH fonts; ruby-safe line height 2.25 */
 .editorial-prose:lang(ja),
 [lang="ja"] .editorial-prose,
-article:lang(ja) {
+article:lang(ja),
+article.editorial-prose[lang="ja"] {
   font-family: var(--font-serif-ja), var(--font-serif-zh);
   font-feature-settings: "palt" 1;
-  line-height: 2.28;
+  line-height: 2.25;
   line-break: strict;
   word-break: normal;
 }
@@ -288,7 +346,78 @@ article:lang(ja) {
 .editorial-prose :lang(zh-Hans),
 .editorial-prose :lang(zh) {
   font-family: var(--font-sans-zh);
-  font-size: 0.9em;
+}
+
+/* Bilingual Paragraph Translation Block (visually recedes behind foreign prose) */
+.prose-bilingual-zh {
+  font-family: var(--font-sans-zh);
+  font-size: 0.86em;
+  line-height: 1.72;
+  border-left: 2px solid var(--border-strong);
+  padding-left: 12px;
+  margin-top: 8px;
+  color: var(--text-bilingual);
+}
+
+/* Subtle Non-Confetti Familiarity Underlines (v3.1 Unified Editorial Kernel) */
+.tok-interactive {
+  cursor: pointer;
+  border-radius: 3px;
+  transition: background-color 120ms ease;
+}
+
+.tok-interactive:hover {
+  background-color: color-mix(in srgb, var(--bg-subtle) 72%, transparent);
+}
+
+.tok-unknown {
+  text-decoration: underline dotted var(--sem-learn-ink) 1.5px;
+  text-underline-offset: 4px;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.tok-learning {
+  text-decoration: underline solid color-mix(in srgb, var(--sem-lang-ink) 38%, transparent) 1px;
+  text-underline-offset: 4px;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.tok-mastered {
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.tok-selected {
+  background-color: color-mix(in srgb, var(--sem-learn-bg) 88%, var(--sem-lang-soft) 12%);
+  color: var(--text-primary);
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px var(--sem-learn-border);
+  padding: 0 2px;
+  margin: 0 -2px;
+}
+
+.sent-audio-active {
+  background-color: color-mix(in srgb, var(--sem-learn-bg) 42%, transparent);
+  border-radius: 4px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background-color 180ms ease;
+}
+
+@keyframes paraJumpFlash {
+  0% {
+    background-color: color-mix(in srgb, var(--sem-lang-soft) 95%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.para-jump-flash {
+  animation: paraJumpFlash 1.4s ease-out;
+  border-radius: 8px;
 }
 
 /* Inline Japanese Furigana (<ruby>/<rt>) — never copies into clipboard, never collides */
@@ -401,4 +530,14 @@ rt {
 
 .safe-bottom {
   padding-bottom: calc(0.5rem + env(safe-area-inset-bottom));
+}
+
+/* Native Android Safe-Area Guard: MainActivity consumes WindowInsets on android.R.id.content,
+   so zero WebView env(safe-area-inset-*) to prevent double-inset gaps on OEM ROMs. */
+html[data-platform="android-native"] .safe-top {
+  padding-top: 0;
+}
+
+html[data-platform="android-native"] .safe-bottom {
+  padding-bottom: 0.5rem;
 }
