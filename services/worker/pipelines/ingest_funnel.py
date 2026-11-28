@@ -34,9 +34,8 @@ from providers.storage_r2 import (
     R2StorageBackend,
     build_bundle_audio_key,
     build_bundle_json_key,
-    build_bundle_primer_audio_key,
 )
-from providers.storage_sync import StorageSyncMirror
+from providers.storage_sync import StorageSyncMirror, write_bundle_and_mirror
 from providers.transcribe_provider import TranscribeProvider
 from providers.tts_provider import (
     TTSProvider,
@@ -259,6 +258,80 @@ _EVENT_STOP_ACRONYMS: frozenset[str] = frozenset(
 _BARE_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
 
 logger = logging.getLogger(__name__)
+
+
+class IngestFetchError(RuntimeError):
+    """Raised when fetching or extracting article content from a remote URL fails."""
+
+
+async def _fetch_url_article_paragraphs(
+    url: str,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> tuple[str, list[str]]:
+    """Fetch a remote HTML URL and extract title + readable paragraphs, raising IngestFetchError on failure."""
+    owns = http_client is None
+    http = http_client or build_socks_safe_async_client(timeout=20.0)
+    try:
+        resp = await http.get(url)
+        if resp.status_code != 200:
+            raise IngestFetchError(
+                f"Failed to fetch {url}: HTTP {resp.status_code}"
+            )
+        html_text = (resp.text or "").strip()
+        if not html_text:
+            raise IngestFetchError(f"Empty response body when fetching {url}")
+        soup = BeautifulSoup(html_text, "lxml")
+        extracted_title = soup.title.get_text(" ", strip=True) if soup.title else ""
+        paragraphs = _extract_paragraphs_from_html(html_text)
+        if not paragraphs:
+            raise IngestFetchError(
+                f"Could not extract readable article paragraphs from {url}"
+            )
+        return extracted_title, paragraphs
+    except IngestFetchError:
+        raise
+    except Exception as exc:
+        raise IngestFetchError(f"Failed to fetch {url}: {exc}") from exc
+    finally:
+        if owns:
+            await http.aclose()
+
+
+def _collect_bundle_webp_assets(
+    bundle: StudyBundle,
+    r2: R2StorageBackend,
+) -> dict[str, bytes]:
+    webp_map: dict[str, bytes] = {}
+    for para in bundle.paragraphs:
+        for asset in para.inlineAssets:
+            if asset.r2ImageKey:
+                try:
+                    webp_map[Path(asset.r2ImageKey).name] = r2.get_bytes(asset.r2ImageKey)
+                except FileNotFoundError:
+                    pass
+    return webp_map
+
+
+def _attach_narration_only_chapter(
+    bundle: StudyBundle,
+    *,
+    narration_audio_key: str,
+    narration_duration_sec: float,
+) -> StudyBundle:
+    """Attach a single 0.0s-anchored narration AudioChapter without generating primer.opus."""
+    chapters = [
+        AudioChapter(
+            id="ch-narration",
+            kind="narration",
+            title="原文精听",
+            r2Key=narration_audio_key,
+            durationSec=round(max(0.0, narration_duration_sec), 4),
+            startSec=0.0,
+        )
+    ]
+    patched = bundle.model_copy(update={"audioChapters": chapters})
+    return StudyBundle.model_validate(patched.model_dump(mode="json", by_alias=True))
 
 
 @dataclass
@@ -521,7 +594,7 @@ async def _synthesize_l1_pulse(
 
 
 def _build_primer_tts_script(bundle: StudyBundle) -> str:
-    """Build concise 35-45s bilingual cognitive primer transcript from bundle.preReadingPrimer."""
+    """Build text-only cognitive primer summary from bundle.preReadingPrimer (no primer.opus synthesized)."""
     primer = bundle.preReadingPrimer
     if primer is None:
         return ""
@@ -535,68 +608,6 @@ def _build_primer_tts_script(bundle: StudyBundle) -> str:
         parts.append("先熟悉这几个关键词：" + "；".join(blocker_bits) + "。")
     parts.append(f"带着这个问题进入正文：{primer.predictionQuestion}")
     return " ".join(parts)
-
-
-async def _synthesize_independent_primer_audio(
-    bundle: StudyBundle,
-    *,
-    user_id: str,
-    day_str: str,
-    r2: R2StorageBackend,
-    tts_engine: TTSProvider,
-    narration_audio_key: str,
-    narration_duration_sec: float,
-) -> StudyBundle:
-    """Synthesize independent primer.opus and attach audioChapters[] while keeping narration.opus 0.0s-anchored."""
-    primer = bundle.preReadingPrimer
-    if primer is None:
-        return bundle
-    script = (primer.primerTranscriptZh or "").strip() or _build_primer_tts_script(bundle)
-    if not script:
-        return bundle
-    primer_key = build_bundle_primer_audio_key(user_id, bundle.articleId, date_str=day_str)
-    primer_dur = 0.0
-    try:
-        primer_res = await tts_engine.synthesize_segments(
-            [TTSSegmentInput(segment_id="primer", text=script, lang="en")]
-        )
-        r2.put_bytes(primer_key, primer_res.opus_bytes, content_type="audio/ogg")
-        primer_dur = round(max(0.0, primer_res.duration_sec), 4)
-    except Exception:
-        return bundle
-
-    updated_primer = primer.model_copy(
-        update={
-            "primerAudioKey": primer_key,
-            "primerDurationSec": primer_dur,
-            "primerTranscriptZh": script,
-        }
-    )
-    chapters = [
-        AudioChapter(
-            id="ch-primer",
-            kind="primer",
-            title="读前热身导听",
-            r2Key=primer_key,
-            durationSec=primer_dur,
-            startSec=0.0,
-        ),
-        AudioChapter(
-            id="ch-narration",
-            kind="narration",
-            title="原文精听",
-            r2Key=narration_audio_key,
-            durationSec=round(max(0.0, narration_duration_sec), 4),
-            startSec=0.0,
-        ),
-    ]
-    patched = bundle.model_copy(
-        update={
-            "preReadingPrimer": updated_primer,
-            "audioChapters": chapters,
-        }
-    )
-    return StudyBundle.model_validate(patched.model_dump(mode="json", by_alias=True))
 
 
 def _patch_bundle_audio_timings(
@@ -846,8 +857,26 @@ async def promote_item_to_l2(
             total_duration=total_dur,
             segment_timings=timings_map,
         )
+        bundle = _attach_narration_only_chapter(
+            bundle,
+            narration_audio_key=audio_key,
+            narration_duration_sec=total_dur,
+        )
         r2.put_bytes(audio_key, opus_bytes, content_type="audio/ogg")
-        r2.put_json(bundle_key, bundle.model_dump(mode="json", by_alias=True))
+        mirror = sync_mirror or StorageSyncMirror(settings=cfg)
+        webp_map = _collect_bundle_webp_assets(bundle, r2)
+        await write_bundle_and_mirror(
+            r2,
+            article_id=article.id,
+            bundle=bundle,
+            user_id=user_id,
+            sync_mirror=mirror,
+            settings=cfg,
+            r2_bundle_key=bundle_key,
+            narration_opus_bytes=opus_bytes,
+            webp_assets=webp_map or None,
+            date_str=day_str,
+        )
     else:
         bundle = await annotate_article(
             article_id=article.id,
@@ -910,48 +939,28 @@ async def promote_item_to_l2(
             total_duration=tts_res.duration_sec,
             segment_timings=timings_map,
         )
-        r2.put_bytes(audio_key, tts_res.opus_bytes, content_type="audio/ogg")
-        bundle = await _synthesize_independent_primer_audio(
+        bundle = _attach_narration_only_chapter(
             bundle,
-            user_id=user_id,
-            day_str=day_str,
-            r2=r2,
-            tts_engine=tts_engine,
             narration_audio_key=audio_key,
             narration_duration_sec=tts_res.duration_sec,
         )
-        bundle_dump = bundle.model_dump(mode="json", by_alias=True)
-        r2.put_json(bundle_key, bundle_dump)
+        r2.put_bytes(audio_key, tts_res.opus_bytes, content_type="audio/ogg")
 
-        # M4 Dual-Storage Sync: R2 first (done above), then mirror 72h active cache to polyglot-sync
+        # Strict R2 -> polyglot-sync dual-write mirror (NO primer.opus generated!)
         mirror = sync_mirror or StorageSyncMirror(settings=cfg)
-        try:
-            primer_bytes: bytes | None = None
-            if bundle.preReadingPrimer and bundle.preReadingPrimer.primerAudioKey:
-                try:
-                    primer_bytes = r2.get_bytes(bundle.preReadingPrimer.primerAudioKey)
-                except FileNotFoundError:
-                    primer_bytes = None
-            webp_map: dict[str, bytes] = {}
-            for p in bundle.paragraphs:
-                for asset in p.inlineAssets:
-                    if asset.r2ImageKey:
-                        try:
-                            webp_map[Path(asset.r2ImageKey).name] = r2.get_bytes(asset.r2ImageKey)
-                        except FileNotFoundError:
-                            pass
-            import json as _json_mod
-
-            await mirror.mirror_article_active_cache(
-                user_id=user_id,
-                article_id=article.id,
-                bundle_json_bytes=_json_mod.dumps(bundle_dump, ensure_ascii=False).encode("utf-8"),
-                narration_opus_bytes=tts_res.opus_bytes,
-                primer_opus_bytes=primer_bytes,
-                webp_assets=webp_map,
-            )
-        except Exception as exc:
-            logger.warning("polyglot-sync mirror failed for %s: %s", article.id, exc)
+        webp_map = _collect_bundle_webp_assets(bundle, r2)
+        await write_bundle_and_mirror(
+            r2,
+            article_id=article.id,
+            bundle=bundle,
+            user_id=user_id,
+            sync_mirror=mirror,
+            settings=cfg,
+            r2_bundle_key=bundle_key,
+            narration_opus_bytes=tts_res.opus_bytes,
+            webp_assets=webp_map or None,
+            date_str=day_str,
+        )
 
     updated_article = db.update_article(
         article.id,
@@ -962,6 +971,7 @@ async def promote_item_to_l2(
             "r2_audio_key": audio_key,
             "audio_duration_sec": bundle.audioTrack.durationSec if bundle.audioTrack else 0.0,
             "bundle_updated_at": now_utc,
+            "deep_analysis_status": "ready",
         },
     )
     return ArticleBundleResponse(article=updated_article, bundle=bundle)
@@ -978,6 +988,7 @@ async def run_ingest_pipeline(
     transcribe: TranscribeProvider | None = None,
     fsrs_engine: FSRS6Engine | None = None,
     settings: WorkerSettings | None = None,
+    sync_mirror: StorageSyncMirror | None = None,
     feed_fetcher: FeedFetcher | None = None,
     audio_fetcher: AudioFetcher | None = None,
     docling_converter: Any | None = None,
@@ -1190,7 +1201,16 @@ async def run_ingest_pipeline(
         )
         l1_bundle = StudyBundle.model_validate(l1_bundle.model_dump(mode="json", by_alias=True))
         l1_bundle_key = build_bundle_json_key(user_id, item.article.id, date_str=day_str)
-        r2.put_json(l1_bundle_key, l1_bundle.model_dump(mode="json", by_alias=True))
+        await write_bundle_and_mirror(
+            r2,
+            article_id=item.article.id,
+            bundle=l1_bundle,
+            user_id=user_id,
+            sync_mirror=sync_mirror,
+            settings=cfg,
+            r2_bundle_key=l1_bundle_key,
+            date_str=day_str,
+        )
 
         item.article = db.update_article(
             item.article.id,
@@ -1270,6 +1290,7 @@ async def run_ingest_pipeline(
                 podcast_audio_url=item.audio_enclosure_url,
                 audio_fetcher=audio_fetcher,
                 http_client=http_client,
+                sync_mirror=sync_mirror,
                 now=now_utc,
             )
             l2_ids.append(res.article.id)
@@ -1304,6 +1325,7 @@ async def ingest_url(
     tts: TTSProvider | None = None,
     fsrs_engine: FSRS6Engine | None = None,
     settings: WorkerSettings | None = None,
+    sync_mirror: StorageSyncMirror | None = None,
     docling_converter: Any | None = None,
     http_client: httpx.AsyncClient | None = None,
     now: datetime | None = None,
@@ -1320,10 +1342,12 @@ async def ingest_url(
     inline_assets: dict[int, list[InlineAsset]] = {}
     has_pdf = False
     publisher = "Manual URL"
+    pdf_fetch_error: Exception | None = None
 
-    if (
-        (extract_arxiv_id(url) or url.lower().endswith(".pdf"))
-        and (http_client is not None or docling_converter is not None or not cfg.is_offline_mode)
+    should_fetch = http_client is not None or not cfg.is_offline_mode
+
+    if (extract_arxiv_id(url) or url.lower().endswith(".pdf")) and (
+        should_fetch or docling_converter is not None
     ):
         try:
             cleaned, inline_assets = await clean_pdf_document(
@@ -1340,31 +1364,34 @@ async def ingest_url(
             paragraphs = cleaned.paragraphs
             has_pdf = cleaned.has_local_pdf
             publisher = cleaned.publisher
-        except Exception:
-            pass
+        except Exception as exc:
+            pdf_fetch_error = exc
+            logger.warning("PDF/arXiv clean failed for %s: %s", url, exc)
 
-    if not paragraphs and (http_client is not None or not cfg.is_offline_mode):
-        owns = http_client is None
-        http = http_client or build_socks_safe_async_client(timeout=20.0)
+    if not paragraphs and should_fetch:
         try:
-            resp = await http.get(url)
-            if resp.status_code == 200 and resp.text:
-                soup = BeautifulSoup(resp.text, "lxml")
-                if not resolved_title and soup.title:
-                    resolved_title = soup.title.get_text(" ", strip=True)
-                paragraphs = _extract_paragraphs_from_html(resp.text)
-        except Exception:
-            pass
-        finally:
-            if owns:
-                await http.aclose()
+            fetched_title, fetched_paras = await _fetch_url_article_paragraphs(
+                url, http_client=http_client
+            )
+            resolved_title = resolved_title or fetched_title
+            paragraphs = fetched_paras
+        except IngestFetchError as exc:
+            if pdf_fetch_error is not None:
+                raise IngestFetchError(
+                    f"Failed to fetch {url}: PDF error={pdf_fetch_error}; HTML error={exc}"
+                ) from exc
+            raise
 
     if not resolved_title:
         resolved_title = url.rstrip("/").split("/")[-1] or "Imported URL Article"
     if not paragraphs:
-        paragraphs = [
-            f"While global policy conditions evolve rapidly, {resolved_title} highlights structural shifts across {resolved_domain} markets."
-        ]
+        # Pure offline mode (no network / no http_client): NEVER fabricate fake English prose!
+        if not should_fetch and resolved_title:
+            paragraphs = [resolved_title]
+        else:
+            raise IngestFetchError(
+                f"Failed to extract readable article paragraphs from {url}"
+            )
 
     expires_at = None if is_pinned else (now_utc + timedelta(hours=72))
     article = db.upsert_article(
@@ -1397,6 +1424,7 @@ async def ingest_url(
         settings=cfg,
         inline_assets_by_para=inline_assets,
         has_local_pdf=has_pdf,
+        sync_mirror=sync_mirror,
         now=now_utc,
     )
 
@@ -1415,6 +1443,7 @@ async def ingest_bookmarklet(
     tts: TTSProvider | None = None,
     fsrs_engine: FSRS6Engine | None = None,
     settings: WorkerSettings | None = None,
+    sync_mirror: StorageSyncMirror | None = None,
     http_client: httpx.AsyncClient | None = None,
     now: datetime | None = None,
 ) -> ArticleBundleResponse:
@@ -1427,6 +1456,7 @@ async def ingest_bookmarklet(
     resolved_lang: BundleLang = lang or "en"
     resolved_title = (title or "").strip()
     paragraphs: list[str] = []
+    should_fetch = http_client is not None or not cfg.is_offline_mode
 
     if content_text and content_text.strip():
         paragraphs = [
@@ -1434,28 +1464,20 @@ async def ingest_bookmarklet(
             for blk in re.split(r"\r?\n\s*\r?\n|\r?\n", content_text.strip())
             if blk.strip()
         ]
-    elif url and (http_client is not None or not cfg.is_offline_mode):
-        owns = http_client is None
-        http = http_client or build_socks_safe_async_client(timeout=20.0)
-        try:
-            resp = await http.get(url)
-            if resp.status_code == 200 and resp.text:
-                soup = BeautifulSoup(resp.text, "lxml")
-                if not resolved_title and soup.title:
-                    resolved_title = soup.title.get_text(" ", strip=True)
-                paragraphs = _extract_paragraphs_from_html(resp.text)
-        except Exception:
-            pass
-        finally:
-            if owns:
-                await http.aclose()
+    elif url and should_fetch:
+        fetched_title, fetched_paras = await _fetch_url_article_paragraphs(
+            url, http_client=http_client
+        )
+        resolved_title = resolved_title or fetched_title
+        paragraphs = fetched_paras
+
+    if not paragraphs:
+        raise IngestFetchError(
+            f"Bookmarklet capture for {url} has no content_text and could not fetch readable paragraphs."
+        )
 
     if not resolved_title:
         resolved_title = "Bookmarked Clip"
-    if not paragraphs:
-        paragraphs = [
-            f"While primary sources track structural developments, {resolved_title} outlines key {resolved_domain} dynamics."
-        ]
 
     article = db.upsert_article(
         StudyArticleRow(
@@ -1485,6 +1507,7 @@ async def ingest_bookmarklet(
         tts=tts,
         fsrs_engine=fsrs_engine,
         settings=cfg,
+        sync_mirror=sync_mirror,
         now=now_utc,
     )
 
@@ -1497,11 +1520,13 @@ async def ingest_pdf_bytes(
     filename: str = "document.pdf",
     user_id: str = DEFAULT_USER_ID,
     domain: Domain | None = None,
+    lang: BundleLang | None = None,
     title: str | None = None,
     llm: LLMProvider | None = None,
     tts: TTSProvider | None = None,
     fsrs_engine: FSRS6Engine | None = None,
     settings: WorkerSettings | None = None,
+    sync_mirror: StorageSyncMirror | None = None,
     docling_converter: Any | None = None,
     now: datetime | None = None,
 ) -> ArticleBundleResponse:
@@ -1521,13 +1546,14 @@ async def ingest_pdf_bytes(
         docling_converter=docling_converter,
     )
 
+    resolved_lang: BundleLang = lang or "en"
     article = db.upsert_article(
         StudyArticleRow(
             id=str(uuid.uuid4()),
             user_id=user_id,
             funnel_stage="L1_PULSE",
             ingest_origin="manual_pdf",
-            lang="en",
+            lang=resolved_lang,
             domain=domain or "ai",
             title=cleaned.title,
             original_url=cleaned.original_url,
@@ -1551,17 +1577,356 @@ async def ingest_pdf_bytes(
         settings=cfg,
         inline_assets_by_para=inline_assets,
         has_local_pdf=True,
+        sync_mirror=sync_mirror,
         now=now_utc,
     )
 
 
+def _extract_paragraphs_from_mobile_payload(payload: dict[str, Any]) -> list[str]:
+    """Extract raw paragraph strings from either a lightweight mobile capture or a draft bundle JSON."""
+    raw_paras = payload.get("paragraphs")
+    if isinstance(raw_paras, list) and raw_paras:
+        extracted: list[str] = []
+        for item in raw_paras:
+            if isinstance(item, str) and item.strip():
+                extracted.append(re.sub(r"\s+", " ", item).strip())
+            elif isinstance(item, dict):
+                sents = item.get("sentences")
+                if isinstance(sents, list):
+                    joined = " ".join(
+                        str(s.get("rawText") or s.get("text") or "").strip()
+                        for s in sents
+                        if isinstance(s, dict)
+                    ).strip()
+                    if joined:
+                        extracted.append(joined)
+                elif isinstance(item.get("text"), str) and item["text"].strip():
+                    extracted.append(re.sub(r"\s+", " ", item["text"]).strip())
+        if extracted:
+            return extracted
+
+    for field_name in ("text", "rawText", "raw_text", "content_text", "contentText"):
+        raw_val = payload.get(field_name)
+        if isinstance(raw_val, str) and raw_val.strip():
+            blocks = [
+                re.sub(r"\s+", " ", blk).strip()
+                for blk in re.split(r"\r?\n\s*\r?\n|\r?\n", raw_val.strip())
+                if blk.strip()
+            ]
+            if blocks:
+                return blocks
+    return []
+
+
+async def process_mobile_upload_to_l2(
+    db: DatabaseStore,
+    r2: R2StorageBackend,
+    *,
+    article_id: str,
+    payload: dict[str, Any] | None = None,
+    user_id: str = DEFAULT_USER_ID,
+    llm: LLMProvider | None = None,
+    tts: TTSProvider | None = None,
+    fsrs_engine: FSRS6Engine | None = None,
+    settings: WorkerSettings | None = None,
+    sync_mirror: StorageSyncMirror | None = None,
+    docling_converter: Any | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    now: datetime | None = None,
+) -> ArticleBundleResponse:
+    """Upgrade a mobile lightweight capture (url or raw text) via full PC L2 deep computation + TTS + mirror."""
+    cfg = settings or get_settings()
+    now_utc = normalize_utc_dt(now) or datetime.now(timezone.utc)
+    db.ensure_default_profile(UserCognitiveProfile(user_id=user_id))
+    data = dict(payload or {})
+
+    existing = db.get_article(article_id, user_id)
+    source_meta = data.get("sourceMeta") if isinstance(data.get("sourceMeta"), dict) else {}
+    url = (
+        str(
+            data.get("url")
+            or data.get("original_url")
+            or data.get("originalUrl")
+            or source_meta.get("originalUrl")
+            or (existing.original_url if existing else "")
+            or ""
+        ).strip()
+        or None
+    )
+    raw_lang = str(data.get("lang") or (existing.lang if existing else "en")).strip()
+    resolved_lang: BundleLang = (
+        raw_lang if raw_lang in ("en", "ja", "de", "tri_relay") else "en"  # type: ignore[assignment]
+    )
+    raw_domain = str(
+        data.get("domain")
+        or (existing.domain if existing else ("ai" if (url and extract_arxiv_id(url)) else "finance"))
+    ).strip()
+    resolved_domain: Domain = (
+        raw_domain if raw_domain in ("finance", "politics", "ai") else "finance"  # type: ignore[assignment]
+    )
+    resolved_title = str(
+        data.get("title") or (existing.title if existing else "") or ""
+    ).strip()
+    publisher = (
+        str(data.get("publisher") or source_meta.get("publisher") or "").strip()
+        or "Mobile Capture"
+    )
+    is_pinned = bool(
+        data.get("is_pinned", data.get("isPinned", existing.is_pinned if existing else True))
+    )
+
+    if existing is None:
+        existing = db.upsert_article(
+            StudyArticleRow(
+                id=article_id,
+                user_id=user_id,
+                funnel_stage="L1_PULSE",
+                ingest_origin="manual_url",
+                lang=resolved_lang,
+                domain=resolved_domain,
+                title=resolved_title or (url or "Mobile Capture"),
+                original_url=url,
+                is_pinned=is_pinned,
+                read_status="unread",
+                published_at=now_utc,
+                expires_at=None if is_pinned else (now_utc + timedelta(hours=72)),
+                created_at=now_utc,
+                deep_analysis_status="queued",
+            )
+        )
+
+    # Mark processing immediately so mobile UI reflects active PC computation
+    existing = db.update_article(
+        article_id,
+        user_id,
+        {"deep_analysis_status": "processing"},
+    )
+
+    try:
+        paragraphs = _extract_paragraphs_from_mobile_payload(data)
+        inline_assets: dict[int, list[InlineAsset]] = {}
+        has_pdf = False
+
+        should_fetch_url = bool(
+            url
+            and (
+                not paragraphs
+                or bool(data.get("fetch_url"))
+                or (len(paragraphs) == 1 and len(paragraphs[0]) < 80)
+            )
+            and (http_client is not None or docling_converter is not None or not cfg.is_offline_mode)
+        )
+
+        if should_fetch_url and url is not None:
+            if extract_arxiv_id(url) or url.lower().endswith(".pdf"):
+                try:
+                    cleaned, inline_assets = await clean_pdf_document(
+                        url=url,
+                        title=resolved_title or None,
+                        r2=r2,
+                        user_id=user_id,
+                        llm=llm,
+                        settings=cfg,
+                        docling_converter=docling_converter,
+                        http_client=http_client,
+                    )
+                    if cleaned.paragraphs:
+                        paragraphs = cleaned.paragraphs
+                        resolved_title = resolved_title or cleaned.title
+                        has_pdf = cleaned.has_local_pdf
+                        publisher = cleaned.publisher
+                except Exception as exc:
+                    if not paragraphs:
+                        raise IngestFetchError(
+                            f"Failed fetching PDF for mobile capture {article_id} ({url}): {exc}"
+                        ) from exc
+                    logger.warning(
+                        "PDF fetch fallback to provided raw text for mobile capture %s: %s",
+                        article_id,
+                        exc,
+                    )
+            else:
+                try:
+                    fetched_title, fetched_paras = await _fetch_url_article_paragraphs(
+                        url, http_client=http_client
+                    )
+                    resolved_title = resolved_title or fetched_title
+                    paragraphs = fetched_paras
+                except IngestFetchError:
+                    if not paragraphs:
+                        raise
+                    logger.warning(
+                        "HTML fetch failed for mobile capture %s (%s); continuing with provided raw text",
+                        article_id,
+                        url,
+                    )
+
+        if not paragraphs:
+            raise ValueError(
+                f"Mobile capture {article_id} has neither readable text nor fetchable URL content."
+            )
+
+        final_title = resolved_title or existing.title or (url or "Mobile Capture")
+        if final_title != existing.title or resolved_lang != existing.lang or resolved_domain != existing.domain:
+            existing = db.update_article(
+                article_id,
+                user_id,
+                {
+                    "title": final_title,
+                    "lang": resolved_lang,
+                    "domain": resolved_domain,
+                    "original_url": url or existing.original_url,
+                },
+            )
+
+        return await promote_item_to_l2(
+            article=existing,
+            paragraphs=paragraphs,
+            publisher=publisher,
+            db=db,
+            r2=r2,
+            user_id=user_id,
+            llm=llm,
+            tts=tts,
+            fsrs_engine=fsrs_engine,
+            settings=cfg,
+            inline_assets_by_para=inline_assets,
+            has_local_pdf=has_pdf,
+            sync_mirror=sync_mirror,
+            now=now_utc,
+        )
+    except Exception as exc:
+        logger.error("Mobile upload L2 deep analysis failed for %s: %s", article_id, exc)
+        try:
+            db.update_article(article_id, user_id, {"deep_analysis_status": "failed"})
+        except Exception:
+            logger.exception("Failed marking deep_analysis_status='failed' for %s", article_id)
+        raise
+
+
+async def process_mobile_upload_queue(
+    db: DatabaseStore,
+    r2: R2StorageBackend,
+    *,
+    user_id: str = DEFAULT_USER_ID,
+    llm: LLMProvider | None = None,
+    tts: TTSProvider | None = None,
+    fsrs_engine: FSRS6Engine | None = None,
+    settings: WorkerSettings | None = None,
+    sync_mirror: StorageSyncMirror | None = None,
+    docling_converter: Any | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Consume all mobile staged uploads and queued DB captures through full PC L2 deep compute."""
+    cfg = settings or get_settings()
+    mirror = sync_mirror or StorageSyncMirror(settings=cfg)
+    succeeded_ids: list[str] = []
+    failed_ids: list[str] = []
+    errors: dict[str, str] = {}
+    handled_ids: set[str] = set()
+
+    async def _on_staged_upload(
+        aid: str,
+        payload: dict[str, Any],
+        _raw: bytes,
+    ) -> bool:
+        handled_ids.add(aid)
+        try:
+            await process_mobile_upload_to_l2(
+                db,
+                r2,
+                article_id=aid,
+                payload=payload,
+                user_id=user_id,
+                llm=llm,
+                tts=tts,
+                fsrs_engine=fsrs_engine,
+                settings=cfg,
+                sync_mirror=mirror,
+                docling_converter=docling_converter,
+                http_client=http_client,
+                now=now,
+            )
+            succeeded_ids.append(aid)
+            return True
+        except Exception as exc:
+            failed_ids.append(aid)
+            errors[aid] = str(exc)[:240]
+            return False
+
+    await mirror.consume_mobile_uploaded_bundles(
+        db,
+        r2,
+        user_id=user_id,
+        on_mobile_upload=_on_staged_upload,
+        return_payloads=True,
+    )
+
+    # Also pick up DB rows directly queued with deep_analysis_status='queued' (without staging JSON)
+    try:
+        db_articles = db.list_articles(user_id, limit=100)
+    except Exception:
+        db_articles = []
+
+    for art in db_articles:
+        if art.id in handled_ids or art.deep_analysis_status != "queued":
+            continue
+        handled_ids.add(art.id)
+        fallback_payload: dict[str, Any] = {
+            "article_id": art.id,
+            "title": art.title,
+            "url": art.original_url,
+            "lang": art.lang,
+            "domain": art.domain,
+            "is_pinned": art.is_pinned,
+        }
+        if art.r2_bundle_key:
+            try:
+                existing_bundle = r2.get_json(art.r2_bundle_key)
+                if isinstance(existing_bundle, dict) and existing_bundle.get("paragraphs"):
+                    fallback_payload["paragraphs"] = existing_bundle["paragraphs"]
+            except Exception:
+                pass
+        try:
+            await process_mobile_upload_to_l2(
+                db,
+                r2,
+                article_id=art.id,
+                payload=fallback_payload,
+                user_id=user_id,
+                llm=llm,
+                tts=tts,
+                fsrs_engine=fsrs_engine,
+                settings=cfg,
+                sync_mirror=mirror,
+                docling_converter=docling_converter,
+                http_client=http_client,
+                now=now,
+            )
+            succeeded_ids.append(art.id)
+        except Exception as exc:
+            failed_ids.append(art.id)
+            errors[art.id] = str(exc)[:240]
+
+    return {
+        "processed_count": len(succeeded_ids),
+        "article_ids": succeeded_ids,
+        "failed_ids": failed_ids,
+        "errors": errors,
+    }
+
+
 __all__ = [
     "DEFAULT_SOURCE_CATALOG",
+    "IngestFetchError",
     "RawIngestItem",
     "cluster_same_event_items",
     "ingest_bookmarklet",
     "ingest_pdf_bytes",
     "ingest_url",
+    "process_mobile_upload_queue",
+    "process_mobile_upload_to_l2",
     "promote_item_to_l2",
     "run_ingest_pipeline",
     "seed_default_subscriptions",

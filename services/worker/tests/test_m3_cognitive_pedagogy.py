@@ -286,7 +286,7 @@ async def test_5zone_sla_no_fake_translation_and_independent_primer_opus(tmp_pat
             )
         )
 
-        # Promote to L2 offline (no LLM) -> verify honest pending translation + independent primer.opus!
+        # Promote to L2 offline (no LLM) -> verify honest pending translation + NO primer.opus!
         res = await promote_item_to_l2(
             article=curr_art,
             paragraphs=[
@@ -300,21 +300,21 @@ async def test_5zone_sla_no_fake_translation_and_independent_primer_opus(tmp_pat
             settings=cfg,
         )
         bundle = res.bundle
+        assert bundle.bundleVersion == "1.1"
         assert bundle.coverageSummary is not None
-        assert bundle.preReadingPrimer is not None
-        assert bundle.preReadingPrimer.primerAudioKey is not None
-        assert r2.exists(bundle.preReadingPrimer.primerAudioKey)
+        # Honest offline mode: no fabricated primer/post-reading templates & no primer.opus!
+        assert bundle.preReadingPrimer is None
+        assert bundle.postReadingLoop is None
         assert bundle.continuityDiff is not None
         assert bundle.continuityDiff.previousArticleId == prior_art.id
-        assert bundle.postReadingLoop is not None
-        assert bundle.audioChapters is not None and len(bundle.audioChapters) == 2
-        assert bundle.audioChapters[0].kind == "primer"
-        assert bundle.audioChapters[1].kind == "narration"
-        assert bundle.audioChapters[1].startSec == 0.0
-        # Narration sentence timings stay 0.0s-anchored (never shifted by primer!)
+        assert bundle.audioChapters is not None and len(bundle.audioChapters) == 1
+        assert bundle.audioChapters[0].kind == "narration"
+        assert bundle.audioChapters[0].startSec == 0.0
+        # Narration sentence timings stay 0.0s-anchored
         assert bundle.paragraphs[0].sentences[0].audioStartSec == 0.0
         # Honest offline mode: NO fake "【要点直译】" pseudo-translation!
         for para in bundle.paragraphs:
+            assert para.isFoldedL1Concept is False
             for sent in para.sentences:
                 assert "【要点直译】" not in sent.zhTranslation
                 assert sent.zhTranslation == ""

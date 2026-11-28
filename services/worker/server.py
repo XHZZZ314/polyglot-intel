@@ -6,6 +6,7 @@ import base64
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from pathlib import Path
 import re
 import statistics
@@ -37,9 +38,11 @@ from pipelines.flag_prewarmer import (
 )
 from pipelines.fsrs_engine import FSRS6Engine
 from pipelines.ingest_funnel import (
+    IngestFetchError,
     ingest_bookmarklet,
     ingest_pdf_bytes,
     ingest_url,
+    process_mobile_upload_queue,
     run_ingest_pipeline,
 )
 from pipelines.metrics_snapshot import (
@@ -55,7 +58,10 @@ from pipelines.podcast_feed import (
     configure_r2_abort_multipart_lifecycle,
     publish_podcast_feed,
 )
-from pipelines.sla_annotator import translate_sentence_realtime
+from pipelines.sla_annotator import (
+    lookup_word_in_context,
+    translate_sentence_realtime,
+)
 from providers.antigravity_provider import AntigravityProvider
 from providers.gemini_api_provider import GeminiAPIProvider
 from providers.llm_base import LLMProvider
@@ -67,7 +73,7 @@ from providers.storage_r2 import (
     create_r2_store,
     validate_r2_key,
 )
-from providers.storage_sync import StorageSyncMirror
+from providers.storage_sync import StorageSyncMirror, write_bundle_and_mirror
 from providers.transcribe_provider import TranscribeProvider
 from providers.tts_provider import TTSProvider
 from scheduler import WorkerScheduler
@@ -75,6 +81,7 @@ from schemas import (
     ArticleBundleResponse,
     ArticleListResponse,
     ArticleResponse,
+    BundleLang,
     CommuteFlagRow,
     CommuteInboxResponse,
     ConceptHeatmapCell,
@@ -102,6 +109,8 @@ from schemas import (
     JobAcceptedResponse,
     KanaPhonicsMatrix,
     LexicalLedgerRow,
+    LookupWordRequest,
+    LookupWordResponse,
     MetabolizeResponse,
     ReadingSessionTelemetryRequest,
     RunFlagPrewarmerResponse,
@@ -138,9 +147,17 @@ _CORS_ORIGINS: list[str] = [
     "https://localhost",
 ]
 
+logger = logging.getLogger(__name__)
+
 _MEDIA_CONTENT_TYPES: dict[str, str] = {
     ".opus": "audio/ogg",
     ".ogg": "audio/ogg",
+    ".webm": "audio/webm",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".aac": "audio/aac",
     ".json": "application/json",
     ".webp": "image/webp",
     ".png": "image/png",
@@ -149,6 +166,32 @@ _MEDIA_CONTENT_TYPES: dict[str, str] = {
     ".md": "text/markdown; charset=utf-8",
     ".svg": "image/svg+xml",
 }
+
+_VOICE_MEMO_MIME_MAP: dict[str, tuple[str, str]] = {
+    "": (".opus", "audio/ogg"),
+    "audio/ogg": (".opus", "audio/ogg"),
+    "audio/opus": (".opus", "audio/ogg"),
+    "audio/webm": (".webm", "audio/webm"),
+    "audio/mp4": (".m4a", "audio/mp4"),
+    "audio/m4a": (".m4a", "audio/mp4"),
+    "audio/x-m4a": (".m4a", "audio/mp4"),
+    "audio/aac": (".aac", "audio/aac"),
+    "audio/mpeg": (".mp3", "audio/mpeg"),
+    "audio/mp3": (".mp3", "audio/mpeg"),
+    "audio/wav": (".wav", "audio/wav"),
+    "audio/x-wav": (".wav", "audio/wav"),
+    "audio/wave": (".wav", "audio/wav"),
+}
+
+
+def _resolve_voice_memo_ext_and_mime(raw_mime: str | None) -> tuple[str, str]:
+    base_mime = (raw_mime or "").split(";", 1)[0].strip().lower()
+    if base_mime in _VOICE_MEMO_MIME_MAP:
+        return _VOICE_MEMO_MIME_MAP[base_mime]
+    if base_mime.startswith("audio/"):
+        subtype = re.sub(r"[^a-z0-9]+", "", base_mime.split("/", 1)[1])[:8]
+        return (f".{subtype}" if subtype else ".bin", base_mime)
+    return (".opus", "audio/ogg")
 
 
 def _validate_uuid_param(value: str | None, *, default: str | None = None, label: str = "user_id") -> str:
@@ -314,6 +357,8 @@ def create_app(
     feed_fetcher: Any | None = None,
     audio_fetcher: Any | None = None,
     docling_converter: Any | None = None,
+    http_client: Any | None = None,
+    sync_mirror: StorageSyncMirror | None = None,
     rate_limiter: TokenBucketRateLimiter | None = None,
     start_scheduler: bool | None = None,
 ) -> FastAPI:
@@ -337,20 +382,22 @@ def create_app(
             _state["r2"] = create_r2_store(cfg)
         return _state["r2"]
 
-    llm_provider = _resolve_llm_provider(cfg, llm)
-    tts_provider = tts or TTSProvider(
-        settings=cfg,
-        backend="offline" if cfg.is_offline_mode else "auto",
-    )
-    transcribe_provider = transcribe or TranscribeProvider(settings=cfg)
-    sync_mirror = StorageSyncMirror(settings=cfg)
+    sync_mirror = sync_mirror or StorageSyncMirror(settings=cfg)
+    # Never pin default TTS/Transcribe instances at startup; only pin explicit caller/test injections.
     model_router = ModelRouter(
         settings=cfg,
-        tts_provider=tts_provider,
-        transcribe_provider=transcribe_provider,
+        tts_provider=tts,
+        transcribe_provider=transcribe,
     )
-    if llm is None and llm_provider is not None:
-        llm_provider = model_router
+    # ALWAYS pass model_router dynamically when no explicit test llm is injected (never lock llm_provider=None!).
+    llm_provider: LLMProvider = llm if llm is not None else model_router
+
+    def _get_tts() -> TTSProvider:
+        return tts if tts is not None else model_router.get_tts_provider()
+
+    def _get_transcribe() -> TranscribeProvider:
+        return transcribe if transcribe is not None else model_router.get_transcribe_provider()
+
     fsrs = fsrs_engine or FSRS6Engine()
 
     def _hydrate_router_from_db(uid: str) -> None:
@@ -379,13 +426,15 @@ def create_app(
                 user_id=uid,
                 max_l2=3,
                 llm=llm_provider,
-                tts=tts_provider,
-                transcribe=transcribe_provider,
+                tts=_get_tts(),
+                transcribe=_get_transcribe(),
                 fsrs_engine=fsrs,
                 settings=cfg,
+                sync_mirror=sync_mirror,
                 feed_fetcher=feed_fetcher,
                 audio_fetcher=audio_fetcher,
                 docling_converter=docling_converter,
+                http_client=http_client,
             )
             ctx.update_checkpoint(stage="digest", l2_count=ingest_res.l2_count)
             digest_res = await run_morning_digest(
@@ -393,7 +442,7 @@ def create_app(
                 _get_r2(),
                 user_id=uid,
                 llm=llm_provider,
-                tts=tts_provider,
+                tts=_get_tts(),
                 settings=cfg,
             )
             ctx.update_checkpoint(stage="metabolize", digest_article_id=digest_res.article.id)
@@ -448,17 +497,26 @@ def create_app(
 
     async def _periodic_prewarm(uid: str, _owner_run_id: str) -> int:
         try:
-            await sync_mirror.consume_mobile_uploaded_bundles(
-                _get_db(), _get_r2(), user_id=uid
+            await process_mobile_upload_queue(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                llm=llm_provider,
+                tts=_get_tts(),
+                fsrs_engine=fsrs,
+                settings=cfg,
+                sync_mirror=sync_mirror,
+                docling_converter=docling_converter,
+                http_client=http_client,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Periodic mobile upload queue processing failed: %s", exc)
         res = await run_flag_prewarmer(
             _get_db(),
             _get_r2(),
             user_id=uid,
             llm=llm_provider,
-            transcribe=transcribe_provider,
+            transcribe=_get_transcribe(),
             settings=cfg,
             sync_mirror=sync_mirror,
         )
@@ -524,22 +582,25 @@ def create_app(
     app.state.r2 = r2
     app.state.llm = llm_provider
     app.state.model_router = model_router
-    app.state.tts = tts_provider
-    app.state.transcribe = transcribe_provider
+    app.state.sync_mirror = sync_mirror
+    app.state.tts = _get_tts()
+    app.state.transcribe = _get_transcribe()
     app.state.fsrs_engine = fsrs
 
     # 1. GET /health
     @app.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
+        active_tts = _get_tts()
+        active_tr = _get_transcribe()
         return HealthResponse(
             status="ok",
             cpu_only=cfg.cpu_only,
             mode=cfg.effective_mode,
             providers={
-                "llm": llm_provider.provider_name if llm_provider else "offline",
-                "llm_available": bool(llm_provider and llm_provider.is_available()),
-                "tts": tts_provider.backend,
-                "transcribe": transcribe_provider.model,
+                "llm": llm_provider.provider_name,
+                "llm_available": bool(llm_provider.is_available()),
+                "tts": active_tts.backend,
+                "transcribe": active_tr.model,
                 "r2": "local" if cfg.is_offline_mode or not cfg.is_r2_configured else "s3",
                 "db": "offline_sqlite" if cfg.is_offline_mode else "supabase",
             },
@@ -629,21 +690,28 @@ def create_app(
     @app.post("/api/ingest/url", response_model=ArticleBundleResponse)
     async def api_ingest_url(req: IngestUrlRequest) -> ArticleBundleResponse:
         uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
-        return await ingest_url(
-            _get_db(),
-            _get_r2(),
-            url=req.url,
-            user_id=uid,
-            domain=req.domain,
-            lang=req.lang,
-            title=req.title,
-            is_pinned=req.is_pinned,
-            llm=llm_provider,
-            tts=tts_provider,
-            fsrs_engine=fsrs,
-            settings=cfg,
-            docling_converter=docling_converter,
-        )
+        try:
+            return await ingest_url(
+                _get_db(),
+                _get_r2(),
+                url=req.url,
+                user_id=uid,
+                domain=req.domain,
+                lang=req.lang,
+                title=req.title,
+                is_pinned=req.is_pinned,
+                llm=llm_provider,
+                tts=_get_tts(),
+                fsrs_engine=fsrs,
+                settings=cfg,
+                sync_mirror=sync_mirror,
+                docling_converter=docling_converter,
+                http_client=http_client,
+            )
+        except IngestFetchError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # 5. POST /api/ingest/bookmarklet
     @app.post("/api/ingest/bookmarklet", response_model=ArticleBundleResponse)
@@ -651,20 +719,27 @@ def create_app(
         req: IngestBookmarkletRequest,
     ) -> ArticleBundleResponse:
         uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
-        return await ingest_bookmarklet(
-            _get_db(),
-            _get_r2(),
-            url=req.url,
-            user_id=uid,
-            title=req.title,
-            content_text=req.content_text,
-            domain=req.domain,
-            lang=req.lang,
-            llm=llm_provider,
-            tts=tts_provider,
-            fsrs_engine=fsrs,
-            settings=cfg,
-        )
+        try:
+            return await ingest_bookmarklet(
+                _get_db(),
+                _get_r2(),
+                url=req.url,
+                user_id=uid,
+                title=req.title,
+                content_text=req.content_text,
+                domain=req.domain,
+                lang=req.lang,
+                llm=llm_provider,
+                tts=_get_tts(),
+                fsrs_engine=fsrs,
+                settings=cfg,
+                sync_mirror=sync_mirror,
+                http_client=http_client,
+            )
+        except IngestFetchError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # 6. POST /api/ingest/pdf
     @app.post("/api/ingest/pdf", response_model=ArticleBundleResponse)
@@ -672,6 +747,7 @@ def create_app(
         file: UploadFile = File(...),
         user_id: str | None = Form(default=None),
         domain: Domain | None = Form(default=None),
+        lang: BundleLang | None = Form(default=None),
         title: str | None = Form(default=None),
     ) -> ArticleBundleResponse:
         uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
@@ -691,11 +767,13 @@ def create_app(
                 filename=file.filename or "document.pdf",
                 user_id=uid,
                 domain=domain,
+                lang=lang,
                 title=title,
                 llm=llm_provider,
-                tts=tts_provider,
+                tts=_get_tts(),
                 fsrs_engine=fsrs,
                 settings=cfg,
+                sync_mirror=sync_mirror,
                 docling_converter=docling_converter,
             )
         except ValueError as exc:
@@ -722,13 +800,15 @@ def create_app(
                 user_id=uid,
                 max_l2=max_l2,
                 llm=llm_provider,
-                tts=tts_provider,
-                transcribe=transcribe_provider,
+                tts=_get_tts(),
+                transcribe=_get_transcribe(),
                 fsrs_engine=fsrs,
                 settings=cfg,
+                sync_mirror=sync_mirror,
                 feed_fetcher=feed_fetcher,
                 audio_fetcher=audio_fetcher,
                 docling_converter=docling_converter,
+                http_client=http_client,
             )
             ctx.update_checkpoint(stage="done", l2_count=res.l2_count)
             return res.model_dump(mode="json")
@@ -741,13 +821,15 @@ def create_app(
                     user_id=uid,
                     max_l2=max_l2,
                     llm=llm_provider,
-                    tts=tts_provider,
-                    transcribe=transcribe_provider,
+                    tts=_get_tts(),
+                    transcribe=_get_transcribe(),
                     fsrs_engine=fsrs,
                     settings=cfg,
+                    sync_mirror=sync_mirror,
                     feed_fetcher=feed_fetcher,
                     audio_fetcher=audio_fetcher,
                     docling_converter=docling_converter,
+                    http_client=http_client,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -778,7 +860,7 @@ def create_app(
                 _get_r2(),
                 user_id=uid,
                 llm=llm_provider,
-                tts=tts_provider,
+                tts=_get_tts(),
                 settings=cfg,
             )
             ctx.update_checkpoint(stage="done", article_id=res.article.id)
@@ -790,7 +872,7 @@ def create_app(
                 _get_r2(),
                 user_id=uid,
                 llm=llm_provider,
-                tts=tts_provider,
+                tts=_get_tts(),
                 settings=cfg,
             )
             return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
@@ -820,8 +902,9 @@ def create_app(
                 _get_r2(),
                 user_id=uid,
                 llm=llm_provider,
-                transcribe=transcribe_provider,
+                transcribe=_get_transcribe(),
                 settings=cfg,
+                sync_mirror=sync_mirror,
             )
             ctx.update_checkpoint(stage="done", processed_count=res.processed_count)
             return res.model_dump(mode="json")
@@ -833,8 +916,9 @@ def create_app(
                     _get_r2(),
                     user_id=uid,
                     llm=llm_provider,
-                    transcribe=transcribe_provider,
+                    transcribe=_get_transcribe(),
                     settings=cfg,
+                    sync_mirror=sync_mirror,
                 )
             except PermissionError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -908,7 +992,8 @@ def create_app(
         uid = _validate_uuid_param(
             req.user_id if req else None, default=cfg.user_id, label="user_id"
         )
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        # Align daily job_key date strictly with configured local schedule_timezone (matches WorkerScheduler!)
+        date_str = cfg.local_date_str()
         return await _get_job_runner().submit_job(
             user_id=uid,
             job_key=JobRunner.build_daily_job_key(uid, date_str),
@@ -916,6 +1001,47 @@ def create_app(
             runner=_make_daily_pipeline_runner(uid),
             initial_checkpoint={"date": date_str, "trigger": "manual"},
         )
+
+    # 10b-2. POST /api/pipelines/process-mobile-queue (Process mobile lightweight captures -> full PC L2)
+    @app.post("/api/pipelines/process-mobile-queue")
+    async def api_process_mobile_queue(
+        req: UserScopedRequest | None = Body(default=None),
+        sync: bool = Query(default=False),
+    ) -> Response:
+        uid = _validate_uuid_param(
+            req.user_id if req else None, default=cfg.user_id, label="user_id"
+        )
+
+        async def _run_queue() -> dict[str, Any]:
+            return await process_mobile_upload_queue(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                llm=llm_provider,
+                tts=_get_tts(),
+                fsrs_engine=fsrs,
+                settings=cfg,
+                sync_mirror=sync_mirror,
+                docling_converter=docling_converter,
+                http_client=http_client,
+            )
+
+        if sync:
+            return JSONResponse(status_code=200, content=await _run_queue())
+
+        async def _exec(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="mobile_queue")
+            res = await _run_queue()
+            ctx.update_checkpoint(stage="done", processed_count=res["processed_count"])
+            return res
+
+        accepted = await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_adhoc_job_key(uid, "process_mobile_queue"),
+            job_type="process_mobile_queue",
+            runner=_exec,
+        )
+        return JSONResponse(status_code=202, content=accepted.model_dump(mode="json"))
 
     # 10c. GET /api/jobs/{job_id}
     @app.get("/api/jobs/{job_id}", response_model=WorkerJobRunRow)
@@ -1100,8 +1226,16 @@ def create_app(
                     status_code=422, detail="Invalid base64 voice_memo_base64 payload"
                 ) from exc
             if memo_bytes:
-                memo_r2_key = build_memo_audio_key(uid, flag_id)
-                _get_r2().put_bytes(memo_r2_key, memo_bytes, content_type="audio/ogg")
+                memo_ext, memo_mime = _resolve_voice_memo_ext_and_mime(
+                    req.voice_memo_mime_type
+                )
+                base_memo_key = build_memo_audio_key(uid, flag_id)
+                memo_r2_key = (
+                    base_memo_key
+                    if memo_ext == ".opus"
+                    else f"{base_memo_key[:-5]}{memo_ext}"
+                )
+                _get_r2().put_bytes(memo_r2_key, memo_bytes, content_type=memo_mime)
 
         # SPEC.md §3: flagging an article automatically pins it (is_pinned=True, expires_at=None)
         _get_db().update_article(
@@ -1212,7 +1346,7 @@ def create_app(
     @app.post("/api/tts/preview", response_model=TtsPreviewResponse)
     async def api_tts_preview(req: TtsPreviewRequest) -> TtsPreviewResponse:
         try:
-            opus_bytes, duration_sec = await tts_provider.synthesize_preview(
+            opus_bytes, duration_sec = await _get_tts().synthesize_preview(
                 req.text,
                 lang=req.lang,
                 style=req.style,
@@ -1365,7 +1499,7 @@ def create_app(
         "/api/dossiers/{dossier_id}/export-markdown",
         response_model=ExportMarkdownResponse,
     )
-    def api_export_dossier_markdown(
+    async def api_export_dossier_markdown(
         dossier_id: str,
         req: UserScopedRequest | None = Body(default=None),
     ) -> ExportMarkdownResponse:
@@ -1396,12 +1530,9 @@ def create_app(
         markdown = _build_dossier_markdown(dossier, cards, articles_by_id, exported_at)
         target_path.write_text(markdown, encoding="utf-8")
         try:
-            import asyncio
-
-            loop = asyncio.get_running_loop()
-            loop.create_task(sync_mirror.mirror_vault_markdown(uid, safe_slug, markdown))
-        except RuntimeError:
-            pass
+            await sync_mirror.mirror_vault_markdown(uid, safe_slug, markdown)
+        except Exception as exc:
+            logger.warning("polyglot-sync vault mirror failed for %s: %s", safe_slug, exc)
 
         for card in cards:
             _get_db().update_thesis_card(
@@ -1475,11 +1606,24 @@ def create_app(
         bundle = StudyBundle.model_validate(payload)
         target_raw = req.raw_text
         found_sent = False
-        for para in bundle.paragraphs:
-            for sent in para.sentences:
+        paragraph_text: str | None = None
+        prev_sentence: str | None = None
+        next_sentence: str | None = None
+
+        for p_idx, para in enumerate(bundle.paragraphs):
+            for s_idx, sent in enumerate(para.sentences):
                 if sent.sid == req.sentence_id:
                     found_sent = True
                     target_raw = target_raw or sent.rawText
+                    paragraph_text = " ".join(s.rawText for s in para.sentences)
+                    if s_idx > 0:
+                        prev_sentence = para.sentences[s_idx - 1].rawText
+                    elif p_idx > 0 and bundle.paragraphs[p_idx - 1].sentences:
+                        prev_sentence = bundle.paragraphs[p_idx - 1].sentences[-1].rawText
+                    if s_idx + 1 < len(para.sentences):
+                        next_sentence = para.sentences[s_idx + 1].rawText
+                    elif p_idx + 1 < len(bundle.paragraphs) and bundle.paragraphs[p_idx + 1].sentences:
+                        next_sentence = bundle.paragraphs[p_idx + 1].sentences[0].rawText
                     break
             if found_sent:
                 break
@@ -1493,9 +1637,18 @@ def create_app(
             lang=core_lang,
             mode=req.mode,
             llm=llm_provider,
+            article_title=bundle.title,
+            paragraph_text=paragraph_text,
+            prev_sentence=prev_sentence,
+            next_sentence=next_sentence,
+            glossary=(
+                bundle.articleOverview.glossary
+                if bundle.articleOverview is not None
+                else None
+            ),
         )
 
-        # Write back updated sentence translation to R2 bundle JSON & bump bundle_updated_at!
+        # Write back updated sentence translation to BOTH R2 and polyglot-sync & bump bundle_updated_at!
         if found_sent and zh_text:
             updated_paras = []
             for para in bundle.paragraphs:
@@ -1515,12 +1668,15 @@ def create_app(
                         new_sents.append(sent)
                 updated_paras.append(para.model_copy(update={"sentences": new_sents}))
             updated_bundle = bundle.model_copy(update={"paragraphs": updated_paras})
-            _get_r2().put_json(
-                article.r2_bundle_key,
-                updated_bundle.model_dump(mode="json", by_alias=True),
-            )
-            db_store.update_article(
-                aid, uid, {"bundle_updated_at": datetime.now(timezone.utc)}
+            await write_bundle_and_mirror(
+                _get_r2(),
+                article_id=aid,
+                bundle=updated_bundle,
+                user_id=uid,
+                sync_mirror=sync_mirror,
+                settings=cfg,
+                r2_bundle_key=article.r2_bundle_key,
+                db=db_store,
             )
 
         return TranslateSentenceResponse(
@@ -1531,6 +1687,47 @@ def create_app(
             translation_status=status,
             ai_meta=meta,
         )
+
+    # 20d-2. POST /api/articles/{article_id}/lookup-word (Live contextual word/phrase lookup + bundle write-back)
+    @app.post(
+        "/api/articles/{article_id}/lookup-word",
+        response_model=LookupWordResponse,
+    )
+    async def api_lookup_word(
+        article_id: str,
+        req: LookupWordRequest,
+    ) -> LookupWordResponse:
+        aid = _validate_uuid_param(article_id, label="article_id")
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        db_store = _get_db()
+        article = db_store.get_article(aid, uid)
+        if article is None or not article.r2_bundle_key:
+            raise HTTPException(status_code=404, detail=f"Bundle not found for article {aid}")
+        try:
+            payload = _get_r2().get_json(article.r2_bundle_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404, detail=f"Bundle object missing in R2 for article {aid}"
+            ) from exc
+
+        bundle = StudyBundle.model_validate(payload)
+        result, bundle_mutated = await lookup_word_in_context(
+            bundle,
+            req,
+            llm=llm_provider,
+        )
+        if bundle_mutated:
+            await write_bundle_and_mirror(
+                _get_r2(),
+                article_id=aid,
+                bundle=bundle,
+                user_id=uid,
+                sync_mirror=sync_mirror,
+                settings=cfg,
+                r2_bundle_key=article.r2_bundle_key,
+                db=db_store,
+            )
+        return result
 
     # 20e. GET /api/error-profile & POST /api/error-profile/apply (M3 n>=10 weekly error profiler)
     @app.get("/api/error-profile", response_model=ErrorProfileAdvisoryResponse)

@@ -344,8 +344,9 @@ async def test_f10_post_llm_attention_budget_clamp_tiers_xray_folding_and_schema
         _validate_bundle_against_json_schema(bundle)
 
         assert "yield_curve_inversion" in bundle.executivePulse.knownConceptsFolded
-        assert bundle.paragraphs[0].isFoldedL1Concept is True
-        assert bundle.paragraphs[0].foldedSummaryZh is not None
+        # Auto-folding paragraphs is disabled: prose always stays unfolded!
+        assert bundle.paragraphs[0].isFoldedL1Concept is False
+        assert bundle.paragraphs[0].foldedSummaryZh is None
 
         total_targets = 0
         seen_lemmas: list[str] = []

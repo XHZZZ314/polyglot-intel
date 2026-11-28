@@ -56,11 +56,7 @@ class WorkerScheduler:
         self._stop_event = asyncio.Event()
 
     def _local_now(self) -> datetime:
-        try:
-            tz = ZoneInfo(self._settings.schedule_timezone)
-        except Exception:
-            tz = timezone.utc
-        return datetime.now(tz)
+        return self._settings.local_now()
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -198,33 +194,56 @@ class WorkerScheduler:
         return self._db.upsert_worker_node(row)
 
     def replay_fsrs_inbox(self, user_id: str, *, limit: int = 100) -> int:
-        """Consume unprocessed append-only rows from fsrs_event_inbox via Python FSRS6Engine."""
+        """Consume unprocessed append-only rows from fsrs_event_inbox with per-event error isolation."""
         pending = self._db.list_unprocessed_fsrs_inbox(user_id, limit=limit)
         if not pending:
             return 0
 
-        events: list[FsrsEventItem] = []
-        valid_ids: list[str] = []
-        invalid_ids: list[str] = []
+        applied = 0
+        done_ids: list[str] = []
+
         for row in pending:
             event_id = str(row["event_id"])
             payload = dict(row.get("payload_json") or {})
             payload.setdefault("event_id", event_id)
             try:
-                events.append(FsrsEventItem.model_validate(payload))
-                valid_ids.append(event_id)
-            except Exception:
-                invalid_ids.append(event_id)
+                event = FsrsEventItem.model_validate(payload)
+            except Exception as exc:
+                logger.warning(
+                    "Dropping schema-invalid FSRS inbox event %s for user %s: %s",
+                    event_id,
+                    user_id,
+                    exc,
+                )
+                done_ids.append(event_id)
+                continue
 
-        applied = 0
-        if events:
-            req = FsrsEventsRequest(user_id=user_id, events=events)
-            res = self._fsrs_engine.apply_events(self._db, req)
-            applied = res.applied
-            self._db.mark_fsrs_inbox_processed(user_id, valid_ids)
+            try:
+                req = FsrsEventsRequest(user_id=user_id, events=[event])
+                res = self._fsrs_engine.apply_events(self._db, req)
+                applied += res.applied
+                done_ids.append(event_id)
+            except (KeyError, ValueError) as exc:
+                # Permanent failure (e.g., deleted/missing thesis_card or missing lemma): isolate & mark processed
+                logger.warning(
+                    "Isolating unreplayable FSRS inbox event %s (kind=%s) for user %s: %s",
+                    event_id,
+                    event.kind,
+                    user_id,
+                    exc,
+                )
+                done_ids.append(event_id)
+            except Exception as exc:
+                # Transient failure: leave unprocessed for retry, but continue replaying remaining events
+                logger.warning(
+                    "Transient error replaying FSRS inbox event %s for user %s (will retry): %s",
+                    event_id,
+                    user_id,
+                    exc,
+                )
 
-        if invalid_ids:
-            self._db.mark_fsrs_inbox_processed(user_id, invalid_ids)
+        if done_ids:
+            self._db.mark_fsrs_inbox_processed(user_id, done_ids)
 
         return applied
 
