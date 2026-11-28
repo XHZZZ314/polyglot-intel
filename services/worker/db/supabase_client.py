@@ -23,6 +23,8 @@ from config import DEFAULT_USER_ID, UserCognitiveProfile, WorkerSettings, get_se
 from schemas import (
     CommuteFlagRow,
     ConceptLedgerRow,
+    DailyMetricsSnapshotRow,
+    DailyStudyPlanRow,
     DossierRow,
     LexicalLedgerRow,
     PulseSummaryZh,
@@ -461,6 +463,30 @@ class DatabaseStore(ABC):
     def rotate_podcast_feed_token(self, user_id: str) -> str:
         raise NotImplementedError
 
+    # --- v3.0 Daily Study Plans & Real Metrics Snapshots (M3) ---
+    def get_daily_study_plan(
+        self, user_id: str, plan_date: str, mode: str = "FOCUS_20M"
+    ) -> DailyStudyPlanRow | None:
+        raise NotImplementedError
+
+    def upsert_daily_study_plan(self, row: DailyStudyPlanRow) -> DailyStudyPlanRow:
+        raise NotImplementedError
+
+    def get_daily_metrics_snapshot(
+        self, user_id: str, snapshot_date: str
+    ) -> DailyMetricsSnapshotRow | None:
+        raise NotImplementedError
+
+    def upsert_daily_metrics_snapshot(
+        self, row: DailyMetricsSnapshotRow
+    ) -> DailyMetricsSnapshotRow:
+        raise NotImplementedError
+
+    def list_daily_metrics_snapshots(
+        self, user_id: str, *, limit: int = 30
+    ) -> list[DailyMetricsSnapshotRow]:
+        raise NotImplementedError
+
     def close(self) -> None:  # pragma: no cover - optional lifecycle hook
         return None
 
@@ -671,6 +697,31 @@ CREATE TABLE IF NOT EXISTS worker_ai_routing_config (
     config_version INTEGER NOT NULL DEFAULT 1,
     podcast_feed_token TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_study_plans (
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    plan_date TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('COMMUTE_10M', 'FOCUS_20M', 'DEEP_45M')),
+    plan_json TEXT NOT NULL DEFAULT '{}',
+    ai_meta TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, plan_date, mode)
+);
+
+CREATE TABLE IF NOT EXISTS daily_metrics_snapshots (
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    snapshot_date TEXT NOT NULL,
+    real_coverage_pct REAL,
+    coverage_is_estimated INTEGER NOT NULL DEFAULT 1,
+    scaffolds_per_1k REAL,
+    reading_wpm REAL,
+    articles_completed INTEGER NOT NULL DEFAULT 0,
+    focus_minutes REAL NOT NULL DEFAULT 0.0,
+    ai_stats_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, snapshot_date)
 );
 """
 
@@ -1338,6 +1389,7 @@ class OfflineSupabaseStore(DatabaseStore):
         next_review_at = normalize_utc_iso(row.next_review_at) or normalize_utc_iso(
             _utc_now()
         )
+        updated_at = normalize_utc_iso(row.updated_at) or normalize_utc_iso(_utc_now())
         with self._lock:
             self._assert_row_ownership("lexical_ledger", row.id, row.user_id)
             self._conn.execute(
@@ -1346,8 +1398,10 @@ class OfflineSupabaseStore(DatabaseStore):
                     id, user_id, lang, lemma, surface_forms, pos_or_kind,
                     zh_core_gloss, spoken_counterpart, false_friend_note,
                     scaffold_tier, fsrs_state, fsrs_stability, fsrs_difficulty,
-                    reps, lapses, last_review_at, next_review_at, fsrs_card_raw
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reps, lapses, last_review_at, next_review_at, fsrs_card_raw,
+                    explicit_reps, implicit_reps, triage_origin, bridge_source_lang,
+                    error_category_tag, leech_rehab_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id, lang, lemma) DO UPDATE SET
                     surface_forms = excluded.surface_forms,
                     pos_or_kind = excluded.pos_or_kind,
@@ -1362,7 +1416,14 @@ class OfflineSupabaseStore(DatabaseStore):
                     lapses = excluded.lapses,
                     last_review_at = excluded.last_review_at,
                     next_review_at = excluded.next_review_at,
-                    fsrs_card_raw = excluded.fsrs_card_raw
+                    fsrs_card_raw = excluded.fsrs_card_raw,
+                    explicit_reps = excluded.explicit_reps,
+                    implicit_reps = excluded.implicit_reps,
+                    triage_origin = excluded.triage_origin,
+                    bridge_source_lang = excluded.bridge_source_lang,
+                    error_category_tag = excluded.error_category_tag,
+                    leech_rehab_count = excluded.leech_rehab_count,
+                    updated_at = excluded.updated_at
                 """,
                 (
                     row.id,
@@ -1383,6 +1444,13 @@ class OfflineSupabaseStore(DatabaseStore):
                     last_review_at,
                     next_review_at,
                     _json_dumps(row.fsrs_card_raw),
+                    row.explicit_reps,
+                    row.implicit_reps,
+                    row.triage_origin,
+                    row.bridge_source_lang,
+                    row.error_category_tag,
+                    row.leech_rehab_count,
+                    updated_at,
                 ),
             )
             saved = self.get_lexical_entry(row.user_id, row.lang, row.lemma)
@@ -2274,6 +2342,145 @@ class OfflineSupabaseStore(DatabaseStore):
             podcast_feed_token=new_token,
         )
         return new_token
+
+    def get_daily_study_plan(
+        self, user_id: str, plan_date: str, mode: str = "FOCUS_20M"
+    ) -> DailyStudyPlanRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM daily_study_plans WHERE user_id = ? AND plan_date = ? AND mode = ?",
+                (user_id, plan_date, mode),
+            ).fetchone()
+            if row is None:
+                return None
+            return DailyStudyPlanRow(
+                user_id=row["user_id"],
+                plan_date=row["plan_date"],
+                mode=row["mode"],
+                plan_json=_json_loads(row["plan_json"], {}),
+                ai_meta=_json_loads(row["ai_meta"], {}),
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+
+    def upsert_daily_study_plan(self, row: DailyStudyPlanRow) -> DailyStudyPlanRow:
+        now_iso = normalize_utc_iso(_utc_now())
+        created_iso = normalize_utc_iso(row.created_at) or now_iso
+        updated_iso = normalize_utc_iso(row.updated_at) or now_iso
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO daily_study_plans (
+                    user_id, plan_date, mode, plan_json, ai_meta, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, plan_date, mode) DO UPDATE SET
+                    plan_json = excluded.plan_json,
+                    ai_meta = excluded.ai_meta,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    row.user_id,
+                    row.plan_date,
+                    row.mode,
+                    _json_dumps(row.plan_json),
+                    _json_dumps(row.ai_meta),
+                    created_iso,
+                    updated_iso,
+                ),
+            )
+        saved = self.get_daily_study_plan(row.user_id, row.plan_date, row.mode)
+        assert saved is not None
+        return saved
+
+    def get_daily_metrics_snapshot(
+        self, user_id: str, snapshot_date: str
+    ) -> DailyMetricsSnapshotRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM daily_metrics_snapshots WHERE user_id = ? AND snapshot_date = ?",
+                (user_id, snapshot_date),
+            ).fetchone()
+            if row is None:
+                return None
+            return DailyMetricsSnapshotRow(
+                user_id=row["user_id"],
+                snapshot_date=row["snapshot_date"],
+                real_coverage_pct=row["real_coverage_pct"],
+                coverage_is_estimated=bool(row["coverage_is_estimated"]),
+                scaffolds_per_1k=row["scaffolds_per_1k"],
+                reading_wpm=row["reading_wpm"],
+                articles_completed=int(row["articles_completed"] or 0),
+                focus_minutes=float(row["focus_minutes"] or 0.0),
+                ai_stats_json=_json_loads(row["ai_stats_json"], {}),
+                created_at=row["created_at"],
+            )
+
+    def upsert_daily_metrics_snapshot(
+        self, row: DailyMetricsSnapshotRow
+    ) -> DailyMetricsSnapshotRow:
+        created_iso = normalize_utc_iso(row.created_at) or normalize_utc_iso(_utc_now())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO daily_metrics_snapshots (
+                    user_id, snapshot_date, real_coverage_pct, coverage_is_estimated,
+                    scaffolds_per_1k, reading_wpm, articles_completed, focus_minutes,
+                    ai_stats_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, snapshot_date) DO UPDATE SET
+                    real_coverage_pct = excluded.real_coverage_pct,
+                    coverage_is_estimated = excluded.coverage_is_estimated,
+                    scaffolds_per_1k = excluded.scaffolds_per_1k,
+                    reading_wpm = excluded.reading_wpm,
+                    articles_completed = excluded.articles_completed,
+                    focus_minutes = excluded.focus_minutes,
+                    ai_stats_json = excluded.ai_stats_json
+                """,
+                (
+                    row.user_id,
+                    row.snapshot_date,
+                    row.real_coverage_pct,
+                    1 if row.coverage_is_estimated else 0,
+                    row.scaffolds_per_1k,
+                    row.reading_wpm,
+                    row.articles_completed,
+                    row.focus_minutes,
+                    _json_dumps(row.ai_stats_json),
+                    created_iso,
+                ),
+            )
+        saved = self.get_daily_metrics_snapshot(row.user_id, row.snapshot_date)
+        assert saved is not None
+        return saved
+
+    def list_daily_metrics_snapshots(
+        self, user_id: str, *, limit: int = 30
+    ) -> list[DailyMetricsSnapshotRow]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM daily_metrics_snapshots
+                WHERE user_id = ?
+                ORDER BY snapshot_date ASC
+                LIMIT ?
+                """,
+                (user_id, max(1, int(limit))),
+            ).fetchall()
+            return [
+                DailyMetricsSnapshotRow(
+                    user_id=r["user_id"],
+                    snapshot_date=r["snapshot_date"],
+                    real_coverage_pct=r["real_coverage_pct"],
+                    coverage_is_estimated=bool(r["coverage_is_estimated"]),
+                    scaffolds_per_1k=r["scaffolds_per_1k"],
+                    reading_wpm=r["reading_wpm"],
+                    articles_completed=int(r["articles_completed"] or 0),
+                    focus_minutes=float(r["focus_minutes"] or 0.0),
+                    ai_stats_json=_json_loads(r["ai_stats_json"], {}),
+                    created_at=r["created_at"],
+                )
+                for r in rows
+            ]
 
 
 class LiveSupabaseStore(DatabaseStore):
@@ -3289,6 +3496,68 @@ class LiveSupabaseStore(DatabaseStore):
             podcast_feed_token=new_token,
         )
         return new_token
+
+    def get_daily_study_plan(
+        self, user_id: str, plan_date: str, mode: str = "FOCUS_20M"
+    ) -> DailyStudyPlanRow | None:
+        resp = (
+            self._client.table("daily_study_plans")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("plan_date", plan_date)
+            .eq("mode", mode)
+            .limit(1)
+            .execute()
+        )
+        rows = resp.data or []
+        return DailyStudyPlanRow.model_validate(rows[0]) if rows else None
+
+    def upsert_daily_study_plan(self, row: DailyStudyPlanRow) -> DailyStudyPlanRow:
+        payload = self._dump_row(row, exclude_none_timestamps=("created_at", "updated_at"))
+        resp = (
+            self._client.table("daily_study_plans")
+            .upsert(payload, on_conflict="user_id,plan_date,mode")
+            .execute()
+        )
+        return DailyStudyPlanRow.model_validate((resp.data or [payload])[0])
+
+    def get_daily_metrics_snapshot(
+        self, user_id: str, snapshot_date: str
+    ) -> DailyMetricsSnapshotRow | None:
+        resp = (
+            self._client.table("daily_metrics_snapshots")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("snapshot_date", snapshot_date)
+            .limit(1)
+            .execute()
+        )
+        rows = resp.data or []
+        return DailyMetricsSnapshotRow.model_validate(rows[0]) if rows else None
+
+    def upsert_daily_metrics_snapshot(
+        self, row: DailyMetricsSnapshotRow
+    ) -> DailyMetricsSnapshotRow:
+        payload = self._dump_row(row, exclude_none_timestamps=("created_at",))
+        resp = (
+            self._client.table("daily_metrics_snapshots")
+            .upsert(payload, on_conflict="user_id,snapshot_date")
+            .execute()
+        )
+        return DailyMetricsSnapshotRow.model_validate((resp.data or [payload])[0])
+
+    def list_daily_metrics_snapshots(
+        self, user_id: str, *, limit: int = 30
+    ) -> list[DailyMetricsSnapshotRow]:
+        resp = (
+            self._client.table("daily_metrics_snapshots")
+            .select("*")
+            .eq("user_id", user_id)
+            .order("snapshot_date", desc=False)
+            .limit(max(1, int(limit)))
+            .execute()
+        )
+        return [DailyMetricsSnapshotRow.model_validate(r) for r in (resp.data or [])]
 
 
 def create_db_client(

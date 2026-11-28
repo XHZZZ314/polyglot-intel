@@ -93,6 +93,26 @@ Domain = Literal["finance", "politics", "ai"]
 ScaffoldTier = Literal[0, 1, 2, 3]
 InlineAssetKind = Literal["figure", "formula", "table"]
 SyntaxArcKind = Literal["satzklammer", "particle_predicate", "modifier"]
+TriageRole = Literal[
+    "PRE_TEACH_BLOCKER",
+    "SELF_INFER",
+    "IN_CONTEXT_FSRS",
+    "CROSS_LINGUAL_BRIDGE",
+    "EPHEMERAL_GLOSS",
+]
+RhetoricRole = Literal[
+    "claim",
+    "evidence",
+    "concession",
+    "counterargument",
+    "implication",
+    "background",
+]
+TranslationStatus = Literal["ready", "pending", "fallback"]
+DifficultyBand = Literal["comfort", "i_plus_1", "stretch", "hardcore"]
+AudioChapterKind = Literal["primer", "narration", "relay"]
+StudyPlanMode = Literal["COMMUTE_10M", "FOCUS_20M", "DEEP_45M"]
+ErrorCategoryTag = Literal["morphology", "synonym_nuance", "syntax_structure"]
 
 
 class _StrictBundleModel(BaseModel):
@@ -148,6 +168,19 @@ class SentenceXray(_StrictBundleModel):
     syntaxArcs: list[SyntaxArc]
 
 
+_INFER_LEAK_MARKERS: tuple[str, ...] = (
+    "意思是",
+    "中文：",
+    "中文:",
+    "译为",
+    "翻译：",
+    "翻译:",
+    "即：",
+    "meaning:",
+    "translation:",
+)
+
+
 class StudyTarget(_StrictBundleModel):
     lemma: str = Field(min_length=1)
     charRange: CharRange
@@ -156,6 +189,9 @@ class StudyTarget(_StrictBundleModel):
     mcqChoices: list[str]
     etymologyOrTransfer: str | None = None
     falseFriendNote: str | None = None
+    triageRole: TriageRole | None = None
+    inferHint: str | None = None
+    polysemyWarning: str | None = None
 
     @model_validator(mode="after")
     def _validate_target_invariants(self) -> StudyTarget:
@@ -168,7 +204,29 @@ class StudyTarget(_StrictBundleModel):
             raise ValueError(
                 f"mcqChoices must contain either 0 or 2 items, got {len(self.mcqChoices)}"
             )
+        if self.triageRole == "SELF_INFER" and self.inferHint:
+            hint_low = self.inferHint.strip().lower()
+            for marker in _INFER_LEAK_MARKERS:
+                if marker in hint_low:
+                    raise ValueError(
+                        f"SELF_INFER inferHint must not leak direct translation marker {marker!r}"
+                    )
+            gloss_clean = (self.inlineGloss or "").strip()
+            if len(gloss_clean) >= 2 and gloss_clean.lower() in hint_low:
+                raise ValueError(
+                    "SELF_INFER inferHint must not leak inlineGloss directly into the hint"
+                )
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_omit_unset_v3_fields(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        for field_name in ("triageRole", "inferHint", "polysemyWarning"):
+            if getattr(self, field_name) is None:
+                data.pop(field_name, None)
+        return data
 
 
 class InlineAsset(_StrictBundleModel):
@@ -270,6 +328,10 @@ class StudySentence(_StrictBundleModel):
     xray: SentenceXray
     targets: list[StudyTarget]
     jaDeMorphology: JaDeMorphology | None = None
+    plainL2Paraphrase: str | None = None
+    rhetoricRole: RhetoricRole | None = None
+    hedgingNoteZh: str | None = None
+    translationStatus: TranslationStatus | None = None
 
     @model_validator(mode="after")
     def _validate_sentence_bounds(self) -> StudySentence:
@@ -300,6 +362,21 @@ class StudySentence(_StrictBundleModel):
                     f"SyntaxArc ranges ({arc.fromRange}, {arc.toRange}) exceed rawText length {text_len}"
                 )
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_omit_unset_v3_fields(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        for field_name in (
+            "plainL2Paraphrase",
+            "rhetoricRole",
+            "hedgingNoteZh",
+            "translationStatus",
+        ):
+            if getattr(self, field_name) is None:
+                data.pop(field_name, None)
+        return data
 
 
 class StudyParagraph(_StrictBundleModel):
@@ -360,6 +437,88 @@ class TriLingualRelayAttach(_StrictBundleModel):
     deAtomic: DeAtomic | None = None
 
 
+class BundleAIMeta(_StrictBundleModel):
+    provider: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    purpose: str = Field(min_length=1)
+    latencyMs: int = Field(default=0, ge=0)
+    isFallback: bool = False
+    fallbackReason: str | None = None
+
+
+class PreTeachBlocker(_StrictBundleModel):
+    lemma: str = Field(min_length=1)
+    zhGloss: str = Field(min_length=1)
+    whyBlockerZh: str = Field(min_length=1)
+    exampleL2: str | None = None
+    pronunciationHint: str | None = None
+
+
+class PreReadingPrimer(_StrictBundleModel):
+    schemaContextZh: str = Field(min_length=1)
+    predictionQuestion: str = Field(min_length=1)
+    preTeachBlockers: list[PreTeachBlocker] = Field(default_factory=list)
+    primerAudioKey: str | None = None
+    primerDurationSec: float | None = Field(default=None, ge=0.0)
+    primerTranscriptZh: str | None = None
+
+
+class ContinuityDiff(_StrictBundleModel):
+    previousArticleId: UUIDStr
+    previousTitle: str = Field(min_length=1)
+    eventClusterId: str = Field(min_length=1)
+    whatChangedZh: str = Field(min_length=1)
+    isSameEvent: bool = True
+
+
+class ComprehensionCheck(_StrictBundleModel):
+    questionZh: str = Field(min_length=1)
+    options: list[str] = Field(min_length=2, max_length=4)
+    answerIndex: int = Field(ge=0, le=3)
+    explanationZh: str = Field(min_length=1)
+
+
+class PostReadingLoop(_StrictBundleModel):
+    comprehensionChecks: list[ComprehensionCheck] = Field(default_factory=list)
+    shadowingSentenceIds: list[str] = Field(default_factory=list)
+    transferPromptZh: str = Field(min_length=1)
+
+
+class AudioChapter(_StrictBundleModel):
+    id: str = Field(min_length=1)
+    kind: AudioChapterKind
+    title: str = Field(min_length=1)
+    r2Key: str = Field(min_length=1)
+    durationSec: float = Field(ge=0.0)
+    startSec: float = Field(default=0.0, ge=0.0)
+
+
+class EphemeralGlossItem(_StrictBundleModel):
+    term: str = Field(min_length=1)
+    zhGloss: str = Field(min_length=1)
+    category: Literal["proper_noun", "jargon", "one_off"] = "jargon"
+
+
+class CoverageSummary(_StrictBundleModel):
+    estimatedCoveragePct: float = Field(ge=0.0, le=100.0)
+    coverageIsEstimated: bool = True
+    explicitSampleSize: int = Field(default=0, ge=0)
+    difficultyBand: DifficultyBand = "i_plus_1"
+    unknownTokenCount: int = Field(default=0, ge=0)
+    totalContentTokens: int = Field(default=0, ge=0)
+
+
+_STUDY_BUNDLE_OPTIONAL_V3_FIELDS = (
+    "aiMeta",
+    "preReadingPrimer",
+    "continuityDiff",
+    "postReadingLoop",
+    "audioChapters",
+    "ephemeralGlossary",
+    "coverageSummary",
+)
+
+
 class StudyBundle(_StrictBundleModel):
     bundleVersion: Literal["1.0"] = "1.0"
     articleId: UUIDStr
@@ -372,6 +531,23 @@ class StudyBundle(_StrictBundleModel):
     audioTrack: AudioTrack | None = None
     paragraphs: list[StudyParagraph]
     triLingualRelayAttach: TriLingualRelayAttach | None = None
+    aiMeta: BundleAIMeta | None = None
+    preReadingPrimer: PreReadingPrimer | None = None
+    continuityDiff: ContinuityDiff | None = None
+    postReadingLoop: PostReadingLoop | None = None
+    audioChapters: list[AudioChapter] | None = None
+    ephemeralGlossary: list[EphemeralGlossItem] | None = None
+    coverageSummary: CoverageSummary | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_omit_unset_v3_fields(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        for field_name in _STUDY_BUNDLE_OPTIONAL_V3_FIELDS:
+            if getattr(self, field_name) is None:
+                data.pop(field_name, None)
+        return data
 
 
 # ---------------------------------------------------------------------------
@@ -709,10 +885,15 @@ class ArticleResponse(BaseModel):
 
 FsrsEventKind = Literal[
     "lookup",
+    "unblur",
     "slash_mastered",
     "paragraph_pass",
+    "read_unclicked",
     "card_review",
     "mcq_answer",
+    "self_infer_correct",
+    "self_infer_wrong",
+    "pre_teach_seen",
     "thesis_review",
 ]
 
@@ -726,6 +907,9 @@ class FsrsEventItem(BaseModel):
     rating: FsrsRating | None = None
     surface_form: str | None = None
     is_correct: bool | None = None
+    error_category_tag: ErrorCategoryTag | None = None
+    bridge_source_lang: CoreLang | None = None
+    same_day_pre_taught: bool = False
     created_at: datetime | None = None
 
 
@@ -837,6 +1021,7 @@ class EscapeCurvePoint(BaseModel):
     date: str
     coverage_pct: float
     articles_sampled: int
+    coverage_is_estimated: bool = True
     target_95: float = 95.0
     target_98: float = 98.0
 
@@ -874,3 +1059,64 @@ class DashboardMetricsResponse(BaseModel):
     concept_heatmap: list[ConceptHeatmapCell]
     transfer_audit: TransferAuditSummary
     kana_phonics_matrix: KanaPhonicsMatrix
+    ai_stats: dict[str, Any] = Field(default_factory=dict)
+
+
+class DailyStudyPlanRow(BaseModel):
+    user_id: UUIDStr = DEFAULT_USER_ID
+    plan_date: str
+    mode: StudyPlanMode = "FOCUS_20M"
+    plan_json: dict[str, Any] = Field(default_factory=dict)
+    ai_meta: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class DailyMetricsSnapshotRow(BaseModel):
+    user_id: UUIDStr = DEFAULT_USER_ID
+    snapshot_date: str
+    real_coverage_pct: float | None = None
+    coverage_is_estimated: bool = True
+    scaffolds_per_1k: float | None = None
+    reading_wpm: float | None = None
+    articles_completed: int = Field(default=0, ge=0)
+    focus_minutes: float = Field(default=0.0, ge=0.0)
+    ai_stats_json: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime | None = None
+
+
+class ReadingSessionTelemetryRequest(BaseModel):
+    user_id: UUIDStr | None = None
+    article_id: UUIDStr
+    lang: CoreLang = "en"
+    words_read: int = Field(ge=1)
+    active_reading_sec: float = Field(gt=0.0)
+    audio_playing: bool = False
+    completed: bool = False
+
+
+class TranslateSentenceRequest(BaseModel):
+    user_id: UUIDStr | None = None
+    sentence_id: NonBlankStr
+    raw_text: NonBlankStr | None = None
+    mode: Literal["fast", "deep"] = "fast"
+
+
+class TranslateSentenceResponse(BaseModel):
+    article_id: UUIDStr
+    sentence_id: str
+    zh_translation: str
+    plain_l2_paraphrase: str | None = None
+    translation_status: TranslationStatus = "ready"
+    ai_meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class ErrorProfileAdvisoryResponse(BaseModel):
+    eligible: bool
+    sample_size: int = Field(ge=0)
+    min_sample_threshold: int = 10
+    dominant_category: ErrorCategoryTag | None = None
+    category_counts: dict[str, int] = Field(default_factory=dict)
+    suggestion_zh: str | None = None
+    proposed_delta: dict[str, Any] = Field(default_factory=dict)
+    applied: bool = False

@@ -75,6 +75,18 @@ def build_bundle_audio_key(
     return f"users/{uid}/bundles/{day}/{aid}.opus"
 
 
+def build_bundle_primer_audio_key(
+    user_id: str,
+    article_id: str,
+    *,
+    date_str: str | date | datetime | None = None,
+) -> str:
+    uid = _sanitize_segment(user_id, "user_id")
+    aid = _sanitize_segment(article_id, "article_id")
+    day = _format_date_segment(date_str)
+    return f"users/{uid}/bundles/{day}/{aid}_primer.opus"
+
+
 def build_bundle_asset_key(
     user_id: str,
     asset_id: str,

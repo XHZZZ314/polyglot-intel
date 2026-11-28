@@ -34,6 +34,7 @@ from providers.storage_r2 import (
     R2StorageBackend,
     build_bundle_audio_key,
     build_bundle_json_key,
+    build_bundle_primer_audio_key,
 )
 from providers.transcribe_provider import TranscribeProvider
 from providers.tts_provider import (
@@ -45,6 +46,7 @@ from providers.tts_provider import (
 )
 from schemas import (
     ArticleBundleResponse,
+    AudioChapter,
     AudioTrack,
     BundleLang,
     CoreLang,
@@ -53,7 +55,6 @@ from schemas import (
     PulseSummaryZh,
     RunIngestResponse,
     SourceSubscriptionRow,
-    SourceType,
     StudyArticleRow,
     StudyBundle,
     StudyParagraph,
@@ -518,6 +519,85 @@ async def _synthesize_l1_pulse(
     )
 
 
+def _build_primer_tts_script(bundle: StudyBundle) -> str:
+    """Build concise 35-45s bilingual cognitive primer transcript from bundle.preReadingPrimer."""
+    primer = bundle.preReadingPrimer
+    if primer is None:
+        return ""
+    parts: list[str] = [
+        f"读前热身：{primer.schemaContextZh}",
+    ]
+    if primer.preTeachBlockers:
+        blocker_bits = [
+            f"{b.lemma}，{b.zhGloss}" for b in primer.preTeachBlockers[:4]
+        ]
+        parts.append("先熟悉这几个关键词：" + "；".join(blocker_bits) + "。")
+    parts.append(f"带着这个问题进入正文：{primer.predictionQuestion}")
+    return " ".join(parts)
+
+
+async def _synthesize_independent_primer_audio(
+    bundle: StudyBundle,
+    *,
+    user_id: str,
+    day_str: str,
+    r2: R2StorageBackend,
+    tts_engine: TTSProvider,
+    narration_audio_key: str,
+    narration_duration_sec: float,
+) -> StudyBundle:
+    """Synthesize independent primer.opus and attach audioChapters[] while keeping narration.opus 0.0s-anchored."""
+    primer = bundle.preReadingPrimer
+    if primer is None:
+        return bundle
+    script = (primer.primerTranscriptZh or "").strip() or _build_primer_tts_script(bundle)
+    if not script:
+        return bundle
+    primer_key = build_bundle_primer_audio_key(user_id, bundle.articleId, date_str=day_str)
+    primer_dur = 0.0
+    try:
+        primer_res = await tts_engine.synthesize_segments(
+            [TTSSegmentInput(segment_id="primer", text=script, lang="en")]
+        )
+        r2.put_bytes(primer_key, primer_res.opus_bytes, content_type="audio/ogg")
+        primer_dur = round(max(0.0, primer_res.duration_sec), 4)
+    except Exception:
+        return bundle
+
+    updated_primer = primer.model_copy(
+        update={
+            "primerAudioKey": primer_key,
+            "primerDurationSec": primer_dur,
+            "primerTranscriptZh": script,
+        }
+    )
+    chapters = [
+        AudioChapter(
+            id="ch-primer",
+            kind="primer",
+            title="读前热身导听",
+            r2Key=primer_key,
+            durationSec=primer_dur,
+            startSec=0.0,
+        ),
+        AudioChapter(
+            id="ch-narration",
+            kind="narration",
+            title="原文精听",
+            r2Key=narration_audio_key,
+            durationSec=round(max(0.0, narration_duration_sec), 4),
+            startSec=0.0,
+        ),
+    ]
+    patched = bundle.model_copy(
+        update={
+            "preReadingPrimer": updated_primer,
+            "audioChapters": chapters,
+        }
+    )
+    return StudyBundle.model_validate(patched.model_dump(mode="json", by_alias=True))
+
+
 def _patch_bundle_audio_timings(
     bundle: StudyBundle,
     *,
@@ -829,6 +909,15 @@ async def promote_item_to_l2(
             segment_timings=timings_map,
         )
         r2.put_bytes(audio_key, tts_res.opus_bytes, content_type="audio/ogg")
+        bundle = await _synthesize_independent_primer_audio(
+            bundle,
+            user_id=user_id,
+            day_str=day_str,
+            r2=r2,
+            tts_engine=tts_engine,
+            narration_audio_key=audio_key,
+            narration_duration_sec=tts_res.duration_sec,
+        )
         r2.put_json(bundle_key, bundle.model_dump(mode="json", by_alias=True))
 
     updated_article = db.update_article(
@@ -839,6 +928,7 @@ async def promote_item_to_l2(
             "r2_bundle_key": bundle_key,
             "r2_audio_key": audio_key,
             "audio_duration_sec": bundle.audioTrack.durationSec if bundle.audioTrack else 0.0,
+            "bundle_updated_at": now_utc,
         },
     )
     return ArticleBundleResponse(article=updated_article, bundle=bundle)

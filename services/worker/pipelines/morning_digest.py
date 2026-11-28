@@ -285,8 +285,21 @@ async def run_morning_digest(
     auto_archive_hours = int(profile.commute_prefs.get("auto_archive_hours", 72))
 
     due_entries = db.list_due_lexical_entries(
-        user_id, before=due_cutoff, lang="en", limit=MAX_DUE_TARGETS
+        user_id, before=due_cutoff, lang="en", limit=MAX_DUE_TARGETS * 2
     )
+    # M3 Leech rehab prioritization: pull up to 3 leech words (lapses >= 4) to front of morning digest
+    if due_entries:
+        leeches = [r for r in due_entries if r.lapses >= 4][:3]
+        leech_ids = {r.id for r in leeches}
+        others = [r for r in due_entries if r.id not in leech_ids]
+        due_entries = (leeches + others)[:MAX_DUE_TARGETS]
+        for leech in leeches:
+            try:
+                db.upsert_lexical_entry(
+                    leech.model_copy(update={"leech_rehab_count": leech.leech_rehab_count + 1})
+                )
+            except Exception:
+                pass
     bundle_lang: Literal["en", "ja", "de", "tri_relay"] = "en"
     if not due_entries:
         non_en_due = db.list_due_lexical_entries(

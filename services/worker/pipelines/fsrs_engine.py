@@ -19,31 +19,58 @@ from schemas import (
     ThesisCardRow,
 )
 
-# Exact SPEC.md §6.2 thresholds:
+# Exact SPEC.md §6.2 & v3.0 unified thresholds:
 # S < 2.0 -> Tier 0
 # 2.0 <= S < 10.0 -> Tier 1
 # 10.0 <= S < 21.0 -> Tier 2
-# S >= 21.0 -> Tier 3
+# S >= 21.0 AND explicit_reps >= 1 -> Tier 3 (explicit_reps == 0 caps strictly at Tier 2!)
 TIER_1_MIN_STABILITY = 2.0
 TIER_2_MIN_STABILITY = 10.0
 TIER_3_MIN_STABILITY = 21.0
 MASTERED_STABILITY_DAYS = 365.0
 LAPSE_STABILITY_CEILING = 9.5
 
-INTERACTION_RATING_MAP: dict[str, Rating | Literal["MASTERED_SWIPE"]] = {
+# Unified v3.0 retrievability constants (shared by SLA annotator & anti-avalanche queue)
+ACTIVE_REVIEW_R_MIN = 0.65
+ACTIVE_REVIEW_R_MAX = 0.89
+KNOWN_CUTOFF_R = 0.90
+BACKLOG_SAVEABLE_R_MIN = 0.65
+BACKLOG_SAVEABLE_R_MAX = 0.85
+
+# Relative stability multipliers (generation effect & cross-lingual bridge)
+SELF_INFER_STABILITY_MULTIPLIER = 1.5
+CROSS_LINGUAL_BRIDGE_MULTIPLIER = 1.75
+LEECH_LAPSE_THRESHOLD = 4
+DAILY_MAX_LEECH_REHAB = 3
+
+IMPLICIT_INTERACTION_KINDS: frozenset[str] = frozenset(
+    {"paragraph_pass", "read_unclicked"}
+)
+EXPLICIT_POSITIVE_KINDS: frozenset[str] = frozenset(
+    {"slash_mastered", "mastered_swipe", "mcq_correct", "self_infer_correct"}
+)
+
+INTERACTION_RATING_MAP: dict[str, Rating | Literal["MASTERED_SWIPE", "PRE_TEACH_ONLY"]] = {
     "paragraph_pass": Rating.Good,
     "read_unclicked": Rating.Good,
     "lookup": Rating.Again,
     "unblur": Rating.Again,
     "mcq_wrong": Rating.Again,
     "mcq_correct": Rating.Good,
+    "self_infer_correct": Rating.Good,
+    "self_infer_wrong": Rating.Again,
+    "pre_teach_seen": "PRE_TEACH_ONLY",
     "slash_mastered": "MASTERED_SWIPE",
     "mastered_swipe": "MASTERED_SWIPE",
 }
 
 
-def compute_scaffold_tier(stability: float) -> ScaffoldTier:
-    """Map FSRS stability S (days) to scaffold fade tier 0..3."""
+def compute_scaffold_tier(
+    stability: float,
+    *,
+    explicit_reps: int | None = None,
+) -> ScaffoldTier:
+    """Map FSRS stability S (days) to scaffold fade tier 0..3 with explicit-rep Tier 3 guard."""
     if math.isnan(stability) or math.isinf(stability):
         raise ValueError(f"Invalid FSRS stability: {stability!r}")
     if stability < TIER_1_MIN_STABILITY:
@@ -51,6 +78,8 @@ def compute_scaffold_tier(stability: float) -> ScaffoldTier:
     if stability < TIER_2_MIN_STABILITY:
         return 1
     if stability < TIER_3_MIN_STABILITY:
+        return 2
+    if explicit_reps is not None and int(explicit_reps) <= 0:
         return 2
     return 3
 
@@ -60,7 +89,7 @@ def resolve_interaction_rating(
     *,
     rating: int | None = None,
     is_correct: bool | None = None,
-) -> Rating | Literal["MASTERED_SWIPE"]:
+) -> Rating | Literal["MASTERED_SWIPE", "PRE_TEACH_ONLY"]:
     """Map SPEC.md §6.2 reader/commute/fast-deck interactions to FSRS Rating or MASTERED_SWIPE."""
     normalized = kind.strip().lower()
     if normalized in INTERACTION_RATING_MAP:
@@ -318,13 +347,40 @@ class FSRS6Engine:
         rating: int | None = None,
         is_correct: bool | None = None,
         surface_form: str | None = None,
+        error_category_tag: str | None = None,
+        bridge_source_lang: str | None = None,
+        same_day_pre_taught: bool = False,
         now: datetime | None = None,
     ) -> LexicalLedgerRow:
-        """Apply an interaction or fast-deck rating to a LexicalLedgerRow."""
+        """Apply an interaction or fast-deck rating to a LexicalLedgerRow with v3.0 explicit/implicit guards."""
         now_utc = normalize_utc_dt(now) or datetime.now(timezone.utc)
+        norm_kind = kind.strip().lower()
         resolved = resolve_interaction_rating(
             kind, rating=rating, is_correct=is_correct
         )
+        surface_forms = list(row.surface_forms)
+        if surface_form and surface_form.strip() and surface_form not in surface_forms:
+            surface_forms.append(surface_form.strip())
+
+        # Record pre-teach exposure without advancing FSRS stability
+        if resolved == "PRE_TEACH_ONLY":
+            return row.model_copy(
+                update={
+                    "surface_forms": surface_forms,
+                    "triage_origin": "pre_teach_blocker",
+                    "updated_at": now_utc,
+                }
+            )
+
+        # Anti-leak guard: a word pre-taught today cannot earn silent passive FSRS Good credit in the same reading!
+        if same_day_pre_taught and norm_kind in IMPLICIT_INTERACTION_KINDS:
+            return row.model_copy(
+                update={
+                    "surface_forms": surface_forms,
+                    "updated_at": now_utc,
+                }
+            )
+
         card = self.reconstruct_card(
             card_id_seed=row.id,
             fsrs_card_raw=row.fsrs_card_raw,
@@ -335,10 +391,6 @@ class FSRS6Engine:
             next_review_at=row.next_review_at,
             fallback_now=now_utc,
         )
-
-        surface_forms = list(row.surface_forms)
-        if surface_form and surface_form.strip() and surface_form not in surface_forms:
-            surface_forms.append(surface_form.strip())
 
         if resolved == "MASTERED_SWIPE":
             difficulty = max(
@@ -362,9 +414,11 @@ class FSRS6Engine:
                     "fsrs_stability": MASTERED_STABILITY_DAYS,
                     "fsrs_difficulty": difficulty,
                     "reps": row.reps + 1,
+                    "explicit_reps": row.explicit_reps + 1,
                     "last_review_at": now_utc,
                     "next_review_at": mastered_card.due,
                     "fsrs_card_raw": mastered_card.to_dict(),
+                    "updated_at": now_utc,
                 }
             )
 
@@ -390,8 +444,36 @@ class FSRS6Engine:
             updated_card.stability = stability
             updated_card.due = now_utc + timedelta(days=max(1, int(round(stability))))
 
+        # Relative multipliers (generation effect & cross-lingual bridge) on positive recalls
+        if resolved in (Rating.Good, Rating.Easy) and stability > 0.0:
+            mult = 1.0
+            if norm_kind == "self_infer_correct":
+                mult *= SELF_INFER_STABILITY_MULTIPLIER
+            if bridge_source_lang and bridge_source_lang != row.lang:
+                mult *= CROSS_LINGUAL_BRIDGE_MULTIPLIER
+            if mult > 1.0:
+                stability = round(stability * mult, 4)
+                updated_card.stability = stability
+                updated_card.due = now_utc + timedelta(days=max(1, int(round(stability))))
+
+        # Explicit vs implicit rep accounting
+        is_implicit = norm_kind in IMPLICIT_INTERACTION_KINDS
+        is_explicit_positive = (
+            norm_kind in EXPLICIT_POSITIVE_KINDS
+            or (norm_kind == "mcq_answer" and resolved in (Rating.Good, Rating.Easy))
+            or (norm_kind == "card_review" and resolved in (Rating.Good, Rating.Easy))
+        )
+        next_explicit_reps = row.explicit_reps + (1 if is_explicit_positive else 0)
+        next_implicit_reps = row.implicit_reps + (1 if is_implicit else 0)
+
         difficulty = float(updated_card.difficulty or 5.0)
-        tier = compute_scaffold_tier(stability)
+        tier = compute_scaffold_tier(stability, explicit_reps=next_explicit_reps)
+        next_triage_origin = row.triage_origin
+        if norm_kind == "self_infer_correct":
+            next_triage_origin = "self_infer"
+        elif bridge_source_lang and bridge_source_lang != row.lang:
+            next_triage_origin = "cross_lingual_bridge"
+
         return row.model_copy(
             update={
                 "surface_forms": surface_forms,
@@ -401,11 +483,76 @@ class FSRS6Engine:
                 "fsrs_difficulty": difficulty,
                 "reps": row.reps + 1,
                 "lapses": row.lapses + (1 if resolved == Rating.Again else 0),
+                "explicit_reps": next_explicit_reps,
+                "implicit_reps": next_implicit_reps,
+                "triage_origin": next_triage_origin,
+                "bridge_source_lang": bridge_source_lang or row.bridge_source_lang,
+                "error_category_tag": error_category_tag or row.error_category_tag,
                 "last_review_at": now_utc,
                 "next_review_at": updated_card.due,
                 "fsrs_card_raw": updated_card.to_dict(),
+                "updated_at": now_utc,
             }
         )
+
+    def build_anti_avalanche_queue(
+        self,
+        entries: list[LexicalLedgerRow],
+        *,
+        now: datetime | None = None,
+        max_daily_reviews: int = 40,
+    ) -> dict[str, list[LexicalLedgerRow]]:
+        """4-layer anti-avalanche review scheduler (fresh due -> saveable backlog -> leech rehab -> drip)."""
+        now_utc = normalize_utc_dt(now) or datetime.now(timezone.utc)
+        fresh_cutoff = now_utc - timedelta(hours=24)
+
+        fresh_due: list[LexicalLedgerRow] = []
+        saveable_backlog: list[tuple[float, LexicalLedgerRow]] = []
+        leech_rehab: list[LexicalLedgerRow] = []
+        hard_backlog: list[tuple[float, LexicalLedgerRow]] = []
+
+        for row in entries:
+            if row.scaffold_tier >= 3:
+                continue
+            due_dt = normalize_utc_dt(row.next_review_at)
+            if due_dt is None or due_dt > now_utc:
+                continue
+            r_val = self.get_retrievability(row, now=now_utc)
+            if row.lapses >= LEECH_LAPSE_THRESHOLD:
+                leech_rehab.append(row)
+                continue
+            if due_dt >= fresh_cutoff:
+                fresh_due.append(row)
+            elif BACKLOG_SAVEABLE_R_MIN <= r_val <= BACKLOG_SAVEABLE_R_MAX:
+                saveable_backlog.append((r_val, row))
+            else:
+                hard_backlog.append((r_val, row))
+
+        # Prioritize highest-R saveable items first so they are rescued before collapsing
+        saveable_backlog.sort(key=lambda x: x[0], reverse=True)
+        hard_backlog.sort(key=lambda x: x[0], reverse=True)
+        leech_rehab.sort(key=lambda r: (r.leech_rehab_count, -r.lapses))
+
+        selected_leeches = leech_rehab[:DAILY_MAX_LEECH_REHAB]
+        ordered: list[LexicalLedgerRow] = []
+        for bucket in (
+            fresh_due,
+            [r for _, r in saveable_backlog],
+            selected_leeches,
+            [r for _, r in hard_backlog],
+        ):
+            for item in bucket:
+                if len(ordered) >= max(1, int(max_daily_reviews)):
+                    break
+                ordered.append(item)
+
+        return {
+            "queue": ordered,
+            "fresh_due": fresh_due,
+            "saveable_backlog": [r for _, r in saveable_backlog],
+            "leech_rehab": selected_leeches,
+            "hard_backlog": [r for _, r in hard_backlog],
+        }
 
     def review_thesis_card(
         self,
@@ -563,6 +710,9 @@ class FSRS6Engine:
                             rating=item.rating,
                             is_correct=item.is_correct,
                             surface_form=item.surface_form,
+                            error_category_tag=item.error_category_tag,
+                            bridge_source_lang=item.bridge_source_lang,
+                            same_day_pre_taught=item.same_day_pre_taught,
                             now=event_dt,
                         )
                         saved_lex = db.upsert_lexical_entry(updated_lex)
@@ -574,6 +724,8 @@ class FSRS6Engine:
                             "scaffold_tier": saved_lex.scaffold_tier,
                             "fsrs_stability": saved_lex.fsrs_stability,
                             "reps": saved_lex.reps,
+                            "explicit_reps": saved_lex.explicit_reps,
+                            "implicit_reps": saved_lex.implicit_reps,
                             "lapses": saved_lex.lapses,
                             "next_review_at": (
                                 saved_lex.next_review_at.isoformat()
@@ -598,10 +750,21 @@ class FSRS6Engine:
 
 
 __all__ = [
+    "ACTIVE_REVIEW_R_MAX",
+    "ACTIVE_REVIEW_R_MIN",
+    "BACKLOG_SAVEABLE_R_MAX",
+    "BACKLOG_SAVEABLE_R_MIN",
+    "CROSS_LINGUAL_BRIDGE_MULTIPLIER",
+    "DAILY_MAX_LEECH_REHAB",
+    "EXPLICIT_POSITIVE_KINDS",
     "FSRS6Engine",
+    "IMPLICIT_INTERACTION_KINDS",
     "INTERACTION_RATING_MAP",
+    "KNOWN_CUTOFF_R",
     "LAPSE_STABILITY_CEILING",
+    "LEECH_LAPSE_THRESHOLD",
     "MASTERED_STABILITY_DAYS",
+    "SELF_INFER_STABILITY_MULTIPLIER",
     "TIER_1_MIN_STABILITY",
     "TIER_2_MIN_STABILITY",
     "TIER_3_MIN_STABILITY",

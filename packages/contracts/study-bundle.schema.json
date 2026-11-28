@@ -59,6 +59,54 @@
         { "$ref": "#/$defs/TriLingualRelayAttach" },
         { "type": "null" }
       ]
+    },
+    "aiMeta": {
+      "anyOf": [
+        { "$ref": "#/$defs/BundleAIMeta" },
+        { "type": "null" }
+      ]
+    },
+    "preReadingPrimer": {
+      "anyOf": [
+        { "$ref": "#/$defs/PreReadingPrimer" },
+        { "type": "null" }
+      ]
+    },
+    "continuityDiff": {
+      "anyOf": [
+        { "$ref": "#/$defs/ContinuityDiff" },
+        { "type": "null" }
+      ]
+    },
+    "postReadingLoop": {
+      "anyOf": [
+        { "$ref": "#/$defs/PostReadingLoop" },
+        { "type": "null" }
+      ]
+    },
+    "audioChapters": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AudioChapter" }
+        },
+        { "type": "null" }
+      ]
+    },
+    "ephemeralGlossary": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": { "$ref": "#/$defs/EphemeralGlossItem" }
+        },
+        { "type": "null" }
+      ]
+    },
+    "coverageSummary": {
+      "anyOf": [
+        { "$ref": "#/$defs/CoverageSummary" },
+        { "type": "null" }
+      ]
     }
   },
   "$defs": {
@@ -198,7 +246,19 @@
           "anyOf": [{ "maxItems": 0 }, { "minItems": 2, "maxItems": 2 }]
         },
         "etymologyOrTransfer": { "type": ["string", "null"] },
-        "falseFriendNote": { "type": ["string", "null"] }
+        "falseFriendNote": { "type": ["string", "null"] },
+        "triageRole": {
+          "type": "string",
+          "enum": [
+            "PRE_TEACH_BLOCKER",
+            "SELF_INFER",
+            "IN_CONTEXT_FSRS",
+            "CROSS_LINGUAL_BRIDGE",
+            "EPHEMERAL_GLOSS"
+          ]
+        },
+        "inferHint": { "type": ["string", "null"] },
+        "polysemyWarning": { "type": ["string", "null"] }
       }
     },
     "InlineAsset": {
@@ -364,6 +424,23 @@
             { "$ref": "#/$defs/JaDeMorphology" },
             { "type": "null" }
           ]
+        },
+        "plainL2Paraphrase": { "type": ["string", "null"] },
+        "rhetoricRole": {
+          "type": "string",
+          "enum": [
+            "claim",
+            "evidence",
+            "concession",
+            "counterargument",
+            "implication",
+            "background"
+          ]
+        },
+        "hedgingNoteZh": { "type": ["string", "null"] },
+        "translationStatus": {
+          "type": "string",
+          "enum": ["ready", "pending", "fallback"]
         }
       }
     },
@@ -476,6 +553,138 @@
             { "type": "null" }
           ]
         }
+      }
+    },
+    "BundleAIMeta": {
+      "type": "object",
+      "required": ["provider", "model", "purpose", "latencyMs", "isFallback"],
+      "additionalProperties": false,
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "purpose": { "type": "string", "minLength": 1 },
+        "latencyMs": { "type": "integer", "minimum": 0 },
+        "isFallback": { "type": "boolean" },
+        "fallbackReason": { "type": ["string", "null"] }
+      }
+    },
+    "PreTeachBlocker": {
+      "type": "object",
+      "required": ["lemma", "zhGloss", "whyBlockerZh"],
+      "additionalProperties": false,
+      "properties": {
+        "lemma": { "type": "string", "minLength": 1 },
+        "zhGloss": { "type": "string", "minLength": 1 },
+        "whyBlockerZh": { "type": "string", "minLength": 1 },
+        "exampleL2": { "type": ["string", "null"] },
+        "pronunciationHint": { "type": ["string", "null"] }
+      }
+    },
+    "PreReadingPrimer": {
+      "type": "object",
+      "required": ["schemaContextZh", "predictionQuestion", "preTeachBlockers"],
+      "additionalProperties": false,
+      "properties": {
+        "schemaContextZh": { "type": "string", "minLength": 1 },
+        "predictionQuestion": { "type": "string", "minLength": 1 },
+        "preTeachBlockers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PreTeachBlocker" }
+        },
+        "primerAudioKey": { "type": ["string", "null"] },
+        "primerDurationSec": { "type": ["number", "null"], "minimum": 0 },
+        "primerTranscriptZh": { "type": ["string", "null"] }
+      }
+    },
+    "ContinuityDiff": {
+      "type": "object",
+      "required": ["previousArticleId", "previousTitle", "eventClusterId", "whatChangedZh", "isSameEvent"],
+      "additionalProperties": false,
+      "properties": {
+        "previousArticleId": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        },
+        "previousTitle": { "type": "string", "minLength": 1 },
+        "eventClusterId": { "type": "string", "minLength": 1 },
+        "whatChangedZh": { "type": "string", "minLength": 1 },
+        "isSameEvent": { "type": "boolean" }
+      }
+    },
+    "ComprehensionCheck": {
+      "type": "object",
+      "required": ["questionZh", "options", "answerIndex", "explanationZh"],
+      "additionalProperties": false,
+      "properties": {
+        "questionZh": { "type": "string", "minLength": 1 },
+        "options": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 2,
+          "maxItems": 4
+        },
+        "answerIndex": { "type": "integer", "minimum": 0, "maximum": 3 },
+        "explanationZh": { "type": "string", "minLength": 1 }
+      }
+    },
+    "PostReadingLoop": {
+      "type": "object",
+      "required": ["comprehensionChecks", "shadowingSentenceIds", "transferPromptZh"],
+      "additionalProperties": false,
+      "properties": {
+        "comprehensionChecks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ComprehensionCheck" }
+        },
+        "shadowingSentenceIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "transferPromptZh": { "type": "string", "minLength": 1 }
+      }
+    },
+    "AudioChapter": {
+      "type": "object",
+      "required": ["id", "kind", "title", "r2Key", "durationSec", "startSec"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["primer", "narration", "relay"] },
+        "title": { "type": "string", "minLength": 1 },
+        "r2Key": { "type": "string", "minLength": 1 },
+        "durationSec": { "type": "number", "minimum": 0 },
+        "startSec": { "type": "number", "minimum": 0 }
+      }
+    },
+    "EphemeralGlossItem": {
+      "type": "object",
+      "required": ["term", "zhGloss", "category"],
+      "additionalProperties": false,
+      "properties": {
+        "term": { "type": "string", "minLength": 1 },
+        "zhGloss": { "type": "string", "minLength": 1 },
+        "category": { "type": "string", "enum": ["proper_noun", "jargon", "one_off"] }
+      }
+    },
+    "CoverageSummary": {
+      "type": "object",
+      "required": [
+        "estimatedCoveragePct",
+        "coverageIsEstimated",
+        "explicitSampleSize",
+        "difficultyBand",
+        "unknownTokenCount",
+        "totalContentTokens"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "estimatedCoveragePct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "coverageIsEstimated": { "type": "boolean" },
+        "explicitSampleSize": { "type": "integer", "minimum": 0 },
+        "difficultyBand": { "type": "string", "enum": ["comfort", "i_plus_1", "stretch", "hardcore"] },
+        "unknownTokenCount": { "type": "integer", "minimum": 0 },
+        "totalContentTokens": { "type": "integer", "minimum": 0 }
       }
     }
   }
