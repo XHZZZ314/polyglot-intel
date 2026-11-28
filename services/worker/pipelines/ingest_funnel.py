@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import escape as _xml_escape
+import logging
 import math
 from pathlib import Path
 import re
@@ -32,7 +34,9 @@ from providers.storage_r2 import (
     R2StorageBackend,
     build_bundle_audio_key,
     build_bundle_json_key,
+    build_bundle_primer_audio_key,
 )
+from providers.storage_sync import StorageSyncMirror
 from providers.transcribe_provider import TranscribeProvider
 from providers.tts_provider import (
     TTSProvider,
@@ -43,6 +47,7 @@ from providers.tts_provider import (
 )
 from schemas import (
     ArticleBundleResponse,
+    AudioChapter,
     AudioTrack,
     BundleLang,
     CoreLang,
@@ -51,7 +56,6 @@ from schemas import (
     PulseSummaryZh,
     RunIngestResponse,
     SourceSubscriptionRow,
-    SourceType,
     StudyArticleRow,
     StudyBundle,
     StudyParagraph,
@@ -226,6 +230,37 @@ FeedFetcher = Callable[[SourceSubscriptionRow], Awaitable[str]]
 AudioFetcher = Callable[[str], Awaitable[bytes]]
 
 
+_EVENT_STOP_ACRONYMS: frozenset[str] = frozenset(
+    {
+        "US",
+        "UK",
+        "EU",
+        "UN",
+        "CEO",
+        "CFO",
+        "CTO",
+        "GDP",
+        "PDF",
+        "URL",
+        "API",
+        "RSS",
+        "AI",
+        "IT",
+        "PM",
+        "AM",
+        "TV",
+        "PR",
+        "HR",
+        "NEWS",
+        "LIVE",
+        "NEW",
+    }
+)
+_BARE_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
+
+logger = logging.getLogger(__name__)
+
+
 @dataclass
 class RawIngestItem:
     article: StudyArticleRow
@@ -234,6 +269,7 @@ class RawIngestItem:
     audio_enclosure_url: str | None = None
     inline_assets_by_para: dict[int, list[InlineAsset]] = field(default_factory=dict)
     has_local_pdf: bool = False
+    needs_pdf_clean: bool = False
     cluster_hint: str | None = None
 
 
@@ -273,7 +309,9 @@ def _extract_event_signals(title: str, body: str) -> set[str]:
     for canon, aliases in _CROSS_LINGUAL_CONCEPTS.items():
         if any(alias in low for alias in aliases):
             signals.add(f"concept:{canon}")
-    for tok in re.findall(r"\b[A-Z]{2,6}\b|\b\d{4}\b|\b\d+(?:\.\d+)?%", combined):
+    for tok in re.findall(r"\b[A-Z]{2,6}\b|\b\d+(?:\.\d+)?%", combined):
+        if tok in _EVENT_STOP_ACRONYMS or _BARE_YEAR_RE.match(tok):
+            continue
         signals.add(f"tok:{tok.lower()}")
     return signals
 
@@ -428,11 +466,20 @@ async def _fetch_feed_xml(
     if http_client is None and offline_mode:
         return _build_offline_rss_xml(sub)
     owns = http_client is None
-    http = http_client or build_socks_safe_async_client(timeout=20.0)
+    http = http_client or build_socks_safe_async_client(timeout=15.0)
     try:
-        resp = await http.get(sub.feed_url)
-        resp.raise_for_status()
-        return resp.text
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                resp = await http.get(sub.feed_url)
+                resp.raise_for_status()
+                return resp.text
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.3)
+        assert last_exc is not None
+        raise last_exc
     finally:
         if owns:
             await http.aclose()
@@ -471,6 +518,85 @@ async def _synthesize_l1_pulse(
             f"来自{item.subscription.name}的高信噪比一手情报，适合作为{item.article.domain}主题窄阅读样本。"
         ),
     )
+
+
+def _build_primer_tts_script(bundle: StudyBundle) -> str:
+    """Build concise 35-45s bilingual cognitive primer transcript from bundle.preReadingPrimer."""
+    primer = bundle.preReadingPrimer
+    if primer is None:
+        return ""
+    parts: list[str] = [
+        f"读前热身：{primer.schemaContextZh}",
+    ]
+    if primer.preTeachBlockers:
+        blocker_bits = [
+            f"{b.lemma}，{b.zhGloss}" for b in primer.preTeachBlockers[:4]
+        ]
+        parts.append("先熟悉这几个关键词：" + "；".join(blocker_bits) + "。")
+    parts.append(f"带着这个问题进入正文：{primer.predictionQuestion}")
+    return " ".join(parts)
+
+
+async def _synthesize_independent_primer_audio(
+    bundle: StudyBundle,
+    *,
+    user_id: str,
+    day_str: str,
+    r2: R2StorageBackend,
+    tts_engine: TTSProvider,
+    narration_audio_key: str,
+    narration_duration_sec: float,
+) -> StudyBundle:
+    """Synthesize independent primer.opus and attach audioChapters[] while keeping narration.opus 0.0s-anchored."""
+    primer = bundle.preReadingPrimer
+    if primer is None:
+        return bundle
+    script = (primer.primerTranscriptZh or "").strip() or _build_primer_tts_script(bundle)
+    if not script:
+        return bundle
+    primer_key = build_bundle_primer_audio_key(user_id, bundle.articleId, date_str=day_str)
+    primer_dur = 0.0
+    try:
+        primer_res = await tts_engine.synthesize_segments(
+            [TTSSegmentInput(segment_id="primer", text=script, lang="en")]
+        )
+        r2.put_bytes(primer_key, primer_res.opus_bytes, content_type="audio/ogg")
+        primer_dur = round(max(0.0, primer_res.duration_sec), 4)
+    except Exception:
+        return bundle
+
+    updated_primer = primer.model_copy(
+        update={
+            "primerAudioKey": primer_key,
+            "primerDurationSec": primer_dur,
+            "primerTranscriptZh": script,
+        }
+    )
+    chapters = [
+        AudioChapter(
+            id="ch-primer",
+            kind="primer",
+            title="读前热身导听",
+            r2Key=primer_key,
+            durationSec=primer_dur,
+            startSec=0.0,
+        ),
+        AudioChapter(
+            id="ch-narration",
+            kind="narration",
+            title="原文精听",
+            r2Key=narration_audio_key,
+            durationSec=round(max(0.0, narration_duration_sec), 4),
+            startSec=0.0,
+        ),
+    ]
+    patched = bundle.model_copy(
+        update={
+            "preReadingPrimer": updated_primer,
+            "audioChapters": chapters,
+        }
+    )
+    return StudyBundle.model_validate(patched.model_dump(mode="json", by_alias=True))
 
 
 def _patch_bundle_audio_timings(
@@ -601,6 +727,7 @@ async def promote_item_to_l2(
     podcast_audio_url: str | None = None,
     audio_fetcher: AudioFetcher | None = None,
     http_client: httpx.AsyncClient | None = None,
+    sync_mirror: StorageSyncMirror | None = None,
     now: datetime | None = None,
 ) -> ArticleBundleResponse:
     """Compile an article into a full StudyBundle v1.0 + .opus audio, upload to R2, and save L2_BUNDLE."""
@@ -784,7 +911,47 @@ async def promote_item_to_l2(
             segment_timings=timings_map,
         )
         r2.put_bytes(audio_key, tts_res.opus_bytes, content_type="audio/ogg")
-        r2.put_json(bundle_key, bundle.model_dump(mode="json", by_alias=True))
+        bundle = await _synthesize_independent_primer_audio(
+            bundle,
+            user_id=user_id,
+            day_str=day_str,
+            r2=r2,
+            tts_engine=tts_engine,
+            narration_audio_key=audio_key,
+            narration_duration_sec=tts_res.duration_sec,
+        )
+        bundle_dump = bundle.model_dump(mode="json", by_alias=True)
+        r2.put_json(bundle_key, bundle_dump)
+
+        # M4 Dual-Storage Sync: R2 first (done above), then mirror 72h active cache to polyglot-sync
+        mirror = sync_mirror or StorageSyncMirror(settings=cfg)
+        try:
+            primer_bytes: bytes | None = None
+            if bundle.preReadingPrimer and bundle.preReadingPrimer.primerAudioKey:
+                try:
+                    primer_bytes = r2.get_bytes(bundle.preReadingPrimer.primerAudioKey)
+                except FileNotFoundError:
+                    primer_bytes = None
+            webp_map: dict[str, bytes] = {}
+            for p in bundle.paragraphs:
+                for asset in p.inlineAssets:
+                    if asset.r2ImageKey:
+                        try:
+                            webp_map[Path(asset.r2ImageKey).name] = r2.get_bytes(asset.r2ImageKey)
+                        except FileNotFoundError:
+                            pass
+            import json as _json_mod
+
+            await mirror.mirror_article_active_cache(
+                user_id=user_id,
+                article_id=article.id,
+                bundle_json_bytes=_json_mod.dumps(bundle_dump, ensure_ascii=False).encode("utf-8"),
+                narration_opus_bytes=tts_res.opus_bytes,
+                primer_opus_bytes=primer_bytes,
+                webp_assets=webp_map,
+            )
+        except Exception as exc:
+            logger.warning("polyglot-sync mirror failed for %s: %s", article.id, exc)
 
     updated_article = db.update_article(
         article.id,
@@ -794,6 +961,7 @@ async def promote_item_to_l2(
             "r2_bundle_key": bundle_key,
             "r2_audio_key": audio_key,
             "audio_duration_sec": bundle.audioTrack.durationSec if bundle.audioTrack else 0.0,
+            "bundle_updated_at": now_utc,
         },
     )
     return ArticleBundleResponse(article=updated_article, bundle=bundle)
@@ -836,7 +1004,7 @@ async def run_ingest_pipeline(
         subscriptions = seed_default_subscriptions(db, user_id)
 
     seen_urls: set[str] = set()
-    existing_articles = db.list_articles(user_id, limit=500)
+    existing_articles = db.list_articles(user_id, include_deleted=True, limit=500)
     existing_urls: set[str] = {
         art.original_url.strip()
         for art in existing_articles
@@ -851,30 +1019,54 @@ async def run_ingest_pipeline(
     raw_l0_count = 0
     l0_items: list[RawIngestItem] = []
 
-    for sub in subscriptions:
-        try:
-            xml_text = await _fetch_feed_xml(
-                sub,
-                feed_fetcher=feed_fetcher,
-                http_client=http_client,
-                offline_mode=cfg.is_offline_mode,
-            )
-        except Exception:
+    # Concurrent RSS fetching with bounded semaphore (M2)
+    fetch_sem = asyncio.Semaphore(6)
+
+    async def _fetch_one(sub: SourceSubscriptionRow) -> tuple[SourceSubscriptionRow, str | None]:
+        async with fetch_sem:
+            try:
+                xml_text = await _fetch_feed_xml(
+                    sub,
+                    feed_fetcher=feed_fetcher,
+                    http_client=http_client,
+                    offline_mode=cfg.is_offline_mode,
+                )
+                return sub, xml_text
+            except Exception as exc:
+                logger.warning("RSS fetch failed for %s (%s): %s", sub.name, sub.feed_url, exc)
+                return sub, None
+
+    fetched_feeds = await asyncio.gather(*(_fetch_one(sub) for sub in subscriptions))
+
+    # Parse entries first and batch-deduplicate URLs across the whole run (including deleted tombstones)
+    parsed_per_sub: list[tuple[SourceSubscriptionRow, list[Any]]] = []
+    candidate_urls: list[str] = []
+    for sub, xml_text in fetched_feeds:
+        if not xml_text:
             continue
         parsed_feed = feedparser.parse(xml_text)
-        entries = getattr(parsed_feed, "entries", []) or []
+        entries = list((getattr(parsed_feed, "entries", []) or [])[:20])
+        parsed_per_sub.append((sub, entries))
+        for entry in entries:
+            link = str(getattr(entry, "link", "") or "").strip()
+            if link and link not in existing_urls:
+                candidate_urls.append(link)
 
-        for entry in entries[:20]:
+    if candidate_urls:
+        batch_existing = db.find_articles_by_urls(
+            user_id, candidate_urls, include_deleted=True
+        )
+        existing_urls.update(batch_existing.keys())
+
+    for sub, entries in parsed_per_sub:
+        for entry in entries:
             link = str(getattr(entry, "link", "") or "").strip() or None
             title = str(getattr(entry, "title", "") or "").strip()
             if not title:
                 continue
             title_key = (sub.lang, title.lower())
             if link:
-                if link in existing_urls or (
-                    link not in seen_urls
-                    and db.find_article_by_url(user_id, link) is not None
-                ):
+                if link in existing_urls:
                     continue
                 raw_l0_count += 1
                 if link in seen_urls:
@@ -910,31 +1102,13 @@ async def run_ingest_pipeline(
                 fallback_text=BeautifulSoup(summary_html, "lxml").get_text(" ", strip=True)
                 or title,
             )
-            inline_assets: dict[int, list[InlineAsset]] = {}
-            has_pdf = False
             enclosure_url = _extract_enclosure_url(entry)
-
-            if (
+            # Defer heavy Docling PDF extraction out of L0 loop until an item is promoted to L2 (M2)
+            needs_pdf_clean = bool(
                 link
                 and (sub.source_type == "arxiv_api" or extract_arxiv_id(link))
-                and (http_client is not None or not cfg.is_offline_mode)
-            ):
-                try:
-                    cleaned_doc, inline_assets = await clean_pdf_document(
-                        url=link,
-                        title=title,
-                        r2=r2,
-                        user_id=user_id,
-                        llm=llm,
-                        settings=cfg,
-                        docling_converter=docling_converter,
-                        http_client=http_client,
-                    )
-                    if cleaned_doc.paragraphs:
-                        paragraphs = cleaned_doc.paragraphs
-                        has_pdf = cleaned_doc.has_local_pdf
-                except Exception:
-                    pass
+                and (http_client is not None or docling_converter is not None or not cfg.is_offline_mode)
+            )
 
             art_row = db.upsert_article(
                 StudyArticleRow(
@@ -960,8 +1134,9 @@ async def run_ingest_pipeline(
                     subscription=sub,
                     paragraphs=paragraphs or [title],
                     audio_enclosure_url=enclosure_url if sub.source_type == "podcast_rss" else None,
-                    inline_assets_by_para=inline_assets,
-                    has_local_pdf=has_pdf,
+                    inline_assets_by_para={},
+                    has_local_pdf=False,
+                    needs_pdf_clean=needs_pdf_clean,
                     cluster_hint=cluster_hint,
                 )
             )
@@ -1055,28 +1230,52 @@ async def run_ingest_pipeline(
     l2_ids: list[str] = []
     transcribe_engine = transcribe or TranscribeProvider(settings=cfg)
     for item in l2_candidates:
-        siblings = clusters.get(item.article.same_event_cluster_id or "", [])
-        res = await promote_item_to_l2(
-            article=item.article,
-            paragraphs=item.paragraphs,
-            publisher=item.subscription.name,
-            db=db,
-            r2=r2,
-            user_id=user_id,
-            llm=llm,
-            tts=tts,
-            transcribe=transcribe_engine if item.subscription.source_type == "podcast_rss" else None,
-            fsrs_engine=fsrs_engine,
-            settings=cfg,
-            inline_assets_by_para=item.inline_assets_by_para,
-            has_local_pdf=item.has_local_pdf,
-            cluster_siblings=siblings,
-            podcast_audio_url=item.audio_enclosure_url,
-            audio_fetcher=audio_fetcher,
-            http_client=http_client,
-            now=now_utc,
-        )
-        l2_ids.append(res.article.id)
+        try:
+            # Deferred heavy PDF / arXiv cleaning runs ONLY for the 3-5 promoted L2 candidates
+            if item.needs_pdf_clean and item.article.original_url:
+                try:
+                    cleaned_doc, pdf_assets = await clean_pdf_document(
+                        url=item.article.original_url,
+                        title=item.article.title,
+                        r2=r2,
+                        user_id=user_id,
+                        llm=llm,
+                        settings=cfg,
+                        docling_converter=docling_converter,
+                        http_client=http_client,
+                    )
+                    if cleaned_doc.paragraphs:
+                        item.paragraphs = cleaned_doc.paragraphs
+                        item.inline_assets_by_para = pdf_assets
+                        item.has_local_pdf = cleaned_doc.has_local_pdf
+                except Exception as exc:
+                    logger.warning("Deferred PDF clean failed for %s: %s", item.article.id, exc)
+
+            siblings = clusters.get(item.article.same_event_cluster_id or "", [])
+            res = await promote_item_to_l2(
+                article=item.article,
+                paragraphs=item.paragraphs,
+                publisher=item.subscription.name,
+                db=db,
+                r2=r2,
+                user_id=user_id,
+                llm=llm,
+                tts=tts,
+                transcribe=transcribe_engine if item.subscription.source_type == "podcast_rss" else None,
+                fsrs_engine=fsrs_engine,
+                settings=cfg,
+                inline_assets_by_para=item.inline_assets_by_para,
+                has_local_pdf=item.has_local_pdf,
+                cluster_siblings=siblings,
+                podcast_audio_url=item.audio_enclosure_url,
+                audio_fetcher=audio_fetcher,
+                http_client=http_client,
+                now=now_utc,
+            )
+            l2_ids.append(res.article.id)
+        except Exception as exc:
+            logger.error("L2 promotion failed for article %s (%s): %s", item.article.id, item.article.title, exc)
+            continue
 
     l2_id_set = set(l2_ids)
     all_article_ids = l2_ids + [

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from html import escape as xml_escape
 import io
 import re
+import threading
 from typing import Any, Literal
 import uuid
 import zlib
@@ -386,6 +387,21 @@ def build_cpu_docling_converter() -> Any:
     )
 
 
+_DOCLING_SINGLETON_LOCK = threading.Lock()
+_DOCLING_SINGLETON: Any | None = None
+
+
+def get_shared_cpu_docling_converter() -> Any:
+    """Reuse a single CPU DocumentConverter instance across PDFs in the current process."""
+    global _DOCLING_SINGLETON
+    if _DOCLING_SINGLETON is not None:
+        return _DOCLING_SINGLETON
+    with _DOCLING_SINGLETON_LOCK:
+        if _DOCLING_SINGLETON is None:
+            _DOCLING_SINGLETON = build_cpu_docling_converter()
+        return _DOCLING_SINGLETON
+
+
 def clean_pdf_with_docling(
     pdf_bytes: bytes,
     *,
@@ -398,7 +414,7 @@ def clean_pdf_with_docling(
     from docling_core.types.doc import DocItemLabel
     from docling_core.types.io import DocumentStream
 
-    conv = converter or build_cpu_docling_converter()
+    conv = converter or get_shared_cpu_docling_converter()
     stream = DocumentStream(name=filename, stream=io.BytesIO(pdf_bytes))
     conv_res = conv.convert(stream)
     doc = conv_res.document
@@ -644,38 +660,23 @@ async def generate_asset_intuition(
     llm: LLMProvider | None = None,
     settings: WorkerSettings | None = None,
 ) -> str:
-    """Generate 2-sentence Chinese intuition for figures, formulas, or tables."""
-    cfg = settings or get_settings()
-
-    if (
-        asset.kind == "figure"
-        and asset.image_bytes_webp
-        and not cfg.is_offline_mode
-        and resolve_gemini_api_key(settings=cfg)
-    ):
-        try:
-            client = build_genai_client(api_version="v1", settings=cfg)
-            b64_img = base64.b64encode(asset.image_bytes_webp).decode("ascii")
-            interaction = await client.aio.interactions.create(
-                model=cfg.gemini_model,
-                input=[
-                    {
-                        "type": "text",
-                        "text": (
-                            f"请用两句极简中文向闭眼听播客的读者解释这张研报图表「{asset.label}」"
-                            f"的核心趋势与因果直觉。参考语境：{context_text[:280]}"
-                        ),
-                    },
-                    {"type": "image", "data": b64_img, "mime_type": "image/webp"},
-                ],
-            )
-            out = (getattr(interaction, "output_text", None) or "").strip()
-            if out:
-                return out
-        except Exception:
-            pass
+    """Generate 2-sentence Chinese intuition for figures, formulas, or tables via unified LLMProvider/ModelRouter."""
+    del settings
 
     if llm is not None and llm.is_available():
+        if asset.kind == "figure" and asset.image_bytes_webp:
+            try:
+                fig_prompt = (
+                    f"请用两句极简中文向闭眼听播客的读者解释这张研报图表「{asset.label}」"
+                    f"的核心趋势与因果直觉。参考语境：{context_text[:280]}"
+                )
+                out = await llm.describe_figure(
+                    asset.image_bytes_webp, "image/webp", fig_prompt
+                )
+                if out and out.strip():
+                    return out.strip()
+            except Exception:
+                pass
         try:
             prompt = (
                 f"请用两句简明中文（适合通勤听觉直觉）解释该{asset.kind}「{asset.label}」的核心含义。"

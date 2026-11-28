@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 from typing import Any, Iterator, Sequence
@@ -22,6 +23,8 @@ from config import DEFAULT_USER_ID, UserCognitiveProfile, WorkerSettings, get_se
 from schemas import (
     CommuteFlagRow,
     ConceptLedgerRow,
+    DailyMetricsSnapshotRow,
+    DailyStudyPlanRow,
     DossierRow,
     LexicalLedgerRow,
     PulseSummaryZh,
@@ -29,6 +32,8 @@ from schemas import (
     StudyArticleRow,
     ThesisCardRow,
     UserProfileRow,
+    WorkerJobRunRow,
+    WorkerNodeRow,
 )
 
 try:
@@ -170,12 +175,24 @@ class DatabaseStore(ABC):
     def upsert_article(self, row: StudyArticleRow) -> StudyArticleRow: ...
 
     @abstractmethod
-    def get_article(self, article_id: str, user_id: str) -> StudyArticleRow | None: ...
+    def get_article(
+        self, article_id: str, user_id: str, *, include_deleted: bool = False
+    ) -> StudyArticleRow | None: ...
 
     @abstractmethod
     def find_article_by_url(
-        self, user_id: str, original_url: str
+        self, user_id: str, original_url: str, *, include_deleted: bool = True
     ) -> StudyArticleRow | None: ...
+
+    def find_articles_by_urls(
+        self, user_id: str, urls: Sequence[str], *, include_deleted: bool = True
+    ) -> dict[str, StudyArticleRow]:
+        found: dict[str, StudyArticleRow] = {}
+        for url in dict.fromkeys(u for u in urls if u):
+            row = self.find_article_by_url(user_id, url, include_deleted=include_deleted)
+            if row is not None and row.original_url:
+                found[row.original_url] = row
+        return found
 
     @abstractmethod
     def list_articles(
@@ -186,6 +203,7 @@ class DatabaseStore(ABC):
         funnel_stages: Sequence[str] | None = None,
         read_status: str | None = None,
         cluster_id: str | None = None,
+        include_deleted: bool = False,
         limit: int = 50,
     ) -> list[StudyArticleRow]: ...
 
@@ -348,6 +366,127 @@ class DatabaseStore(ABC):
         del user_id, event_id
         return None
 
+    # --- v3.0 Distributed Coordination, Nodes, Job Leases & FSRS Inbox ---
+    def acquire_job_lease(
+        self,
+        *,
+        user_id: str,
+        job_key: str,
+        job_type: str,
+        owner_run_id: str,
+        lease_seconds: int = 180,
+        checkpoint: dict[str, Any] | None = None,
+    ) -> tuple[bool, WorkerJobRunRow]:
+        raise NotImplementedError
+
+    def renew_job_lease(
+        self,
+        *,
+        job_id: str,
+        owner_run_id: str,
+        lease_seconds: int = 180,
+        checkpoint: dict[str, Any] | None = None,
+    ) -> bool:
+        raise NotImplementedError
+
+    def finish_job_run(
+        self,
+        *,
+        job_id: str,
+        owner_run_id: str,
+        status: str,
+        checkpoint: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        error_text: str | None = None,
+    ) -> bool:
+        raise NotImplementedError
+
+    def get_job_run(self, job_id: str, user_id: str) -> WorkerJobRunRow | None:
+        raise NotImplementedError
+
+    def list_job_runs(
+        self,
+        user_id: str,
+        *,
+        job_key: str | None = None,
+        statuses: Sequence[str] | None = None,
+        limit: int = 20,
+    ) -> list[WorkerJobRunRow]:
+        raise NotImplementedError
+
+    def claim_pending_commute_flags(
+        self,
+        user_id: str,
+        owner_run_id: str,
+        *,
+        limit: int = 10,
+        claim_seconds: int = 180,
+        max_attempts: int = 3,
+    ) -> list[CommuteFlagRow]:
+        raise NotImplementedError
+
+    def upsert_worker_node(self, row: WorkerNodeRow) -> WorkerNodeRow:
+        raise NotImplementedError
+
+    def list_worker_nodes(self, user_id: str) -> list[WorkerNodeRow]:
+        raise NotImplementedError
+
+    def enqueue_fsrs_inbox_event(
+        self, user_id: str, event_id: str, payload_json: dict[str, Any]
+    ) -> bool:
+        raise NotImplementedError
+
+    def list_unprocessed_fsrs_inbox(
+        self, user_id: str, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def mark_fsrs_inbox_processed(
+        self, user_id: str, event_ids: Sequence[str]
+    ) -> int:
+        raise NotImplementedError
+
+    # --- v3.0 Worker AI Routing Config & Private Podcast Feed Token ---
+    def get_ai_routing_config(self, user_id: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def upsert_ai_routing_config(
+        self,
+        user_id: str,
+        routing_json: dict[str, Any],
+        *,
+        config_version: int | None = None,
+        podcast_feed_token: str | None = None,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def rotate_podcast_feed_token(self, user_id: str) -> str:
+        raise NotImplementedError
+
+    # --- v3.0 Daily Study Plans & Real Metrics Snapshots (M3) ---
+    def get_daily_study_plan(
+        self, user_id: str, plan_date: str, mode: str = "FOCUS_20M"
+    ) -> DailyStudyPlanRow | None:
+        raise NotImplementedError
+
+    def upsert_daily_study_plan(self, row: DailyStudyPlanRow) -> DailyStudyPlanRow:
+        raise NotImplementedError
+
+    def get_daily_metrics_snapshot(
+        self, user_id: str, snapshot_date: str
+    ) -> DailyMetricsSnapshotRow | None:
+        raise NotImplementedError
+
+    def upsert_daily_metrics_snapshot(
+        self, row: DailyMetricsSnapshotRow
+    ) -> DailyMetricsSnapshotRow:
+        raise NotImplementedError
+
+    def list_daily_metrics_snapshots(
+        self, user_id: str, *, limit: int = 30
+    ) -> list[DailyMetricsSnapshotRow]:
+        raise NotImplementedError
+
     def close(self) -> None:  # pragma: no cover - optional lifecycle hook
         return None
 
@@ -396,7 +535,11 @@ CREATE TABLE IF NOT EXISTS study_articles (
     read_status TEXT NOT NULL DEFAULT 'unread' CHECK (read_status IN ('unread', 'in_progress', 'completed', 'fluency_loop')),
     published_at TEXT,
     expires_at TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    updated_at TEXT,
+    user_edited_at TEXT,
+    deleted_at TEXT,
+    bundle_updated_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_articles_active_magazine
@@ -423,6 +566,13 @@ CREATE TABLE IF NOT EXISTS lexical_ledger (
     last_review_at TEXT,
     next_review_at TEXT NOT NULL,
     fsrs_card_raw TEXT NOT NULL DEFAULT '{}',
+    explicit_reps INTEGER NOT NULL DEFAULT 0,
+    implicit_reps INTEGER NOT NULL DEFAULT 0,
+    triage_origin TEXT NOT NULL DEFAULT 'standard',
+    bridge_source_lang TEXT,
+    error_category_tag TEXT,
+    leech_rehab_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT,
     UNIQUE (user_id, lang, lemma)
 );
 
@@ -455,8 +605,12 @@ CREATE TABLE IF NOT EXISTS commute_flags (
     voice_memo_transcript TEXT,
     prewarmed_blue_card TEXT,
     prewarmed_gold_card TEXT,
-    inbox_status TEXT NOT NULL DEFAULT 'pending' CHECK (inbox_status IN ('pending', 'prewarmed', 'resolved')),
-    created_at TEXT NOT NULL
+    inbox_status TEXT NOT NULL DEFAULT 'pending' CHECK (inbox_status IN ('pending', 'processing', 'prewarmed', 'resolved', 'failed')),
+    created_at TEXT NOT NULL,
+    claimed_by TEXT,
+    claim_expires_at TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
 );
 
 CREATE TABLE IF NOT EXISTS dossiers (
@@ -467,6 +621,8 @@ CREATE TABLE IF NOT EXISTS dossiers (
     domain TEXT NOT NULL CHECK (domain IN ('finance', 'politics', 'ai')),
     evolving_synthesis TEXT,
     updated_at TEXT NOT NULL,
+    user_edited_at TEXT,
+    deleted_at TEXT,
     UNIQUE (user_id, slug)
 );
 
@@ -484,7 +640,10 @@ CREATE TABLE IF NOT EXISTS thesis_cards (
     next_review_at TEXT NOT NULL,
     fsrs_card_raw TEXT NOT NULL DEFAULT '{}',
     exported_md_at TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    updated_at TEXT,
+    user_edited_at TEXT,
+    deleted_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS _processed_events (
@@ -494,6 +653,75 @@ CREATE TABLE IF NOT EXISTS _processed_events (
     result_json TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (user_id, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS worker_nodes (
+    node_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    display_name TEXT NOT NULL,
+    tailscale_url TEXT,
+    priority INTEGER NOT NULL DEFAULT 20,
+    last_heartbeat_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'online',
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_job_runs (
+    job_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    job_key TEXT NOT NULL,
+    job_type TEXT NOT NULL,
+    owner_run_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'aborted')),
+    lease_expires_at TEXT NOT NULL,
+    checkpoint_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    error_text TEXT
+);
+
+CREATE TABLE IF NOT EXISTS fsrs_event_inbox (
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    processed_at TEXT,
+    PRIMARY KEY (user_id, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS worker_ai_routing_config (
+    user_id TEXT PRIMARY KEY REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    routing_json TEXT NOT NULL DEFAULT '{}',
+    config_version INTEGER NOT NULL DEFAULT 1,
+    podcast_feed_token TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_study_plans (
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    plan_date TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('COMMUTE_10M', 'FOCUS_20M', 'DEEP_45M')),
+    plan_json TEXT NOT NULL DEFAULT '{}',
+    ai_meta TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, plan_date, mode)
+);
+
+CREATE TABLE IF NOT EXISTS daily_metrics_snapshots (
+    user_id TEXT NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    snapshot_date TEXT NOT NULL,
+    real_coverage_pct REAL,
+    coverage_is_estimated INTEGER NOT NULL DEFAULT 1,
+    scaffolds_per_1k REAL,
+    reading_wpm REAL,
+    articles_completed INTEGER NOT NULL DEFAULT 0,
+    focus_minutes REAL NOT NULL DEFAULT 0.0,
+    ai_stats_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, snapshot_date)
 );
 """
 
@@ -523,9 +751,54 @@ class OfflineSupabaseStore(DatabaseStore):
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_OFFLINE_DDL)
+            self._ensure_v3_sqlite_columns()
         self.ensure_default_profile(UserCognitiveProfile(user_id=DEFAULT_USER_ID))
         if default_profile is not None and default_profile.user_id != DEFAULT_USER_ID:
             self.ensure_default_profile(default_profile)
+
+    def _ensure_v3_sqlite_columns(self) -> None:
+        migrations: dict[str, list[tuple[str, str]]] = {
+            "study_articles": [
+                ("updated_at", "TEXT"),
+                ("user_edited_at", "TEXT"),
+                ("deleted_at", "TEXT"),
+                ("bundle_updated_at", "TEXT"),
+            ],
+            "lexical_ledger": [
+                ("explicit_reps", "INTEGER NOT NULL DEFAULT 0"),
+                ("implicit_reps", "INTEGER NOT NULL DEFAULT 0"),
+                ("triage_origin", "TEXT NOT NULL DEFAULT 'standard'"),
+                ("bridge_source_lang", "TEXT"),
+                ("error_category_tag", "TEXT"),
+                ("leech_rehab_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("updated_at", "TEXT"),
+            ],
+            "commute_flags": [
+                ("claimed_by", "TEXT"),
+                ("claim_expires_at", "TEXT"),
+                ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_error", "TEXT"),
+            ],
+            "dossiers": [
+                ("user_edited_at", "TEXT"),
+                ("deleted_at", "TEXT"),
+            ],
+            "thesis_cards": [
+                ("updated_at", "TEXT"),
+                ("user_edited_at", "TEXT"),
+                ("deleted_at", "TEXT"),
+            ],
+        }
+        for table, cols in migrations.items():
+            existing = {
+                r["name"]
+                for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_def in cols:
+                if col_name not in existing:
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}"
+                    )
 
     def close(self) -> None:
         with self._lock:
@@ -626,10 +899,15 @@ class OfflineSupabaseStore(DatabaseStore):
             published_at=row["published_at"],
             expires_at=row["expires_at"],
             created_at=row["created_at"],
+            updated_at=row["updated_at"] if "updated_at" in row.keys() else None,
+            user_edited_at=row["user_edited_at"] if "user_edited_at" in row.keys() else None,
+            deleted_at=row["deleted_at"] if "deleted_at" in row.keys() else None,
+            bundle_updated_at=row["bundle_updated_at"] if "bundle_updated_at" in row.keys() else None,
         )
 
     @staticmethod
     def _row_to_lexical(row: sqlite3.Row) -> LexicalLedgerRow:
+        keys = set(row.keys())
         return LexicalLedgerRow(
             id=row["id"],
             user_id=row["user_id"],
@@ -649,6 +927,13 @@ class OfflineSupabaseStore(DatabaseStore):
             last_review_at=row["last_review_at"],
             next_review_at=row["next_review_at"],
             fsrs_card_raw=_json_loads(row["fsrs_card_raw"], {}),
+            explicit_reps=int(row["explicit_reps"]) if "explicit_reps" in keys and row["explicit_reps"] is not None else 0,
+            implicit_reps=int(row["implicit_reps"]) if "implicit_reps" in keys and row["implicit_reps"] is not None else 0,
+            triage_origin=str(row["triage_origin"]) if "triage_origin" in keys and row["triage_origin"] else "standard",
+            bridge_source_lang=row["bridge_source_lang"] if "bridge_source_lang" in keys else None,
+            error_category_tag=row["error_category_tag"] if "error_category_tag" in keys else None,
+            leech_rehab_count=int(row["leech_rehab_count"]) if "leech_rehab_count" in keys and row["leech_rehab_count"] is not None else 0,
+            updated_at=row["updated_at"] if "updated_at" in keys else None,
         )
 
     @staticmethod
@@ -668,6 +953,7 @@ class OfflineSupabaseStore(DatabaseStore):
 
     @staticmethod
     def _row_to_flag(row: sqlite3.Row) -> CommuteFlagRow:
+        keys = set(row.keys())
         return CommuteFlagRow(
             id=row["id"],
             user_id=row["user_id"],
@@ -683,10 +969,15 @@ class OfflineSupabaseStore(DatabaseStore):
             prewarmed_gold_card=_json_loads(row["prewarmed_gold_card"], None),
             inbox_status=row["inbox_status"],
             created_at=row["created_at"],
+            claimed_by=row["claimed_by"] if "claimed_by" in keys else None,
+            claim_expires_at=row["claim_expires_at"] if "claim_expires_at" in keys else None,
+            attempt_count=int(row["attempt_count"]) if "attempt_count" in keys and row["attempt_count"] is not None else 0,
+            last_error=row["last_error"] if "last_error" in keys else None,
         )
 
     @staticmethod
     def _row_to_dossier(row: sqlite3.Row) -> DossierRow:
+        keys = set(row.keys())
         return DossierRow(
             id=row["id"],
             user_id=row["user_id"],
@@ -695,10 +986,13 @@ class OfflineSupabaseStore(DatabaseStore):
             domain=row["domain"],
             evolving_synthesis=row["evolving_synthesis"],
             updated_at=row["updated_at"],
+            user_edited_at=row["user_edited_at"] if "user_edited_at" in keys else None,
+            deleted_at=row["deleted_at"] if "deleted_at" in keys else None,
         )
 
     @staticmethod
     def _row_to_thesis(row: sqlite3.Row) -> ThesisCardRow:
+        keys = set(row.keys())
         return ThesisCardRow(
             id=row["id"],
             user_id=row["user_id"],
@@ -714,6 +1008,40 @@ class OfflineSupabaseStore(DatabaseStore):
             fsrs_card_raw=_json_loads(row["fsrs_card_raw"], {}),
             exported_md_at=row["exported_md_at"],
             created_at=row["created_at"],
+            updated_at=row["updated_at"] if "updated_at" in keys else None,
+            user_edited_at=row["user_edited_at"] if "user_edited_at" in keys else None,
+            deleted_at=row["deleted_at"] if "deleted_at" in keys else None,
+        )
+
+    @staticmethod
+    def _row_to_worker_node(row: sqlite3.Row) -> WorkerNodeRow:
+        return WorkerNodeRow(
+            node_id=row["node_id"],
+            user_id=row["user_id"],
+            display_name=row["display_name"],
+            tailscale_url=row["tailscale_url"],
+            priority=int(row["priority"]),
+            last_heartbeat_at=row["last_heartbeat_at"],
+            status=row["status"],
+            capabilities_json=_json_loads(row["capabilities_json"], {}),
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_job_run(row: sqlite3.Row) -> WorkerJobRunRow:
+        return WorkerJobRunRow(
+            job_id=row["job_id"],
+            user_id=row["user_id"],
+            job_key=row["job_key"],
+            job_type=row["job_type"],
+            owner_run_id=row["owner_run_id"],
+            status=row["status"],
+            lease_expires_at=row["lease_expires_at"],
+            checkpoint_json=_json_loads(row["checkpoint_json"], {}),
+            result_json=_json_loads(row["result_json"], None),
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+            error_text=row["error_text"],
         )
 
     # --- 1. user_profiles ---
@@ -827,7 +1155,12 @@ class OfflineSupabaseStore(DatabaseStore):
 
     # --- 3. study_articles ---
     def upsert_article(self, row: StudyArticleRow) -> StudyArticleRow:
-        created_at = normalize_utc_iso(row.created_at) or normalize_utc_iso(_utc_now())
+        now_iso = normalize_utc_iso(_utc_now())
+        created_at = normalize_utc_iso(row.created_at) or now_iso
+        updated_at = normalize_utc_iso(row.updated_at) or now_iso
+        user_edited_at = normalize_utc_iso(row.user_edited_at)
+        deleted_at = normalize_utc_iso(row.deleted_at)
+        bundle_updated_at = normalize_utc_iso(row.bundle_updated_at)
         published_at = normalize_utc_iso(row.published_at)
         expires_at = normalize_utc_iso(row.expires_at)
         pulse = row.pulse_summary_zh
@@ -845,8 +1178,9 @@ class OfflineSupabaseStore(DatabaseStore):
                     id, user_id, source_id, same_event_cluster_id, funnel_stage,
                     ingest_origin, lang, domain, title, original_url, pulse_summary_zh,
                     r2_bundle_key, r2_audio_key, audio_duration_sec, is_pinned,
-                    read_status, published_at, expires_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    read_status, published_at, expires_at, created_at,
+                    updated_at, user_edited_at, deleted_at, bundle_updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     source_id = excluded.source_id,
                     same_event_cluster_id = excluded.same_event_cluster_id,
@@ -863,7 +1197,11 @@ class OfflineSupabaseStore(DatabaseStore):
                     is_pinned = excluded.is_pinned,
                     read_status = excluded.read_status,
                     published_at = excluded.published_at,
-                    expires_at = excluded.expires_at
+                    expires_at = excluded.expires_at,
+                    updated_at = excluded.updated_at,
+                    user_edited_at = COALESCE(excluded.user_edited_at, study_articles.user_edited_at),
+                    deleted_at = excluded.deleted_at,
+                    bundle_updated_at = COALESCE(excluded.bundle_updated_at, study_articles.bundle_updated_at)
                 WHERE study_articles.user_id = excluded.user_id
                 """,
                 (
@@ -886,32 +1224,58 @@ class OfflineSupabaseStore(DatabaseStore):
                     published_at,
                     expires_at,
                     created_at,
+                    updated_at,
+                    user_edited_at,
+                    deleted_at,
+                    bundle_updated_at,
                 ),
             )
-            saved = self.get_article(row.id, row.user_id)
+            saved = self.get_article(row.id, row.user_id, include_deleted=True)
             if saved is None:
                 raise RuntimeError(
                     f"Failed to reload study_article {row.id} for user {row.user_id}"
                 )
             return saved
 
-    def get_article(self, article_id: str, user_id: str) -> StudyArticleRow | None:
+    def get_article(
+        self, article_id: str, user_id: str, *, include_deleted: bool = False
+    ) -> StudyArticleRow | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM study_articles WHERE id = ? AND user_id = ?",
-                (article_id, user_id),
-            ).fetchone()
+            sql = "SELECT * FROM study_articles WHERE id = ? AND user_id = ?"
+            if not include_deleted:
+                sql += " AND deleted_at IS NULL"
+            row = self._conn.execute(sql, (article_id, user_id)).fetchone()
             return self._row_to_article(row) if row else None
 
     def find_article_by_url(
-        self, user_id: str, original_url: str
+        self, user_id: str, original_url: str, *, include_deleted: bool = True
     ) -> StudyArticleRow | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM study_articles WHERE user_id = ? AND original_url = ? LIMIT 1",
-                (user_id, original_url),
-            ).fetchone()
+            sql = "SELECT * FROM study_articles WHERE user_id = ? AND original_url = ?"
+            if not include_deleted:
+                sql += " AND deleted_at IS NULL"
+            sql += " LIMIT 1"
+            row = self._conn.execute(sql, (user_id, original_url)).fetchone()
             return self._row_to_article(row) if row else None
+
+    def find_articles_by_urls(
+        self, user_id: str, urls: Sequence[str], *, include_deleted: bool = True
+    ) -> dict[str, StudyArticleRow]:
+        unique_urls = list(dict.fromkeys(u for u in urls if u))
+        if not unique_urls:
+            return {}
+        placeholders = ", ".join("?" for _ in unique_urls)
+        sql = f"SELECT * FROM study_articles WHERE user_id = ? AND original_url IN ({placeholders})"
+        if not include_deleted:
+            sql += " AND deleted_at IS NULL"
+        with self._lock:
+            rows = self._conn.execute(sql, [user_id, *unique_urls]).fetchall()
+            out: dict[str, StudyArticleRow] = {}
+            for r in rows:
+                art = self._row_to_article(r)
+                if art.original_url:
+                    out[art.original_url] = art
+            return out
 
     def list_articles(
         self,
@@ -921,10 +1285,13 @@ class OfflineSupabaseStore(DatabaseStore):
         funnel_stages: Sequence[str] | None = None,
         read_status: str | None = None,
         cluster_id: str | None = None,
+        include_deleted: bool = False,
         limit: int = 50,
     ) -> list[StudyArticleRow]:
         clauses = ["user_id = ?"]
         params: list[Any] = [user_id]
+        if not include_deleted:
+            clauses.append("deleted_at IS NULL")
         if funnel_stage is not None:
             clauses.append("funnel_stage = ?")
             params.append(funnel_stage)
@@ -957,18 +1324,16 @@ class OfflineSupabaseStore(DatabaseStore):
         return self.upsert_article(updated)
 
     def delete_article(self, article_id: str, user_id: str) -> bool:
+        """Soft-delete article preserving URL tombstone so daily ingest never re-fetches it."""
+        now_iso = normalize_utc_iso(_utc_now())
         with self.transaction():
-            self._conn.execute(
-                "DELETE FROM commute_flags WHERE article_id = ? AND user_id = ?",
-                (article_id, user_id),
-            )
-            self._conn.execute(
-                "UPDATE thesis_cards SET source_article_id = NULL WHERE source_article_id = ? AND user_id = ?",
-                (article_id, user_id),
-            )
             cur = self._conn.execute(
-                "DELETE FROM study_articles WHERE id = ? AND user_id = ?",
-                (article_id, user_id),
+                """
+                UPDATE study_articles
+                SET deleted_at = ?, user_edited_at = ?, updated_at = ?
+                WHERE id = ? AND user_id = ? AND deleted_at IS NULL
+                """,
+                (now_iso, now_iso, now_iso, article_id, user_id),
             )
             return cur.rowcount > 0
 
@@ -983,6 +1348,7 @@ class OfflineSupabaseStore(DatabaseStore):
                 SELECT id, r2_audio_key
                 FROM study_articles
                 WHERE user_id = ?
+                  AND deleted_at IS NULL
                   AND is_pinned = 0
                   AND funnel_stage IN ('L1_PULSE', 'L2_BUNDLE', 'MORNING_DIGEST')
                   AND read_status = 'unread'
@@ -999,10 +1365,11 @@ class OfflineSupabaseStore(DatabaseStore):
                     f"""
                     UPDATE study_articles
                     SET funnel_stage = 'COLD_ARCHIVE',
-                        r2_audio_key = NULL
+                        r2_audio_key = NULL,
+                        updated_at = ?
                     WHERE id IN ({placeholders}) AND user_id = ?
                     """,
-                    [*ids, target_user],
+                    [cutoff_iso, *ids, target_user],
                 )
             return results
 
@@ -1022,6 +1389,7 @@ class OfflineSupabaseStore(DatabaseStore):
         next_review_at = normalize_utc_iso(row.next_review_at) or normalize_utc_iso(
             _utc_now()
         )
+        updated_at = normalize_utc_iso(row.updated_at) or normalize_utc_iso(_utc_now())
         with self._lock:
             self._assert_row_ownership("lexical_ledger", row.id, row.user_id)
             self._conn.execute(
@@ -1030,8 +1398,10 @@ class OfflineSupabaseStore(DatabaseStore):
                     id, user_id, lang, lemma, surface_forms, pos_or_kind,
                     zh_core_gloss, spoken_counterpart, false_friend_note,
                     scaffold_tier, fsrs_state, fsrs_stability, fsrs_difficulty,
-                    reps, lapses, last_review_at, next_review_at, fsrs_card_raw
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reps, lapses, last_review_at, next_review_at, fsrs_card_raw,
+                    explicit_reps, implicit_reps, triage_origin, bridge_source_lang,
+                    error_category_tag, leech_rehab_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id, lang, lemma) DO UPDATE SET
                     surface_forms = excluded.surface_forms,
                     pos_or_kind = excluded.pos_or_kind,
@@ -1046,7 +1416,14 @@ class OfflineSupabaseStore(DatabaseStore):
                     lapses = excluded.lapses,
                     last_review_at = excluded.last_review_at,
                     next_review_at = excluded.next_review_at,
-                    fsrs_card_raw = excluded.fsrs_card_raw
+                    fsrs_card_raw = excluded.fsrs_card_raw,
+                    explicit_reps = excluded.explicit_reps,
+                    implicit_reps = excluded.implicit_reps,
+                    triage_origin = excluded.triage_origin,
+                    bridge_source_lang = excluded.bridge_source_lang,
+                    error_category_tag = excluded.error_category_tag,
+                    leech_rehab_count = excluded.leech_rehab_count,
+                    updated_at = excluded.updated_at
                 """,
                 (
                     row.id,
@@ -1067,6 +1444,13 @@ class OfflineSupabaseStore(DatabaseStore):
                     last_review_at,
                     next_review_at,
                     _json_dumps(row.fsrs_card_raw),
+                    row.explicit_reps,
+                    row.implicit_reps,
+                    row.triage_origin,
+                    row.bridge_source_lang,
+                    row.error_category_tag,
+                    row.leech_rehab_count,
+                    updated_at,
                 ),
             )
             saved = self.get_lexical_entry(row.user_id, row.lang, row.lemma)
@@ -1547,6 +1931,557 @@ class OfflineSupabaseStore(DatabaseStore):
                 (user_id, event_id),
             )
 
+    # --- v3.0 Distributed Coordination, Nodes, Job Leases & FSRS Inbox (Offline SQLite) ---
+    def acquire_job_lease(
+        self,
+        *,
+        user_id: str,
+        job_key: str,
+        job_type: str,
+        owner_run_id: str,
+        lease_seconds: int = 180,
+        checkpoint: dict[str, Any] | None = None,
+    ) -> tuple[bool, WorkerJobRunRow]:
+        now = _utc_now()
+        now_iso = normalize_utc_iso(now)
+        exp_iso = normalize_utc_iso(now + timedelta(seconds=max(30, int(lease_seconds))))
+        assert now_iso is not None and exp_iso is not None
+        with self.transaction():
+            self._conn.execute(
+                """
+                UPDATE worker_job_runs
+                SET status = 'aborted',
+                    finished_at = ?,
+                    error_text = COALESCE(error_text, 'Lease expired before renewal')
+                WHERE job_key = ?
+                  AND status IN ('queued', 'running')
+                  AND lease_expires_at <= ?
+                """,
+                (now_iso, job_key, now_iso),
+            )
+            existing = self._conn.execute(
+                """
+                SELECT * FROM worker_job_runs
+                WHERE job_key = ?
+                  AND status IN ('queued', 'running')
+                  AND lease_expires_at > ?
+                LIMIT 1
+                """,
+                (job_key, now_iso),
+            ).fetchone()
+            if existing is not None:
+                return False, self._row_to_job_run(existing)
+
+            job_id = str(uuid.uuid4())
+            self._conn.execute(
+                """
+                INSERT INTO worker_job_runs (
+                    job_id, user_id, job_key, job_type, owner_run_id, status,
+                    lease_expires_at, checkpoint_json, started_at
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    user_id,
+                    job_key,
+                    job_type,
+                    owner_run_id,
+                    exp_iso,
+                    _json_dumps(checkpoint or {}),
+                    now_iso,
+                ),
+            )
+            created = self._conn.execute(
+                "SELECT * FROM worker_job_runs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            assert created is not None
+            return True, self._row_to_job_run(created)
+
+    def renew_job_lease(
+        self,
+        *,
+        job_id: str,
+        owner_run_id: str,
+        lease_seconds: int = 180,
+        checkpoint: dict[str, Any] | None = None,
+    ) -> bool:
+        now = _utc_now()
+        now_iso = normalize_utc_iso(now)
+        exp_iso = normalize_utc_iso(now + timedelta(seconds=max(30, int(lease_seconds))))
+        assert now_iso is not None and exp_iso is not None
+        with self.transaction():
+            if checkpoint is None:
+                cur = self._conn.execute(
+                    """
+                    UPDATE worker_job_runs
+                    SET lease_expires_at = ?
+                    WHERE job_id = ? AND owner_run_id = ?
+                      AND status = 'running' AND lease_expires_at > ?
+                    """,
+                    (exp_iso, job_id, owner_run_id, now_iso),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE worker_job_runs
+                    SET lease_expires_at = ?, checkpoint_json = ?
+                    WHERE job_id = ? AND owner_run_id = ?
+                      AND status = 'running' AND lease_expires_at > ?
+                    """,
+                    (exp_iso, _json_dumps(checkpoint), job_id, owner_run_id, now_iso),
+                )
+            return cur.rowcount > 0
+
+    def finish_job_run(
+        self,
+        *,
+        job_id: str,
+        owner_run_id: str,
+        status: str,
+        checkpoint: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        error_text: str | None = None,
+    ) -> bool:
+        if status not in ("succeeded", "failed", "aborted"):
+            raise ValueError(f"Invalid terminal job status: {status!r}")
+        now_iso = normalize_utc_iso(_utc_now())
+        safe_err = error_text[:240] if error_text is not None else None
+        with self.transaction():
+            existing = self._conn.execute(
+                "SELECT * FROM worker_job_runs WHERE job_id = ? AND owner_run_id = ?",
+                (job_id, owner_run_id),
+            ).fetchone()
+            if existing is None:
+                return False
+            next_cp = (
+                _json_dumps(checkpoint)
+                if checkpoint is not None
+                else existing["checkpoint_json"]
+            )
+            next_res = (
+                _json_dumps(result) if result is not None else existing["result_json"]
+            )
+            next_err = safe_err if safe_err is not None else existing["error_text"]
+            cur = self._conn.execute(
+                """
+                UPDATE worker_job_runs
+                SET status = ?, checkpoint_json = ?, result_json = ?,
+                    error_text = ?, finished_at = ?
+                WHERE job_id = ? AND owner_run_id = ?
+                """,
+                (status, next_cp, next_res, next_err, now_iso, job_id, owner_run_id),
+            )
+            return cur.rowcount > 0
+
+    def get_job_run(self, job_id: str, user_id: str) -> WorkerJobRunRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM worker_job_runs WHERE job_id = ? AND user_id = ?",
+                (job_id, user_id),
+            ).fetchone()
+            return self._row_to_job_run(row) if row else None
+
+    def list_job_runs(
+        self,
+        user_id: str,
+        *,
+        job_key: str | None = None,
+        statuses: Sequence[str] | None = None,
+        limit: int = 20,
+    ) -> list[WorkerJobRunRow]:
+        clauses = ["user_id = ?"]
+        params: list[Any] = [user_id]
+        if job_key is not None:
+            clauses.append("job_key = ?")
+            params.append(job_key)
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            clauses.append(f"status IN ({placeholders})")
+            params.extend(statuses)
+        params.append(limit)
+        sql = (
+            f"SELECT * FROM worker_job_runs WHERE {' AND '.join(clauses)} "
+            "ORDER BY started_at DESC LIMIT ?"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_job_run(r) for r in rows]
+
+    def claim_pending_commute_flags(
+        self,
+        user_id: str,
+        owner_run_id: str,
+        *,
+        limit: int = 10,
+        claim_seconds: int = 180,
+        max_attempts: int = 3,
+    ) -> list[CommuteFlagRow]:
+        now = _utc_now()
+        now_iso = normalize_utc_iso(now)
+        exp_iso = normalize_utc_iso(now + timedelta(seconds=max(30, int(claim_seconds))))
+        assert now_iso is not None and exp_iso is not None
+        with self.transaction():
+            self._conn.execute(
+                """
+                UPDATE commute_flags
+                SET inbox_status = CASE WHEN attempt_count >= ? THEN 'failed' ELSE 'pending' END,
+                    claimed_by = NULL,
+                    claim_expires_at = NULL,
+                    last_error = CASE WHEN attempt_count >= ?
+                        THEN COALESCE(last_error, 'Exceeded max prewarm attempts')
+                        ELSE last_error END
+                WHERE user_id = ?
+                  AND inbox_status = 'processing'
+                  AND claim_expires_at IS NOT NULL
+                  AND claim_expires_at <= ?
+                """,
+                (max_attempts, max_attempts, user_id, now_iso),
+            )
+            picked = self._conn.execute(
+                """
+                SELECT id FROM commute_flags
+                WHERE user_id = ? AND inbox_status = 'pending' AND attempt_count < ?
+                ORDER BY created_at ASC LIMIT ?
+                """,
+                (user_id, max_attempts, max(1, int(limit))),
+            ).fetchall()
+            ids = [r["id"] for r in picked]
+            if not ids:
+                return []
+            placeholders = ", ".join("?" for _ in ids)
+            self._conn.execute(
+                f"""
+                UPDATE commute_flags
+                SET inbox_status = 'processing',
+                    claimed_by = ?,
+                    claim_expires_at = ?,
+                    attempt_count = attempt_count + 1
+                WHERE id IN ({placeholders})
+                """,
+                [owner_run_id, exp_iso, *ids],
+            )
+            rows = self._conn.execute(
+                f"SELECT * FROM commute_flags WHERE id IN ({placeholders}) ORDER BY created_at ASC",
+                ids,
+            ).fetchall()
+            return [self._row_to_flag(r) for r in rows]
+
+    def upsert_worker_node(self, row: WorkerNodeRow) -> WorkerNodeRow:
+        hb_iso = normalize_utc_iso(row.last_heartbeat_at) or normalize_utc_iso(_utc_now())
+        upd_iso = normalize_utc_iso(row.updated_at) or hb_iso
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO worker_nodes (
+                    node_id, user_id, display_name, tailscale_url, priority,
+                    last_heartbeat_at, status, capabilities_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    tailscale_url = excluded.tailscale_url,
+                    priority = excluded.priority,
+                    last_heartbeat_at = excluded.last_heartbeat_at,
+                    status = excluded.status,
+                    capabilities_json = excluded.capabilities_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    row.node_id,
+                    row.user_id,
+                    row.display_name,
+                    row.tailscale_url,
+                    row.priority,
+                    hb_iso,
+                    row.status,
+                    _json_dumps(row.capabilities_json),
+                    upd_iso,
+                ),
+            )
+            saved = self._conn.execute(
+                "SELECT * FROM worker_nodes WHERE node_id = ?", (row.node_id,)
+            ).fetchone()
+            assert saved is not None
+            return self._row_to_worker_node(saved)
+
+    def list_worker_nodes(self, user_id: str) -> list[WorkerNodeRow]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM worker_nodes WHERE user_id = ? ORDER BY priority ASC",
+                (user_id,),
+            ).fetchall()
+            return [self._row_to_worker_node(r) for r in rows]
+
+    def enqueue_fsrs_inbox_event(
+        self, user_id: str, event_id: str, payload_json: dict[str, Any]
+    ) -> bool:
+        now_iso = normalize_utc_iso(_utc_now())
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO fsrs_event_inbox (
+                    user_id, event_id, payload_json, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (user_id, event_id, _json_dumps(payload_json), now_iso),
+            )
+            return cur.rowcount > 0
+
+    def list_unprocessed_fsrs_inbox(
+        self, user_id: str, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT user_id, event_id, payload_json, created_at
+                FROM fsrs_event_inbox
+                WHERE user_id = ? AND processed_at IS NULL
+                ORDER BY created_at ASC LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+            return [
+                {
+                    "user_id": r["user_id"],
+                    "event_id": r["event_id"],
+                    "payload_json": _json_loads(r["payload_json"], {}),
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def mark_fsrs_inbox_processed(
+        self, user_id: str, event_ids: Sequence[str]
+    ) -> int:
+        ids = [e for e in event_ids if e]
+        if not ids:
+            return 0
+        now_iso = normalize_utc_iso(_utc_now())
+        placeholders = ", ".join("?" for _ in ids)
+        with self._lock:
+            cur = self._conn.execute(
+                f"""
+                UPDATE fsrs_event_inbox
+                SET processed_at = ?
+                WHERE user_id = ? AND event_id IN ({placeholders}) AND processed_at IS NULL
+                """,
+                [now_iso, user_id, *ids],
+            )
+            return int(cur.rowcount)
+
+    def get_ai_routing_config(self, user_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM worker_ai_routing_config WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is not None:
+                return {
+                    "user_id": row["user_id"],
+                    "routing_json": _json_loads(row["routing_json"], {}),
+                    "config_version": int(row["config_version"]),
+                    "podcast_feed_token": row["podcast_feed_token"],
+                    "updated_at": row["updated_at"],
+                }
+            token = secrets.token_hex(32)
+            now_iso = normalize_utc_iso(_utc_now())
+            self._conn.execute(
+                """
+                INSERT INTO worker_ai_routing_config (
+                    user_id, routing_json, config_version, podcast_feed_token, updated_at
+                ) VALUES (?, '{}', 1, ?, ?)
+                """,
+                (user_id, token, now_iso),
+            )
+            return {
+                "user_id": user_id,
+                "routing_json": {},
+                "config_version": 1,
+                "podcast_feed_token": token,
+                "updated_at": now_iso,
+            }
+
+    def upsert_ai_routing_config(
+        self,
+        user_id: str,
+        routing_json: dict[str, Any],
+        *,
+        config_version: int | None = None,
+        podcast_feed_token: str | None = None,
+    ) -> dict[str, Any]:
+        existing = self.get_ai_routing_config(user_id)
+        next_ver = (
+            int(config_version)
+            if config_version is not None
+            else int(existing["config_version"]) + 1
+        )
+        next_token = podcast_feed_token or str(existing["podcast_feed_token"])
+        now_iso = normalize_utc_iso(_utc_now())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO worker_ai_routing_config (
+                    user_id, routing_json, config_version, podcast_feed_token, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    routing_json = excluded.routing_json,
+                    config_version = excluded.config_version,
+                    podcast_feed_token = excluded.podcast_feed_token,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, _json_dumps(routing_json), next_ver, next_token, now_iso),
+            )
+        return self.get_ai_routing_config(user_id)
+
+    def rotate_podcast_feed_token(self, user_id: str) -> str:
+        existing = self.get_ai_routing_config(user_id)
+        new_token = secrets.token_hex(32)
+        self.upsert_ai_routing_config(
+            user_id,
+            existing["routing_json"],
+            config_version=int(existing["config_version"]) + 1,
+            podcast_feed_token=new_token,
+        )
+        return new_token
+
+    def get_daily_study_plan(
+        self, user_id: str, plan_date: str, mode: str = "FOCUS_20M"
+    ) -> DailyStudyPlanRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM daily_study_plans WHERE user_id = ? AND plan_date = ? AND mode = ?",
+                (user_id, plan_date, mode),
+            ).fetchone()
+            if row is None:
+                return None
+            return DailyStudyPlanRow(
+                user_id=row["user_id"],
+                plan_date=row["plan_date"],
+                mode=row["mode"],
+                plan_json=_json_loads(row["plan_json"], {}),
+                ai_meta=_json_loads(row["ai_meta"], {}),
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+
+    def upsert_daily_study_plan(self, row: DailyStudyPlanRow) -> DailyStudyPlanRow:
+        now_iso = normalize_utc_iso(_utc_now())
+        created_iso = normalize_utc_iso(row.created_at) or now_iso
+        updated_iso = normalize_utc_iso(row.updated_at) or now_iso
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO daily_study_plans (
+                    user_id, plan_date, mode, plan_json, ai_meta, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, plan_date, mode) DO UPDATE SET
+                    plan_json = excluded.plan_json,
+                    ai_meta = excluded.ai_meta,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    row.user_id,
+                    row.plan_date,
+                    row.mode,
+                    _json_dumps(row.plan_json),
+                    _json_dumps(row.ai_meta),
+                    created_iso,
+                    updated_iso,
+                ),
+            )
+        saved = self.get_daily_study_plan(row.user_id, row.plan_date, row.mode)
+        assert saved is not None
+        return saved
+
+    def get_daily_metrics_snapshot(
+        self, user_id: str, snapshot_date: str
+    ) -> DailyMetricsSnapshotRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM daily_metrics_snapshots WHERE user_id = ? AND snapshot_date = ?",
+                (user_id, snapshot_date),
+            ).fetchone()
+            if row is None:
+                return None
+            return DailyMetricsSnapshotRow(
+                user_id=row["user_id"],
+                snapshot_date=row["snapshot_date"],
+                real_coverage_pct=row["real_coverage_pct"],
+                coverage_is_estimated=bool(row["coverage_is_estimated"]),
+                scaffolds_per_1k=row["scaffolds_per_1k"],
+                reading_wpm=row["reading_wpm"],
+                articles_completed=int(row["articles_completed"] or 0),
+                focus_minutes=float(row["focus_minutes"] or 0.0),
+                ai_stats_json=_json_loads(row["ai_stats_json"], {}),
+                created_at=row["created_at"],
+            )
+
+    def upsert_daily_metrics_snapshot(
+        self, row: DailyMetricsSnapshotRow
+    ) -> DailyMetricsSnapshotRow:
+        created_iso = normalize_utc_iso(row.created_at) or normalize_utc_iso(_utc_now())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO daily_metrics_snapshots (
+                    user_id, snapshot_date, real_coverage_pct, coverage_is_estimated,
+                    scaffolds_per_1k, reading_wpm, articles_completed, focus_minutes,
+                    ai_stats_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, snapshot_date) DO UPDATE SET
+                    real_coverage_pct = excluded.real_coverage_pct,
+                    coverage_is_estimated = excluded.coverage_is_estimated,
+                    scaffolds_per_1k = excluded.scaffolds_per_1k,
+                    reading_wpm = excluded.reading_wpm,
+                    articles_completed = excluded.articles_completed,
+                    focus_minutes = excluded.focus_minutes,
+                    ai_stats_json = excluded.ai_stats_json
+                """,
+                (
+                    row.user_id,
+                    row.snapshot_date,
+                    row.real_coverage_pct,
+                    1 if row.coverage_is_estimated else 0,
+                    row.scaffolds_per_1k,
+                    row.reading_wpm,
+                    row.articles_completed,
+                    row.focus_minutes,
+                    _json_dumps(row.ai_stats_json),
+                    created_iso,
+                ),
+            )
+        saved = self.get_daily_metrics_snapshot(row.user_id, row.snapshot_date)
+        assert saved is not None
+        return saved
+
+    def list_daily_metrics_snapshots(
+        self, user_id: str, *, limit: int = 30
+    ) -> list[DailyMetricsSnapshotRow]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM daily_metrics_snapshots
+                WHERE user_id = ?
+                ORDER BY snapshot_date ASC
+                LIMIT ?
+                """,
+                (user_id, max(1, int(limit))),
+            ).fetchall()
+            return [
+                DailyMetricsSnapshotRow(
+                    user_id=r["user_id"],
+                    snapshot_date=r["snapshot_date"],
+                    real_coverage_pct=r["real_coverage_pct"],
+                    coverage_is_estimated=bool(r["coverage_is_estimated"]),
+                    scaffolds_per_1k=r["scaffolds_per_1k"],
+                    reading_wpm=r["reading_wpm"],
+                    articles_completed=int(r["articles_completed"] or 0),
+                    focus_minutes=float(r["focus_minutes"] or 0.0),
+                    ai_stats_json=_json_loads(r["ai_stats_json"], {}),
+                    created_at=r["created_at"],
+                )
+                for r in rows
+            ]
+
 
 class LiveSupabaseStore(DatabaseStore):
     """Live Supabase PostgREST + RPC store with local SQLite event_id deduplication sidecar."""
@@ -1701,7 +2636,16 @@ class LiveSupabaseStore(DatabaseStore):
     # --- 3. study_articles ---
     def upsert_article(self, row: StudyArticleRow) -> StudyArticleRow:
         self._assert_row_ownership("study_articles", row.id, row.user_id)
-        payload = self._dump_row(row, exclude_none_timestamps=("created_at",))
+        payload = self._dump_row(
+            row,
+            exclude_none_timestamps=(
+                "created_at",
+                "updated_at",
+                "user_edited_at",
+                "deleted_at",
+                "bundle_updated_at",
+            ),
+        )
         resp = (
             self._client.table("study_articles")
             .upsert(payload, on_conflict="id")
@@ -1709,31 +2653,65 @@ class LiveSupabaseStore(DatabaseStore):
         )
         return StudyArticleRow.model_validate((resp.data or [payload])[0])
 
-    def get_article(self, article_id: str, user_id: str) -> StudyArticleRow | None:
-        resp = (
+    def get_article(
+        self, article_id: str, user_id: str, *, include_deleted: bool = False
+    ) -> StudyArticleRow | None:
+        q = (
             self._client.table("study_articles")
             .select("*")
             .eq("id", article_id)
             .eq("user_id", user_id)
-            .limit(1)
-            .execute()
         )
+        if not include_deleted and hasattr(q, "is_"):
+            q = q.is_("deleted_at", "null")
+        resp = q.limit(1).execute()
         data = resp.data or []
-        return StudyArticleRow.model_validate(data[0]) if data else None
+        if not data:
+            return None
+        art = StudyArticleRow.model_validate(data[0])
+        if not include_deleted and art.deleted_at is not None:
+            return None
+        return art
 
     def find_article_by_url(
-        self, user_id: str, original_url: str
+        self, user_id: str, original_url: str, *, include_deleted: bool = True
     ) -> StudyArticleRow | None:
-        resp = (
+        q = (
             self._client.table("study_articles")
             .select("*")
             .eq("user_id", user_id)
             .eq("original_url", original_url)
-            .limit(1)
-            .execute()
         )
+        if not include_deleted and hasattr(q, "is_"):
+            q = q.is_("deleted_at", "null")
+        resp = q.limit(1).execute()
         data = resp.data or []
         return StudyArticleRow.model_validate(data[0]) if data else None
+
+    def find_articles_by_urls(
+        self, user_id: str, urls: Sequence[str], *, include_deleted: bool = True
+    ) -> dict[str, StudyArticleRow]:
+        unique_urls = list(dict.fromkeys(u for u in urls if u))
+        if not unique_urls:
+            return {}
+        out: dict[str, StudyArticleRow] = {}
+        chunk_size = 50
+        for idx in range(0, len(unique_urls), chunk_size):
+            batch = unique_urls[idx : idx + chunk_size]
+            q = (
+                self._client.table("study_articles")
+                .select("*")
+                .eq("user_id", user_id)
+                .in_("original_url", batch)
+            )
+            if not include_deleted and hasattr(q, "is_"):
+                q = q.is_("deleted_at", "null")
+            resp = q.execute()
+            for item in resp.data or []:
+                art = StudyArticleRow.model_validate(item)
+                if art.original_url and (include_deleted or art.deleted_at is None):
+                    out[art.original_url] = art
+        return out
 
     def list_articles(
         self,
@@ -1743,9 +2721,12 @@ class LiveSupabaseStore(DatabaseStore):
         funnel_stages: Sequence[str] | None = None,
         read_status: str | None = None,
         cluster_id: str | None = None,
+        include_deleted: bool = False,
         limit: int = 50,
     ) -> list[StudyArticleRow]:
         q = self._client.table("study_articles").select("*").eq("user_id", user_id)
+        if not include_deleted and hasattr(q, "is_"):
+            q = q.is_("deleted_at", "null")
         if funnel_stage is not None:
             q = q.eq("funnel_stage", funnel_stage)
         if funnel_stages:
@@ -1755,7 +2736,10 @@ class LiveSupabaseStore(DatabaseStore):
         if cluster_id is not None:
             q = q.eq("same_event_cluster_id", cluster_id)
         resp = q.order("created_at", desc=True).limit(limit).execute()
-        return [StudyArticleRow.model_validate(item) for item in (resp.data or [])]
+        rows = [StudyArticleRow.model_validate(item) for item in (resp.data or [])]
+        if not include_deleted:
+            rows = [r for r in rows if r.deleted_at is None]
+        return rows
 
     def update_article(
         self, article_id: str, user_id: str, patch: dict[str, Any]
@@ -1777,13 +2761,17 @@ class LiveSupabaseStore(DatabaseStore):
         return StudyArticleRow.model_validate(data[0])
 
     def delete_article(self, article_id: str, user_id: str) -> bool:
-        resp = (
+        """Soft-delete article preserving tombstone for URL dedup."""
+        now_iso = normalize_utc_iso(_utc_now())
+        q = (
             self._client.table("study_articles")
-            .delete()
+            .update({"deleted_at": now_iso, "user_edited_at": now_iso})
             .eq("id", article_id)
             .eq("user_id", user_id)
-            .execute()
         )
+        if hasattr(q, "is_"):
+            q = q.is_("deleted_at", "null")
+        resp = q.execute()
         return bool(resp.data)
 
     def metabolize_expired_articles(
@@ -2090,8 +3078,21 @@ class LiveSupabaseStore(DatabaseStore):
             raise KeyError(f"ThesisCard {card_id} not found for user {user_id}")
         return ThesisCardRow.model_validate(data[0])
 
-    # --- Event deduplication ---
+    # --- Event deduplication (shared Supabase processed_events + SQLite fallback) ---
     def has_processed_event(self, user_id: str, event_id: str) -> bool:
+        try:
+            resp = (
+                self._client.table("processed_events")
+                .select("event_id")
+                .eq("user_id", user_id)
+                .eq("event_id", event_id)
+                .limit(1)
+                .execute()
+            )
+            if resp.data:
+                return True
+        except Exception:
+            pass
         with self._dedup_lock:
             row = self._dedup_conn.execute(
                 "SELECT 1 FROM _processed_events WHERE user_id = ? AND event_id = ?",
@@ -2108,6 +3109,27 @@ class LiveSupabaseStore(DatabaseStore):
         result: dict[str, Any] | None = None,
     ) -> bool:
         created_at = normalize_utc_iso(_utc_now())
+        remote_inserted: bool | None = None
+        try:
+            resp = (
+                self._client.table("processed_events")
+                .upsert(
+                    {
+                        "user_id": user_id,
+                        "event_id": event_id,
+                        "kind": kind,
+                        "result_json": result,
+                        "created_at": created_at,
+                    },
+                    on_conflict="user_id,event_id",
+                    ignore_duplicates=True,
+                )
+                .execute()
+            )
+            remote_inserted = bool(resp.data)
+        except Exception:
+            remote_inserted = None
+
         with self._dedup_lock:
             cur = self._dedup_conn.execute(
                 """
@@ -2123,7 +3145,8 @@ class LiveSupabaseStore(DatabaseStore):
                     created_at,
                 ),
             )
-            return cur.rowcount > 0
+            local_inserted = cur.rowcount > 0
+        return remote_inserted if remote_inserted is not None else local_inserted
 
     @contextmanager
     def event_guard(self, user_id: str) -> Iterator[None]:
@@ -2145,6 +3168,16 @@ class LiveSupabaseStore(DatabaseStore):
         kind: str,
         result: dict[str, Any] | None = None,
     ) -> None:
+        try:
+            (
+                self._client.table("processed_events")
+                .update({"kind": kind, "result_json": result})
+                .eq("user_id", user_id)
+                .eq("event_id", event_id)
+                .execute()
+            )
+        except Exception:
+            pass
         with self._dedup_lock:
             self._dedup_conn.execute(
                 """
@@ -2161,11 +3194,496 @@ class LiveSupabaseStore(DatabaseStore):
             )
 
     def release_processed_event(self, user_id: str, event_id: str) -> None:
+        try:
+            (
+                self._client.table("processed_events")
+                .delete()
+                .eq("user_id", user_id)
+                .eq("event_id", event_id)
+                .execute()
+            )
+        except Exception:
+            pass
         with self._dedup_lock:
             self._dedup_conn.execute(
                 "DELETE FROM _processed_events WHERE user_id = ? AND event_id = ?",
                 (user_id, event_id),
             )
+
+    # --- v3.0 Distributed Coordination, Nodes, Job Leases & FSRS Inbox (Live Supabase) ---
+    def acquire_job_lease(
+        self,
+        *,
+        user_id: str,
+        job_key: str,
+        job_type: str,
+        owner_run_id: str,
+        lease_seconds: int = 180,
+        checkpoint: dict[str, Any] | None = None,
+    ) -> tuple[bool, WorkerJobRunRow]:
+        resp = self._client.rpc(
+            "acquire_job_lease",
+            {
+                "p_user_id": user_id,
+                "p_job_key": job_key,
+                "p_job_type": job_type,
+                "p_owner_run_id": owner_run_id,
+                "p_lease_seconds": max(30, int(lease_seconds)),
+                "p_checkpoint": checkpoint or {},
+            },
+        ).execute()
+        rows = resp.data or []
+        if not rows:
+            raise RuntimeError(f"acquire_job_lease returned empty result for {job_key}")
+        item = rows[0]
+        acquired = bool(item["acquired"])
+        job_id = str(item["job_id"])
+        row = self.get_job_run(job_id, user_id)
+        if row is None:
+            row = WorkerJobRunRow(
+                job_id=job_id,
+                user_id=user_id,
+                job_key=job_key,
+                job_type=job_type,
+                owner_run_id=str(item["owner_run_id"]),
+                status="running",
+                lease_expires_at=item["lease_expires_at"],
+                checkpoint_json=item.get("checkpoint_json") or {},
+                started_at=_utc_now(),
+            )
+        return acquired, row
+
+    def renew_job_lease(
+        self,
+        *,
+        job_id: str,
+        owner_run_id: str,
+        lease_seconds: int = 180,
+        checkpoint: dict[str, Any] | None = None,
+    ) -> bool:
+        resp = self._client.rpc(
+            "renew_job_lease",
+            {
+                "p_job_id": job_id,
+                "p_owner_run_id": owner_run_id,
+                "p_lease_seconds": max(30, int(lease_seconds)),
+                "p_checkpoint": checkpoint,
+            },
+        ).execute()
+        return bool(resp.data)
+
+    def finish_job_run(
+        self,
+        *,
+        job_id: str,
+        owner_run_id: str,
+        status: str,
+        checkpoint: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        error_text: str | None = None,
+    ) -> bool:
+        resp = self._client.rpc(
+            "finish_job_run",
+            {
+                "p_job_id": job_id,
+                "p_owner_run_id": owner_run_id,
+                "p_status": status,
+                "p_checkpoint": checkpoint,
+                "p_result": result,
+                "p_error_text": error_text[:240] if error_text else None,
+            },
+        ).execute()
+        return bool(resp.data)
+
+    def get_job_run(self, job_id: str, user_id: str) -> WorkerJobRunRow | None:
+        resp = (
+            self._client.table("worker_job_runs")
+            .select("*")
+            .eq("job_id", job_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        data = resp.data or []
+        return WorkerJobRunRow.model_validate(data[0]) if data else None
+
+    def list_job_runs(
+        self,
+        user_id: str,
+        *,
+        job_key: str | None = None,
+        statuses: Sequence[str] | None = None,
+        limit: int = 20,
+    ) -> list[WorkerJobRunRow]:
+        q = self._client.table("worker_job_runs").select("*").eq("user_id", user_id)
+        if job_key is not None:
+            q = q.eq("job_key", job_key)
+        if statuses:
+            q = q.in_("status", list(statuses))
+        resp = q.order("started_at", desc=True).limit(limit).execute()
+        return [WorkerJobRunRow.model_validate(item) for item in (resp.data or [])]
+
+    def claim_pending_commute_flags(
+        self,
+        user_id: str,
+        owner_run_id: str,
+        *,
+        limit: int = 10,
+        claim_seconds: int = 180,
+        max_attempts: int = 3,
+    ) -> list[CommuteFlagRow]:
+        resp = self._client.rpc(
+            "claim_pending_commute_flags",
+            {
+                "p_user_id": user_id,
+                "p_owner_run_id": owner_run_id,
+                "p_limit": limit,
+                "p_claim_seconds": claim_seconds,
+                "p_max_attempts": max_attempts,
+            },
+        ).execute()
+        return [CommuteFlagRow.model_validate(item) for item in (resp.data or [])]
+
+    def upsert_worker_node(self, row: WorkerNodeRow) -> WorkerNodeRow:
+        payload = self._dump_row(row, exclude_none_timestamps=("updated_at",))
+        resp = (
+            self._client.table("worker_nodes")
+            .upsert(payload, on_conflict="node_id")
+            .execute()
+        )
+        return WorkerNodeRow.model_validate((resp.data or [payload])[0])
+
+    def list_worker_nodes(self, user_id: str) -> list[WorkerNodeRow]:
+        resp = (
+            self._client.table("worker_nodes")
+            .select("*")
+            .eq("user_id", user_id)
+            .order("priority", desc=False)
+            .execute()
+        )
+        return [WorkerNodeRow.model_validate(item) for item in (resp.data or [])]
+
+    def enqueue_fsrs_inbox_event(
+        self, user_id: str, event_id: str, payload_json: dict[str, Any]
+    ) -> bool:
+        resp = (
+            self._client.table("fsrs_event_inbox")
+            .upsert(
+                {
+                    "user_id": user_id,
+                    "event_id": event_id,
+                    "payload_json": payload_json,
+                },
+                on_conflict="user_id,event_id",
+                ignore_duplicates=True,
+            )
+            .execute()
+        )
+        return bool(resp.data)
+
+    def list_unprocessed_fsrs_inbox(
+        self, user_id: str, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        q = (
+            self._client.table("fsrs_event_inbox")
+            .select("*")
+            .eq("user_id", user_id)
+        )
+        if hasattr(q, "is_"):
+            q = q.is_("processed_at", "null")
+        resp = q.order("created_at", desc=False).limit(limit).execute()
+        return list(resp.data or [])
+
+    def mark_fsrs_inbox_processed(
+        self, user_id: str, event_ids: Sequence[str]
+    ) -> int:
+        ids = [e for e in event_ids if e]
+        if not ids:
+            return 0
+        now_iso = normalize_utc_iso(_utc_now())
+        resp = (
+            self._client.table("fsrs_event_inbox")
+            .update({"processed_at": now_iso})
+            .eq("user_id", user_id)
+            .in_("event_id", ids)
+            .execute()
+        )
+        return len(resp.data or [])
+
+    def get_ai_routing_config(self, user_id: str) -> dict[str, Any]:
+        resp = (
+            self._client.table("worker_ai_routing_config")
+            .select("*")
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        rows = resp.data or []
+        if rows:
+            item = rows[0]
+            return {
+                "user_id": item["user_id"],
+                "routing_json": _json_loads(item.get("routing_json"), {}),
+                "config_version": int(item.get("config_version", 1)),
+                "podcast_feed_token": str(item.get("podcast_feed_token") or ""),
+                "updated_at": item.get("updated_at"),
+            }
+        token = secrets.token_hex(32)
+        payload = {
+            "user_id": user_id,
+            "routing_json": {},
+            "config_version": 1,
+            "podcast_feed_token": token,
+            "updated_at": normalize_utc_iso(_utc_now()),
+        }
+        ins = (
+            self._client.table("worker_ai_routing_config")
+            .upsert(payload, on_conflict="user_id")
+            .execute()
+        )
+        out = (ins.data or [payload])[0]
+        return {
+            "user_id": out["user_id"],
+            "routing_json": _json_loads(out.get("routing_json"), {}),
+            "config_version": int(out.get("config_version", 1)),
+            "podcast_feed_token": str(out.get("podcast_feed_token") or token),
+            "updated_at": out.get("updated_at"),
+        }
+
+    def upsert_ai_routing_config(
+        self,
+        user_id: str,
+        routing_json: dict[str, Any],
+        *,
+        config_version: int | None = None,
+        podcast_feed_token: str | None = None,
+    ) -> dict[str, Any]:
+        existing = self.get_ai_routing_config(user_id)
+        next_ver = (
+            int(config_version)
+            if config_version is not None
+            else int(existing["config_version"]) + 1
+        )
+        next_token = podcast_feed_token or str(existing["podcast_feed_token"]) or secrets.token_hex(32)
+        payload = {
+            "user_id": user_id,
+            "routing_json": routing_json,
+            "config_version": next_ver,
+            "podcast_feed_token": next_token,
+            "updated_at": normalize_utc_iso(_utc_now()),
+        }
+        resp = (
+            self._client.table("worker_ai_routing_config")
+            .upsert(payload, on_conflict="user_id")
+            .execute()
+        )
+        out = (resp.data or [payload])[0]
+        return {
+            "user_id": out["user_id"],
+            "routing_json": _json_loads(out.get("routing_json"), {}),
+            "config_version": int(out.get("config_version", next_ver)),
+            "podcast_feed_token": str(out.get("podcast_feed_token") or next_token),
+            "updated_at": out.get("updated_at"),
+        }
+
+    def rotate_podcast_feed_token(self, user_id: str) -> str:
+        existing = self.get_ai_routing_config(user_id)
+        new_token = secrets.token_hex(32)
+        self.upsert_ai_routing_config(
+            user_id,
+            existing["routing_json"],
+            config_version=int(existing["config_version"]) + 1,
+            podcast_feed_token=new_token,
+        )
+        return new_token
+
+    def get_daily_study_plan(
+        self, user_id: str, plan_date: str, mode: str = "FOCUS_20M"
+    ) -> DailyStudyPlanRow | None:
+        resp = (
+            self._client.table("daily_study_plans")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("plan_date", plan_date)
+            .limit(1)
+            .execute()
+        )
+        rows = resp.data or []
+        if not rows:
+            return None
+        raw = rows[0]
+        pj = _json_loads(raw.get("plan_json"), {})
+        modes_map = pj.get("_modes") if isinstance(pj, dict) else None
+        if isinstance(modes_map, dict) and mode in modes_map:
+            entry = modes_map[mode]
+            return DailyStudyPlanRow.model_validate(
+                {
+                    "user_id": raw["user_id"],
+                    "plan_date": str(raw["plan_date"]),
+                    "mode": mode,
+                    "plan_json": entry.get("plan_json", {}),
+                    "ai_meta": entry.get("ai_meta", {}),
+                    "created_at": raw.get("created_at"),
+                    "updated_at": raw.get("updated_at"),
+                }
+            )
+        if str(raw.get("default_budget") or "FOCUS_20M") != mode:
+            return None
+        ai_meta = pj.get("_ai_meta", {}) if isinstance(pj, dict) else {}
+        clean_plan = (
+            {k: v for k, v in pj.items() if not k.startswith("_")}
+            if isinstance(pj, dict)
+            else {}
+        )
+        return DailyStudyPlanRow.model_validate(
+            {
+                "user_id": raw["user_id"],
+                "plan_date": str(raw["plan_date"]),
+                "mode": mode,
+                "plan_json": clean_plan,
+                "ai_meta": ai_meta if isinstance(ai_meta, dict) else {},
+                "created_at": raw.get("created_at"),
+                "updated_at": raw.get("updated_at"),
+            }
+        )
+
+    def upsert_daily_study_plan(self, row: DailyStudyPlanRow) -> DailyStudyPlanRow:
+        now_iso = normalize_utc_iso(_utc_now())
+        existing_resp = (
+            self._client.table("daily_study_plans")
+            .select("plan_json")
+            .eq("user_id", row.user_id)
+            .eq("plan_date", row.plan_date)
+            .limit(1)
+            .execute()
+        )
+        existing_pj = (
+            _json_loads((existing_resp.data or [{}])[0].get("plan_json"), {})
+            if existing_resp.data
+            else {}
+        )
+        modes_map = (
+            dict(existing_pj.get("_modes", {}))
+            if isinstance(existing_pj, dict) and isinstance(existing_pj.get("_modes"), dict)
+            else {}
+        )
+        modes_map[row.mode] = {
+            "plan_json": row.plan_json,
+            "ai_meta": row.ai_meta,
+        }
+        stored_plan_json = {
+            **row.plan_json,
+            "_ai_meta": row.ai_meta,
+            "_modes": modes_map,
+        }
+        payload = {
+            "user_id": row.user_id,
+            "plan_date": row.plan_date,
+            "default_budget": row.mode,
+            "plan_json": stored_plan_json,
+            "updated_at": normalize_utc_iso(row.updated_at) or now_iso,
+        }
+        resp = (
+            self._client.table("daily_study_plans")
+            .upsert(payload, on_conflict="user_id,plan_date")
+            .execute()
+        )
+        saved = (resp.data or [payload])[0]
+        return DailyStudyPlanRow.model_validate(
+            {
+                "user_id": saved["user_id"],
+                "plan_date": str(saved["plan_date"]),
+                "mode": row.mode,
+                "plan_json": row.plan_json,
+                "ai_meta": row.ai_meta,
+                "created_at": saved.get("created_at"),
+                "updated_at": saved.get("updated_at"),
+            }
+        )
+
+    @staticmethod
+    def _row_to_metrics_snapshot(raw: dict[str, Any]) -> DailyMetricsSnapshotRow:
+        ai_stats = _json_loads(raw.get("ai_stats_json"), {})
+        if not isinstance(ai_stats, dict):
+            ai_stats = {}
+        focus_minutes = float(ai_stats.get("_focus_minutes", 0.0) or 0.0)
+        has_coverage = ai_stats.get("_has_coverage", True)
+        has_scaffolds = ai_stats.get("_has_scaffolds", True)
+        has_wpm = ai_stats.get("_has_wpm", True)
+        clean_ai = {k: v for k, v in ai_stats.items() if not k.startswith("_")}
+        cov = raw.get("coverage_pct")
+        scaf = raw.get("scaffolds_per_1k")
+        wpm = raw.get("reading_wpm")
+        return DailyMetricsSnapshotRow.model_validate(
+            {
+                "user_id": raw["user_id"],
+                "snapshot_date": str(raw.get("metric_date") or raw.get("snapshot_date")),
+                "real_coverage_pct": float(cov) if (cov is not None and has_coverage) else None,
+                "coverage_is_estimated": bool(raw.get("coverage_is_estimated", True)),
+                "scaffolds_per_1k": float(scaf) if (scaf is not None and has_scaffolds) else None,
+                "reading_wpm": float(wpm) if (wpm is not None and has_wpm) else None,
+                "articles_completed": int(raw.get("articles_sampled") or 0),
+                "focus_minutes": focus_minutes,
+                "ai_stats_json": clean_ai,
+                "created_at": raw.get("created_at"),
+            }
+        )
+
+    def get_daily_metrics_snapshot(
+        self, user_id: str, snapshot_date: str
+    ) -> DailyMetricsSnapshotRow | None:
+        resp = (
+            self._client.table("daily_metrics_snapshots")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("metric_date", snapshot_date)
+            .limit(1)
+            .execute()
+        )
+        rows = resp.data or []
+        return self._row_to_metrics_snapshot(rows[0]) if rows else None
+
+    def upsert_daily_metrics_snapshot(
+        self, row: DailyMetricsSnapshotRow
+    ) -> DailyMetricsSnapshotRow:
+        stored_ai = {
+            **(row.ai_stats_json or {}),
+            "_focus_minutes": float(row.focus_minutes or 0.0),
+            "_has_coverage": row.real_coverage_pct is not None,
+            "_has_scaffolds": row.scaffolds_per_1k is not None,
+            "_has_wpm": row.reading_wpm is not None,
+        }
+        payload = {
+            "user_id": row.user_id,
+            "metric_date": row.snapshot_date,
+            "coverage_pct": float(row.real_coverage_pct or 0.0),
+            "coverage_is_estimated": bool(row.coverage_is_estimated),
+            "scaffolds_per_1k": float(row.scaffolds_per_1k or 0.0),
+            "reading_wpm": float(row.reading_wpm or 0.0),
+            "reading_wpm_is_estimated": row.reading_wpm is None,
+            "articles_sampled": int(row.articles_completed or 0),
+            "ai_stats_json": stored_ai,
+        }
+        resp = (
+            self._client.table("daily_metrics_snapshots")
+            .upsert(payload, on_conflict="user_id,metric_date")
+            .execute()
+        )
+        saved = (resp.data or [payload])[0]
+        return self._row_to_metrics_snapshot(saved)
+
+    def list_daily_metrics_snapshots(
+        self, user_id: str, *, limit: int = 30
+    ) -> list[DailyMetricsSnapshotRow]:
+        resp = (
+            self._client.table("daily_metrics_snapshots")
+            .select("*")
+            .eq("user_id", user_id)
+            .order("metric_date", desc=False)
+            .limit(max(1, int(limit)))
+            .execute()
+        )
+        return [self._row_to_metrics_snapshot(r) for r in (resp.data or [])]
 
 
 def create_db_client(

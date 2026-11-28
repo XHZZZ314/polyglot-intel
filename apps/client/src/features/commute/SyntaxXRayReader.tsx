@@ -22,6 +22,14 @@ import type {
 import { DualTrackWarRoom, type StudyDrawerTab } from "@/features/workbench/DualTrackWarRoom";
 import { PurifyModal } from "@/features/workbench/PurifyModal";
 import {
+  PostReadConsolidationCard,
+  PreReadWarmupSheet,
+  ReaderLensBar,
+  StruggleLifelinePill,
+  useReadingSessionTelemetry,
+  type ReaderLens,
+} from "@/features/reader";
+import {
   clearPendingWorkbenchAnchor,
   parsePrewarmedBlueCard,
   parsePrewarmedGoldCard,
@@ -117,9 +125,15 @@ export function SyntaxXRayReader({
   const [pulseExpanded, setPulseExpanded] = useState(false);
   const [furiganaMode, setFuriganaMode] = useState<FuriganaDisplayMode>("auto");
   const [globalXrayDefault, setGlobalXrayDefault] = useState(false);
+  const [activeLens, setActiveLens] = useState<ReaderLens>("clean");
+  const [showPlainL2, setShowPlainL2] = useState(false);
+  const [struggleCount, setStruggleCount] = useState(0);
+  const [lifelineDismissed, setLifelineDismissed] = useState(false);
+  const [forceWarmupOpen, setForceWarmupOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [scrollProgress, setScrollProgress] = useState(0);
+  const isOfflineSimulated = useAppStore((s) => s.isOfflineSimulated);
 
   // Mobile Study Bottom Sheet & PurifyModal
   const [studySheetOpen, setStudySheetOpen] = useState(false);
@@ -232,6 +246,10 @@ export function SyntaxXRayReader({
     setActiveFlagId(null);
     setSelectedSentenceId(null);
     setSelectedText("");
+    setStruggleCount(0);
+    setLifelineDismissed(false);
+    setShowPlainL2(false);
+    setForceWarmupOpen(false);
   }, [activeBundle?.articleId]);
 
   // Consume pending anchor (e.g. from Notes -> 查看原文 or 待回顾 flag tap)
@@ -346,6 +364,19 @@ export function SyntaxXRayReader({
     prewarmedBlueCard,
     selectedText,
   ]);
+
+  const effectiveCoreLangForHook: CoreLang =
+    activeBundle?.lang === "ja" || activeBundle?.lang === "de"
+      ? activeBundle.lang
+      : "en";
+
+  useReadingSessionTelemetry({
+    bundle: activeBundle,
+    coreLang: effectiveCoreLangForHook,
+    audioPlaying: audioState.isPlaying,
+    isOffline: isOfflineSimulated,
+    completed: activeArticle?.read_status === "completed",
+  });
 
   if (!activeBundle) {
     return (
@@ -559,11 +590,12 @@ export function SyntaxXRayReader({
               {/* Theme */}
               <div className="space-y-1.5">
                 <div className="text-xs text-[var(--text-tertiary)]">主题</div>
-                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
                   {(
                     [
-                      { id: "light", label: "浅色" },
-                      { id: "dark", label: "深色" },
+                      { id: "paper", label: "宣纸" },
+                      { id: "ink", label: "纯白" },
+                      { id: "night", label: "暗夜" },
                     ] as const
                   ).map((opt) => (
                     <button
@@ -838,6 +870,44 @@ export function SyntaxXRayReader({
           </h1>
         </header>
 
+        {/* M5: 4-Exclusive Reading Lens Bar + AI Provenance */}
+        <ReaderLensBar
+          activeLens={activeLens}
+          onChangeLens={(lens) => {
+            setActiveLens(lens);
+            setShowAllTranslations(lens === "veil");
+            setGlobalXrayDefault(lens === "xray");
+          }}
+          aiMeta={activeBundle.aiMeta}
+          hasPlainL2={activeBundle.paragraphs.some((p) =>
+            p.sentences.some((s) => Boolean(s.plainL2Paraphrase))
+          )}
+          plainL2Active={showPlainL2}
+          onTogglePlainL2={() => setShowPlainL2((v) => !v)}
+        />
+
+        {/* M5: 30s Pre-Read Warmup Sheet + Continuity Diff + Coverage Pill */}
+        <PreReadWarmupSheet
+          bundle={activeBundle}
+          coreLang={effectiveCoreLang}
+          forceExpanded={forceWarmupOpen}
+          onForceExpandedConsumed={() => setForceWarmupOpen(false)}
+        />
+
+        {/* M5: Struggle Lifeline Pill (triggered on >=2 lookup/translation signals or hardcore band) */}
+        <StruggleLifelinePill
+          visible={
+            !lifelineDismissed &&
+            (struggleCount >= 2 ||
+              activeBundle.coverageSummary?.difficultyBand === "hardcore")
+          }
+          plainL2Active={showPlainL2}
+          onTogglePlainL2={() => setShowPlainL2((v) => !v)}
+          onOpenWarmup={() => setForceWarmupOpen(true)}
+          onStartListening={handleToggleAudio}
+          onDismiss={() => setLifelineDismissed(true)}
+        />
+
         {/* Collapsible Article Guide (Collapsed by Default) */}
         <section className="mt-5 rounded-xl bg-[var(--bg-subtle)]/75 overflow-hidden">
           <button
@@ -949,6 +1019,10 @@ export function SyntaxXRayReader({
                         }}
                         furiganaMode={furiganaMode}
                         defaultXrayActive={globalXrayDefault}
+                        showPlainL2={showPlainL2}
+                        onStruggleSignal={() =>
+                          setStruggleCount((c) => c + 1)
+                        }
                         onRequestAudio={onOpenAudioDock}
                         onOpenStudy={({ paragraphId, sentenceId, rawText }) => {
                           setActiveFlagId(null);
@@ -994,6 +1068,13 @@ export function SyntaxXRayReader({
             );
           })}
         </div>
+
+        {/* M5: 60s Post-Read Consolidation Loop + Ephemeral Glossary */}
+        <PostReadConsolidationCard
+          bundle={activeBundle}
+          coreLang={effectiveCoreLang}
+          onOpenPurifyModal={() => setIsPurifyOpen(true)}
+        />
 
         {/* Clean End-of-Article Footer */}
         <footer className="mt-10 pt-6 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">

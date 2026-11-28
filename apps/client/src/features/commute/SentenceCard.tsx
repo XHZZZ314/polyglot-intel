@@ -74,6 +74,8 @@ export interface SentenceCardProps {
   onSetTranslationRevealed: (sid: string, reveal: boolean) => void;
   furiganaMode?: FuriganaDisplayMode;
   defaultXrayActive?: boolean;
+  showPlainL2?: boolean;
+  onStruggleSignal?: () => void;
   onRequestAudio?: () => void;
   onOpenStudy?: (params: {
     paragraphId: string;
@@ -121,11 +123,14 @@ export function SentenceCard({
   onSetTranslationRevealed,
   furiganaMode = "auto",
   defaultXrayActive = false,
+  showPlainL2 = false,
+  onStruggleSignal,
   onRequestAudio,
   onOpenStudy,
 }: SentenceCardProps) {
   const recordLookup = useAppStore((s) => s.recordLookup);
   const answerMcq = useAppStore((s) => s.answerMcq);
+  const recordSelfInfer = useAppStore((s) => s.recordSelfInfer);
   const slashMastered = useAppStore((s) => s.slashMastered);
   const flagMoment = useAppStore((s) => s.flagMoment);
   const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
@@ -154,6 +159,9 @@ export function SentenceCard({
   } | null>(null);
   const [mcqFeedbackByLemma, setMcqFeedbackByLemma] = useState<
     Record<string, { choice: string; isCorrect: boolean }>
+  >({});
+  const [selfInferRevealedByLemma, setSelfInferRevealedByLemma] = useState<
+    Record<string, "correct" | "wrong">
   >({});
   const [activeDiglotIdx, setActiveDiglotIdx] = useState<number | null>(null);
   const [flaggedHere, setFlaggedHere] = useState(false);
@@ -202,25 +210,33 @@ export function SentenceCard({
     sentence.zhTranslation
   );
 
-  const ensureSentenceTranslatedIfEmpty = useCallback(() => {
-    if (!needsOnlineTranslation) {
-      return;
-    }
-    setIsTranslating(true);
-    void translateSentence(articleId, pid, sentence.sid).finally(() => {
-      setIsTranslating(false);
-    });
-  }, [
-    articleId,
-    needsOnlineTranslation,
-    pid,
-    sentence.sid,
-    translateSentence,
-  ]);
+  const ensureSentenceTranslatedIfEmpty = useCallback(
+    (mode?: "fast" | "deep") => {
+      if (mode !== "deep" && !needsOnlineTranslation) {
+        return;
+      }
+      setIsTranslating(true);
+      const req =
+        mode === "deep"
+          ? translateSentence(articleId, pid, sentence.sid, "deep")
+          : translateSentence(articleId, pid, sentence.sid);
+      void req.finally(() => {
+        setIsTranslating(false);
+      });
+    },
+    [
+      articleId,
+      needsOnlineTranslation,
+      pid,
+      sentence.sid,
+      translateSentence,
+    ]
+  );
 
   // Trigger silent lookup for Tier 1/2 targets when single-sentence translation is opened
   const triggerRevealTranslation = useCallback(() => {
     if (!isTranslationRevealed) {
+      onStruggleSignal?.();
       for (const target of sentence.targets) {
         if (target.scaffoldTier === 1 || target.scaffoldTier === 2) {
           const surface = sliceByCodePoints(
@@ -470,6 +486,7 @@ export function SentenceCard({
     setActiveTargetLemma(isOpening ? target.lemma : null);
 
     if (isOpening) {
+      onStruggleSignal?.();
       setMcqFeedbackByLemma((prev) => {
         if (!prev[target.lemma]) return prev;
         const next = { ...prev };
@@ -478,7 +495,11 @@ export function SentenceCard({
       });
     }
 
-    if (isOpening && (target.scaffoldTier === 2 || target.scaffoldTier === 3)) {
+    if (
+      isOpening &&
+      target.triageRole !== "SELF_INFER" &&
+      (target.scaffoldTier === 2 || target.scaffoldTier === 3)
+    ) {
       const surface = sliceByCodePoints(
         sentence.rawText,
         target.charRange[0],
@@ -930,8 +951,60 @@ export function SentenceCard({
             </div>
           </div>
 
-          {/* Tier 1: 2-option context check */}
-          {(activeTarget.scaffoldTier === 1 ||
+          {/* SELF_INFER guess-first card OR Tier 1 MCQ OR direct gloss */}
+          {activeTarget.triageRole === "SELF_INFER" &&
+          activeTarget.inferHint &&
+          !selfInferRevealedByLemma[activeTarget.lemma] ? (
+            <div
+              data-testid={`self-infer-box-${activeTarget.lemma}`}
+              className="rounded-xl bg-[var(--accent-soft)]/55 border border-[var(--accent-border)] p-3 space-y-2.5"
+            >
+              <div className="text-[11px] font-semibold text-[var(--accent)]">
+                先结合语境猜一猜（猜对记忆更牢固）
+              </div>
+              <p className="text-xs text-[var(--text-primary)] leading-relaxed">
+                {activeTarget.inferHint}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid={`self-infer-correct-${activeTarget.lemma}`}
+                  onClick={() => {
+                    setSelfInferRevealedByLemma((prev) => ({
+                      ...prev,
+                      [activeTarget.lemma]: "correct",
+                    }));
+                    void recordSelfInfer(
+                      effectiveCoreLang,
+                      activeTarget.lemma,
+                      true
+                    );
+                  }}
+                  className="px-3 py-1.5 rounded-full bg-[var(--success-soft)] border border-[var(--success-border)] text-[var(--success)] text-xs font-medium cursor-pointer"
+                >
+                  我想到了 · 核对释义
+                </button>
+                <button
+                  type="button"
+                  data-testid={`self-infer-reveal-${activeTarget.lemma}`}
+                  onClick={() => {
+                    setSelfInferRevealedByLemma((prev) => ({
+                      ...prev,
+                      [activeTarget.lemma]: "wrong",
+                    }));
+                    void recordSelfInfer(
+                      effectiveCoreLang,
+                      activeTarget.lemma,
+                      false
+                    );
+                  }}
+                  className="px-3 py-1.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs font-medium cursor-pointer"
+                >
+                  直接看释义
+                </button>
+              </div>
+            </div>
+          ) : (activeTarget.scaffoldTier === 1 ||
             Boolean(mcqFeedbackByLemma[activeTarget.lemma])) &&
           mcqOptions.length === 2 ? (
             <div className="space-y-2.5">
@@ -1357,6 +1430,18 @@ export function SentenceCard({
         </div>
       )}
 
+      {/* Plain L2 Paraphrase lifeline when enabled */}
+      {showPlainL2 && sentence.plainL2Paraphrase && (
+        <div
+          data-testid={`sentence-plain-l2-${sentence.sid}`}
+          onClick={(e) => e.stopPropagation()}
+          className="mt-2 rounded-xl bg-[var(--highlight-bg)]/55 border border-[var(--highlight-border)] px-3 py-2 text-xs leading-relaxed text-[var(--highlight-ink)]"
+        >
+          <span className="font-semibold mr-1.5">简明外语：</span>
+          <span>{sentence.plainL2Paraphrase}</span>
+        </div>
+      )}
+
       {/* Calm Chinese Translation (single-sentence tap/gesture or full bilingual toggle) */}
       {showTranslation && (
         <div
@@ -1371,16 +1456,28 @@ export function SentenceCard({
               ? sentence.zhTranslation
               : "暂未获取中文译文，联网后轻点译文可自动翻译"}
           </span>
-          {needsOnlineTranslation && !isTranslating && (
-            <button
-              type="button"
-              onClick={() => ensureSentenceTranslatedIfEmpty()}
-              data-testid={`translate-sentence-btn-${sentence.sid}`}
-              className="shrink-0 text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
-            >
-              翻译
-            </button>
-          )}
+          <div className="flex items-center gap-2 shrink-0">
+            {needsOnlineTranslation && !isTranslating && (
+              <button
+                type="button"
+                onClick={() => ensureSentenceTranslatedIfEmpty("fast")}
+                data-testid={`translate-sentence-btn-${sentence.sid}`}
+                className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+              >
+                翻译
+              </button>
+            )}
+            {!isTranslating && (
+              <button
+                type="button"
+                onClick={() => ensureSentenceTranslatedIfEmpty("deep")}
+                data-testid={`deep-translate-btn-${sentence.sid}`}
+                className="text-[11px] text-[var(--text-tertiary)] hover:text-[var(--accent)] cursor-pointer"
+              >
+                精译
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -1213,16 +1213,18 @@ describe("M4.2 Reading, Review & Listening Experience (F17)", () => {
     // Opening an article at rest (audio idle) must NOT auto-scroll the header offscreen
     expect(HTMLElement.prototype.scrollIntoView).not.toHaveBeenCalled();
 
-    // 3. Aa Appearance popover updates reading preferences (theme, font size, font family)
+    // 3. Aa Appearance popover updates reading preferences (3 book themes, font size, font family)
     fireEvent.click(screen.getByTestId("reader-appearance-btn"));
-    fireEvent.click(screen.getByTestId("theme-opt-dark"));
-    expect(document.documentElement.dataset.theme).toBe("dark");
+    fireEvent.click(screen.getByTestId("theme-opt-night"));
+    expect(document.documentElement.dataset.theme).toBe("night");
     fireEvent.click(screen.getByTestId("fontsize-opt-lg"));
     expect(
       document.documentElement.style.getPropertyValue("--reader-font-size")
     ).toBe("19px");
-    fireEvent.click(screen.getByTestId("theme-opt-light"));
-    expect(document.documentElement.dataset.theme).toBe("light");
+    fireEvent.click(screen.getByTestId("theme-opt-ink"));
+    expect(document.documentElement.dataset.theme).toBe("ink");
+    fireEvent.click(screen.getByTestId("theme-opt-paper"));
+    expect(document.documentElement.dataset.theme).toBe("paper");
 
     // Exit reader -> notifies false
     fireEvent.click(screen.getByTestId("reader-back-btn"));

@@ -31,7 +31,7 @@ class GeminiAPIProvider(LLMProvider):
         settings: WorkerSettings | None = None,
         model: str | None = None,
         api_key: str | None = None,
-        api_version: str = "v1",
+        api_version: str = "v1beta",
         max_retries: int = 2,
         client: Any | None = None,
     ) -> None:
@@ -53,6 +53,7 @@ class GeminiAPIProvider(LLMProvider):
         self.api_version = api_version
         self.max_retries = max(1, max_retries)
         self._client = client
+        self._pooled_client: Any | None = None
 
     @property
     def provider_name(self) -> str:
@@ -68,15 +69,18 @@ class GeminiAPIProvider(LLMProvider):
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
+        if self._pooled_client is not None:
+            return self._pooled_client
         if self._explicit_api_key is not None and not self._explicit_api_key.strip():
             raise ProviderConfigError(
                 "Explicitly provided Gemini API key must not be empty."
             )
-        return build_genai_client(
+        self._pooled_client = build_genai_client(
             self._explicit_api_key,
             api_version=self.api_version,
             settings=self._settings,
         )
+        return self._pooled_client
 
     async def _create_interaction(self, **kwargs: Any) -> Any:
         client = self._get_client()

@@ -3,12 +3,14 @@ import {
   ArrowLeft,
   BookmarkPlus,
   Check,
+  Command,
   FileText,
   Flag,
   Headphones,
   Languages,
   Mic,
   MoreHorizontal,
+  PanelLeft,
   Pause,
   Play,
   Plus,
@@ -40,6 +42,12 @@ import { DeepDiveInbox } from "./DeepDiveInbox";
 import { DualTrackWarRoom, type StudyDrawerTab } from "./DualTrackWarRoom";
 import { IngestionModal } from "./IngestionModal";
 import { PurifyModal } from "./PurifyModal";
+import { TodayPlanBar } from "@/features/home/TodayPlanBar";
+import {
+  useReadingSessionTelemetry,
+  type ReaderLens,
+} from "@/features/reader";
+import { CommandPalette } from "@/features/studio/CommandPalette";
 import {
   DOMAIN_SHORT_LABELS,
   LANG_LABELS,
@@ -110,6 +118,7 @@ export function WorkbenchView({
   const lookupAnyWord = useAppStore((s) => s.lookupAnyWord);
   const addWordToLexicalLedger = useAppStore((s) => s.addWordToLexicalLedger);
   const translateSentence = useAppStore((s) => s.translateSentence);
+  const recordSelfInfer = useAppStore((s) => s.recordSelfInfer);
   const slashMastered = useAppStore((s) => s.slashMastered);
   const answerMcq = useAppStore((s) => s.answerMcq);
 
@@ -171,6 +180,9 @@ export function WorkbenchView({
     useState<StudyDrawerTab>("trackA");
   const [showBilingual, setShowBilingual] = useState(false);
   const [showSyntaxGlobal, setShowSyntaxGlobal] = useState(false);
+  const [activeLens, setActiveLens] = useState<ReaderLens>("clean");
+  const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [showPdfView, setShowPdfView] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -533,6 +545,103 @@ export function WorkbenchView({
     selectedText,
   ]);
 
+  const handleChangeLens = (lens: ReaderLens) => {
+    setActiveLens(lens);
+    setShowBilingual(lens === "veil");
+    setShowSyntaxGlobal(lens === "xray");
+  };
+
+  useReadingSessionTelemetry({
+    bundle: viewMode === "reader" ? activeBundle : null,
+    coreLang: activeCoreLang,
+    audioPlaying: audioState.isPlaying,
+    isOffline: isOfflineSimulated,
+    completed: activeArticle?.read_status === "completed",
+  });
+
+  // IME-safe Desktop Studio Hotkeys (Cmd/Ctrl+K, 1-4 lenses, v veil, g drawer, j/k sentence, [/] article, f flag, Space audio)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || (e as { keyCode?: number }).keyCode === 229) return;
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        Boolean(target?.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+        return;
+      }
+
+      if (isEditable || commandPaletteOpen || isPurifyOpen || localImportOpen) {
+        return;
+      }
+
+      if (viewMode !== "reader") return;
+
+      const key = e.key;
+      if (key === "1") {
+        handleChangeLens("clean");
+      } else if (key === "2") {
+        handleChangeLens("vocab");
+      } else if (key === "3") {
+        handleChangeLens("veil");
+      } else if (key === "4") {
+        handleChangeLens("xray");
+      } else if (key === "v") {
+        setShowBilingual((prev) => {
+          const next = !prev;
+          setActiveLens(next ? "veil" : "clean");
+          return next;
+        });
+      } else if (key === "g") {
+        setStudyDrawerOpen((v) => !v);
+      } else if (key === "j" || key === "k") {
+        const sents =
+          activeBundle?.paragraphs.flatMap((p) =>
+            p.sentences.map((s) => ({ pid: p.pid, sid: s.sid, rawText: s.rawText }))
+          ) ?? [];
+        if (sents.length === 0) return;
+        const idx = sents.findIndex((s) => s.sid === selectedSentenceId);
+        const nextIdx =
+          key === "j"
+            ? idx < 0
+              ? 0
+              : Math.min(sents.length - 1, idx + 1)
+            : idx <= 0
+            ? 0
+            : idx - 1;
+        const picked = sents[nextIdx];
+        if (picked) {
+          setHighlightedParagraphId(picked.pid);
+          setSelectedSentenceId(picked.sid);
+          setSelectedText(picked.rawText);
+        }
+      } else if (key === "[" || key === "]") {
+        if (visibleArticles.length < 2) return;
+        const curIdx = visibleArticles.findIndex((a) => a.id === activeArticleId);
+        if (curIdx < 0) return;
+        const nextIdx =
+          key === "]"
+            ? (curIdx + 1) % visibleArticles.length
+            : (curIdx - 1 + visibleArticles.length) % visibleArticles.length;
+        const targetArt = visibleArticles[nextIdx];
+        if (targetArt) void handleSelectArticle(targetArt.id);
+      } else if (key === "f") {
+        void handleMiniPlayerFlag();
+      } else if (key === " " && !(target instanceof HTMLButtonElement)) {
+        e.preventDefault();
+        void handleToggleArticleAudio();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
+
   const activeAudioArticle = audioState.articleId
     ? articlesById[audioState.articleId]
     : null;
@@ -667,6 +776,15 @@ export function WorkbenchView({
             />
           ) : (
             <div className="space-y-6">
+              {/* M5: TodayHub Plan Bar (default 20分精读) */}
+              <TodayPlanBar
+                onOpenArticle={(id) => void handleOpenArticleInReader(id)}
+                onStartGuidedSample={() => {
+                  const first = feedArticles[0] ?? morningDigest;
+                  if (first) void handleOpenArticleInReader(first.id);
+                }}
+              />
+
               {/* Compact 今日精选 Morning Brief Strip */}
               {morningDigest && langFilter === "all" && (
                 <section
@@ -737,6 +855,13 @@ export function WorkbenchView({
                     const statusLabel = READ_STATUS_BADGE[art.read_status];
                     const isPlayingThis =
                       audioState.articleId === art.id && audioState.isPlaying;
+                    const cachedBundle = bundlesById[art.id];
+                    const hasTextReady = Boolean(cachedBundle || art.r2_bundle_key);
+                    const hasAudioReady = Boolean(
+                      cachedBundle?.audioTrack?.r2Key || art.r2_audio_key
+                    );
+                    const coveragePct =
+                      cachedBundle?.coverageSummary?.estimatedCoveragePct;
 
                     return (
                       <li key={art.id} data-testid={`feed-article-${art.id}`}>
@@ -761,6 +886,21 @@ export function WorkbenchView({
                               <span>
                                 {formatDurationLabel(art.audio_duration_sec)}
                               </span>
+                              {hasTextReady && (
+                                <span className="px-1.5 rounded bg-[var(--bg-subtle)] text-[10px] font-medium text-[var(--text-secondary)]">
+                                  文
+                                </span>
+                              )}
+                              {hasAudioReady && (
+                                <span className="px-1.5 rounded bg-[var(--accent-soft)] text-[10px] font-medium text-[var(--accent)]">
+                                  音
+                                </span>
+                              )}
+                              {typeof coveragePct === "number" && (
+                                <span className="text-[11px] text-[var(--success)]">
+                                  · 覆盖 {coveragePct.toFixed(0)}%
+                                </span>
+                              )}
                               {statusLabel && (
                                 <>
                                   <span>·</span>
@@ -832,8 +972,18 @@ export function WorkbenchView({
             ref={toolbarRef}
             className="sticky top-0 z-30 h-[52px] bg-[var(--bg-canvas)]/92 backdrop-blur-md border-b border-[var(--border-subtle)] px-4 sm:px-6 flex items-center justify-between gap-3"
           >
-            {/* Left: Back to Reading Home + Subtle Article Switcher */}
-            <div className="flex items-center gap-3 min-w-0">
+            {/* Left: Back to Reading Home + ≥1280px Sidebar Toggle + Subtle Article Switcher */}
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                aria-label="切换左侧文章栏"
+                title="显示/收起文章栏"
+                data-testid="toggle-left-sidebar-btn"
+                onClick={() => setLeftSidebarOpen((v) => !v)}
+                className="hidden xl:inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              >
+                <PanelLeft className="w-4 h-4" />
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -870,8 +1020,19 @@ export function WorkbenchView({
               )}
             </div>
 
-            {/* Right: Max 5 Crisp Controls (🎧, 译, Aa, ✨ 精讲, ⋯) */}
+            {/* Right: Crisp Controls (⌘K, 🎧, 译, Aa, ✨ 精讲, ⋯) */}
             <div className="flex items-center gap-1 shrink-0 relative">
+              <button
+                type="button"
+                data-testid="open-command-palette-btn"
+                aria-label="快捷命令面板"
+                title="快捷命令 (Ctrl/Cmd+K)"
+                onClick={() => setCommandPaletteOpen(true)}
+                className="hidden md:inline-flex items-center gap-1 px-2 h-8 rounded-lg text-[11px] font-medium text-[var(--text-tertiary)] hover:text-[var(--text-primary)] bg-[var(--bg-subtle)]/70 hover:bg-[var(--bg-subtle)] border border-[var(--border-subtle)] transition-colors cursor-pointer mr-1"
+              >
+                <Command className="w-3 h-3" />
+                <span>K</span>
+              </button>
               {/* 1. Audio Toggle */}
               <button
                 type="button"
@@ -972,18 +1133,19 @@ export function WorkbenchView({
                     <div className="text-xs font-medium text-[var(--text-secondary)]">
                       主题
                     </div>
-                    <div className="grid grid-cols-2 gap-1.5">
+                    <div className="grid grid-cols-3 gap-1.5">
                       {(
                         [
-                          { id: "light", label: "纸感浅色" },
-                          { id: "dark", label: "护眼深色" },
+                          { id: "paper", label: "宣纸" },
+                          { id: "ink", label: "纯白" },
+                          { id: "night", label: "暗夜" },
                         ] as Array<{ id: ReadingTheme; label: string }>
                       ).map((opt) => (
                         <button
                           key={opt.id}
                           type="button"
                           onClick={() => setTheme(opt.id)}
-                          className={`py-1.5 px-2.5 rounded-lg text-xs font-medium border transition-colors ${
+                          className={`py-1.5 px-2 rounded-lg text-xs font-medium border transition-colors ${
                             prefs.theme === opt.id
                               ? "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]"
                               : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-transparent hover:text-[var(--text-primary)]"
@@ -1167,8 +1329,54 @@ export function WorkbenchView({
             </div>
           </div>
 
-          {/* Spacious Reader Canvas + Optional Collapsible 380px Right Study Drawer */}
+          {/* ≥1280px 3-Pane Studio: Collapsible 260px Left Article Rail + ≥584px Reading Canvas + Optional 380px Right Study Drawer */}
           <div className="flex flex-1 min-w-0">
+            {leftSidebarOpen && (
+              <aside
+                data-testid="desktop-left-article-rail"
+                aria-label="文章导航栏"
+                className="hidden xl:flex flex-col w-[260px] shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]/55 max-h-[calc(100vh-52px)] sticky top-[52px] overflow-y-auto"
+              >
+                <div className="px-3.5 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between text-xs">
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    今日阅读 ({visibleArticles.length})
+                  </span>
+                  {unresolvedFlagsCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-[var(--highlight-bg)] text-[var(--highlight-ink)] text-[10px] font-medium tabular-nums">
+                      标记 {unresolvedFlagsCount}
+                    </span>
+                  )}
+                </div>
+                <ul className="divide-y divide-[var(--border-subtle)] p-2 space-y-1">
+                  {visibleArticles.map((art) => {
+                    const isCurrent = art.id === activeArticleId;
+                    return (
+                      <li key={`rail-${art.id}`}>
+                        <button
+                          type="button"
+                          onClick={() => void handleSelectArticle(art.id)}
+                          className={`w-full text-left px-2.5 py-2 rounded-xl transition-colors cursor-pointer space-y-1 ${
+                            isCurrent
+                              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "hover:bg-[var(--bg-subtle)] text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 text-[10px] text-[var(--text-tertiary)]">
+                            <span>{LANG_LABELS[art.lang]}</span>
+                            <span>·</span>
+                            <span>{DOMAIN_SHORT_LABELS[art.domain]}</span>
+                          </div>
+                          <div className="text-xs font-medium leading-snug line-clamp-2">
+                            {art.title}
+                          </div>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </aside>
+            )}
+
             <div className="flex-1 min-w-0">
               <ArticleComparisonPane
                 articles={articles}
@@ -1194,6 +1402,9 @@ export function WorkbenchView({
                 onLookupAnyWord={lookupAnyWord}
                 onAddWordToLedger={addWordToLexicalLedger}
                 onTranslateSentence={translateSentence}
+                onRecordSelfInfer={recordSelfInfer}
+                activeLens={activeLens}
+                onChangeLens={handleChangeLens}
                 showBilingual={showBilingual}
                 showSyntaxGlobal={showSyntaxGlobal}
                 showPdfView={showPdfView}
@@ -1290,7 +1501,7 @@ export function WorkbenchView({
         <div
           role="status"
           data-testid="tts-notice-banner"
-          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+110px)] -translate-x-1/2 z-40 w-[min(560px,calc(100%-2rem))] rounded-xl bg-[var(--bg-surface)] border border-[var(--highlight-border)] shadow-[var(--shadow-sm)] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[var(--highlight-ink)]"
+          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+28px)] -translate-x-1/2 z-30 w-[min(560px,calc(100%-2rem))] rounded-xl bg-[var(--bg-surface)] border border-[var(--highlight-border)] shadow-[var(--shadow-sm)] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-[var(--highlight-ink)]"
         >
           <span>{ttsNotice}</span>
           <button
@@ -1309,7 +1520,7 @@ export function WorkbenchView({
         <div
           data-testid="floating-audio-player"
           aria-label="音频播放器"
-          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+110px)] -translate-x-1/2 z-40 w-[min(640px,calc(100%-2rem))] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-md)] overflow-hidden"
+          className="fixed bottom-5 left-1/2 lg:left-[calc(50%+28px)] -translate-x-1/2 z-30 w-[min(640px,calc(100%-2rem))] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-md)] overflow-hidden"
         >
           {ttsNotice && (
             <div
@@ -1468,6 +1679,17 @@ export function WorkbenchView({
           }}
         />
       )}
+
+      {/* Cmd/Ctrl+K Studio Command Palette */}
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        articles={visibleArticles}
+        onOpenArticle={(id) => void handleOpenArticleInReader(id)}
+        onSelectLens={viewMode === "reader" ? handleChangeLens : undefined}
+        onSelectTheme={setTheme}
+        onOpenImport={handleOpenImport}
+      />
 
       {/* Fallback Local Import Modal when WorkbenchView is rendered standalone without App shell */}
       {!onOpenImport && (

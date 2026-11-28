@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import type { PulseSummaryZh, StudyArticleRow } from "@polyglot-intel/contracts";
+import { TodayPlanBar } from "@/features/home/TodayPlanBar";
 import { writePendingWorkbenchAnchor } from "@/features/workbench/types";
 import { useAppStore } from "@/store/useAppStore";
 import {
@@ -23,6 +24,7 @@ type FeedFilter = "all" | "en" | "ja" | "de" | "flags";
 
 export interface MorningPulseFeedProps {
   onOpenImport?: () => void;
+  onOpenBlindCommute?: () => void;
 }
 
 function parsePulseSummary(
@@ -51,8 +53,12 @@ const LANG_FILTERS: Array<{ id: Exclude<FeedFilter, "flags">; label: string }> =
     { id: "de", label: "德语" },
   ];
 
-export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
+export function MorningPulseFeed({
+  onOpenImport,
+  onOpenBlindCommute,
+}: MorningPulseFeedProps = {}) {
   const articles = useAppStore((s) => s.articles);
+  const bundlesById = useAppStore((s) => s.bundlesById);
   const commuteFlags = useAppStore((s) => s.commuteFlags);
   const localVoiceMemos = useAppStore((s) => s.localVoiceMemos);
   const selectArticle = useAppStore((s) => s.selectArticle);
@@ -60,6 +66,7 @@ export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
   const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
   const playVoiceMemo = useAppStore((s) => s.playVoiceMemo);
   const resolveFlag = useAppStore((s) => s.resolveFlag);
+  const retryFlag = useAppStore((s) => s.retryFlag);
   const pullLiveNews = useAppStore((s) => s.pullLiveNews);
 
   const [filter, setFilter] = useState<FeedFilter>("all");
@@ -296,14 +303,27 @@ export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
                       </button>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void resolveFlag(flag.id)}
-                    className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    标为完成
-                  </button>
+                  <div className="shrink-0 flex items-center gap-1.5">
+                    {flag.inbox_status === "failed" && (
+                      <button
+                        type="button"
+                        data-testid={`retry-flag-${flag.id}`}
+                        onClick={() => void retryFlag(flag.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--danger-soft)] border border-[var(--danger-border)] text-[var(--danger)] hover:opacity-90 transition-opacity cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        重试解析
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void resolveFlag(flag.id)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      标为完成
+                    </button>
+                  </div>
                 </div>
               );
             })
@@ -311,6 +331,16 @@ export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
         </section>
       ) : (
         <>
+          {/* M5: TodayHub Plan Bar (default 20分精读 + Blind Commute launcher) */}
+          <TodayPlanBar
+            onOpenArticle={(id) => void handleOpenArticle(id)}
+            onOpenBlindCommute={onOpenBlindCommute}
+            onStartGuidedSample={() => {
+              const first = feedRows[0] ?? digests[0];
+              if (first) void handleOpenArticle(first.id);
+            }}
+          />
+
           {/* Compact Morning Digest Card */}
           {digests.map((digest) => {
             const pulse = parsePulseSummary(digest.pulse_summary_zh);
@@ -382,6 +412,13 @@ export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
                 {feedRows.map((art) => {
                   const pulse = parsePulseSummary(art.pulse_summary_zh);
                   const showStatus = art.read_status !== "unread";
+                  const cachedBundle = bundlesById[art.id];
+                  const hasTextReady = Boolean(cachedBundle || art.r2_bundle_key);
+                  const hasAudioReady = Boolean(
+                    cachedBundle?.audioTrack?.r2Key || art.r2_audio_key
+                  );
+                  const coveragePct =
+                    cachedBundle?.coverageSummary?.estimatedCoveragePct;
                   return (
                     <article
                       key={art.id}
@@ -390,8 +427,8 @@ export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
                       className="py-5 px-3 -mx-3 rounded-xl hover:bg-[var(--bg-subtle)]/65 transition-colors cursor-pointer flex items-start justify-between gap-4"
                     >
                       <div className="min-w-0 flex-1">
-                        {/* 1. Quiet 1-line meta */}
-                        <div className="flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] tabular-nums">
+                        {/* 1. Quiet 1-line meta + [文]/[音] offline badges */}
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-tertiary)] tabular-nums">
                           <span>{formatLangZh(art.lang)}</span>
                           <span>·</span>
                           <span>{formatDomainZh(art.domain)}</span>
@@ -399,6 +436,27 @@ export function MorningPulseFeed({ onOpenImport }: MorningPulseFeedProps = {}) {
                           <span>
                             {formatEstimateMinutesZh(art.audio_duration_sec)}
                           </span>
+                          {hasTextReady && (
+                            <span
+                              title="正文已离线就绪"
+                              className="px-1.5 py-0.2 rounded bg-[var(--bg-subtle)] text-[10px] font-medium text-[var(--text-secondary)]"
+                            >
+                              文
+                            </span>
+                          )}
+                          {hasAudioReady && (
+                            <span
+                              title="音频已就绪"
+                              className="px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[10px] font-medium text-[var(--accent)]"
+                            >
+                              音
+                            </span>
+                          )}
+                          {typeof coveragePct === "number" && (
+                            <span className="text-[11px] text-[var(--success)]">
+                              · 覆盖 {coveragePct.toFixed(0)}%
+                            </span>
+                          )}
                           {showStatus && (
                             <>
                               <span>·</span>

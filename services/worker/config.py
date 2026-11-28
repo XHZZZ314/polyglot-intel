@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import platform
+import re
+import socket
 from typing import Any, Literal
 import uuid
 
@@ -14,8 +17,20 @@ DEFAULT_USER_ID = "00000000-0000-0000-0000-000000000001"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _default_node_id() -> str:
+    host = re.sub(r"[^a-z0-9-]+", "-", socket.gethostname().lower()).strip("-") or "local"
+    sys_tag = "mac" if platform.system().lower() == "darwin" else "win" if platform.system().lower() == "windows" else "linux"
+    return f"{sys_tag}-{host}"[:48]
+
+
+def _default_node_display_name() -> str:
+    host = socket.gethostname() or "Local Node"
+    sys_name = platform.system() or "Desktop"
+    return f"{host} ({sys_name})"
+
+
 class EnglishProfile(BaseModel):
-    stage: Literal["L0_ICEBREAK", "L1_SKELETON", "L2_FULL"] = "L2_FULL"
+    stage: Literal["L0_ICEBREAK", "L1_SKELETON", "L2_FULL"] = "L1_SKELETON"
     target_budget_per_1k: int = Field(default=10, ge=1, le=30)
 
 
@@ -96,6 +111,19 @@ class WorkerSettings(BaseSettings):
     local_data_dir: str = ".local_data"
     vault_export_dir: str = str(REPO_ROOT / "vault_export")
 
+    # Multi-PC scheduling, identity & default-deny auth (v3.0)
+    schedule_timezone: str = Field(default="Asia/Shanghai")
+    daily_schedule_hour: int = Field(default=6, ge=0, le=23)
+    daily_schedule_minute: int = Field(default=0, ge=0, le=59)
+    enable_background_scheduler: bool = Field(default=False)
+    node_id: str = Field(default_factory=_default_node_id)
+    node_display_name: str = Field(default_factory=_default_node_display_name)
+    node_priority: int = Field(default=20, ge=1, le=100)
+    tailscale_url: str | None = None
+    allowed_tailscale_logins: str = Field(default="")
+    worker_bearer_token: str | None = None
+    trusted_endpoints_path: str = ".local_data/trusted_endpoints.json"
+
     # LLM / Audio providers
     llm_provider: Literal["antigravity", "gemini_api", "offline"] = "antigravity"
     antigravity_agent: str = "antigravity-preview-09-2026"
@@ -122,6 +150,18 @@ class WorkerSettings(BaseSettings):
     def _validate_user_id(cls, value: str) -> str:
         return str(uuid.UUID(value))
 
+    @field_validator("node_id", mode="before")
+    @classmethod
+    def _normalize_node_id(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        return text if text else _default_node_id()
+
+    @field_validator("node_display_name", mode="before")
+    @classmethod
+    def _normalize_node_display_name(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        return text if text else _default_node_display_name()
+
     @field_validator("offline_mode", mode="before")
     @classmethod
     def _normalize_offline_mode(cls, value: Any) -> str:
@@ -136,6 +176,14 @@ class WorkerSettings(BaseSettings):
     @property
     def cpu_only(self) -> bool:
         return True
+
+    @property
+    def allowed_tailscale_login_set(self) -> set[str]:
+        return {
+            item.strip().lower()
+            for item in (self.allowed_tailscale_logins or "").split(",")
+            if item.strip()
+        }
 
     @property
     def is_supabase_configured(self) -> bool:
@@ -177,6 +225,11 @@ class WorkerSettings(BaseSettings):
     @property
     def resolved_vault_export_dir(self) -> Path:
         path = Path(self.vault_export_dir)
+        return path if path.is_absolute() else (REPO_ROOT / path)
+
+    @property
+    def resolved_trusted_endpoints_path(self) -> Path:
+        path = Path(self.trusted_endpoints_path)
         return path if path.is_absolute() else (REPO_ROOT / path)
 
     @property

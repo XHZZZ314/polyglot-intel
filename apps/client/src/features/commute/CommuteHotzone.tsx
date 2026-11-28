@@ -7,6 +7,7 @@ import {
 } from "react";
 import {
   Flag,
+  Maximize2,
   Mic,
   Pause,
   Play,
@@ -23,6 +24,7 @@ export interface CommuteHotzoneProps {
   mode?: "standalone" | "audio-player";
   bottomOffsetClass?: string;
   onOpenReader?: () => void;
+  onOpenBlindCommute?: () => void;
   onClose?: () => void;
 }
 
@@ -42,6 +44,7 @@ export function CommuteHotzone({
   mode = "standalone",
   bottomOffsetClass = "bottom-3",
   onOpenReader,
+  onOpenBlindCommute,
   onClose,
 }: CommuteHotzoneProps = {}) {
   const activeBundle = useAppStore((s) => s.activeBundle);
@@ -489,14 +492,14 @@ export function CommuteHotzone({
               />
             </div>
 
-            {/* 52px compact control bar */}
-            <div className="h-[52px] px-2.5 sm:px-3 flex items-center justify-between gap-1.5">
-              <div className="flex items-center gap-0.5 sm:gap-1">
+            {/* Touch-safe >=44px compact control bar */}
+            <div className="min-h-[56px] px-2 sm:px-3 py-1 flex items-center justify-between gap-1">
+              <div className="flex items-center gap-0.5">
                 <button
                   type="button"
                   onClick={() => void seekAudio(Math.max(0, currentPos - 10))}
                   aria-label="后退10秒"
-                  className="w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <RotateCcw className="w-4 h-4" />
                 </button>
@@ -506,7 +509,7 @@ export function CommuteHotzone({
                   onClick={handlePrimaryPlayPause}
                   aria-label={audioState.isPlaying ? "暂停播放" : "开始播放"}
                   data-testid="reader-play-pause-btn"
-                  className="w-9 h-9 rounded-full flex items-center justify-center bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white transition-colors cursor-pointer"
+                  className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center bg-[var(--accent-solid)] hover:bg-[var(--accent-solid-hover)] text-white transition-colors cursor-pointer"
                 >
                   {audioState.isPlaying ? (
                     <Pause className="w-4 h-4" />
@@ -521,7 +524,7 @@ export function CommuteHotzone({
                     void seekAudio(Math.min(durationSec, currentPos + 10))
                   }
                   aria-label="前进10秒"
-                  className="w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <RotateCw className="w-4 h-4" />
                 </button>
@@ -532,7 +535,7 @@ export function CommuteHotzone({
                   <button
                     type="button"
                     onClick={onOpenReader}
-                    className="text-xs text-[var(--text-secondary)] hover:text-[var(--accent)] truncate max-w-[140px] cursor-pointer"
+                    className="min-h-[44px] px-2 text-xs text-[var(--text-secondary)] hover:text-[var(--accent)] truncate max-w-[140px] cursor-pointer"
                   >
                     正在播放 · 返回正文
                   </button>
@@ -543,14 +546,14 @@ export function CommuteHotzone({
                 )}
               </div>
 
-              <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+              <div className="flex items-center gap-0.5 shrink-0">
                 <button
                   type="button"
                   onClick={handleCycleSpeed}
                   data-testid="hotzone-speed-btn"
                   aria-label="切换语速"
                   title="切换朗读语速"
-                  className="h-8 px-2 rounded-full text-[11px] font-medium tabular-nums text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  className="min-w-[44px] min-h-[44px] px-2 rounded-full text-[11px] font-medium tabular-nums text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   {formatSpeedLabel(playbackRate)}
                 </button>
@@ -561,7 +564,7 @@ export function CommuteHotzone({
                   data-testid="hotzone-flag-btn"
                   aria-label="收藏标记"
                   title="收藏此处"
-                  className="w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center text-[var(--highlight-ink)] hover:bg-[var(--highlight-bg)] transition-colors cursor-pointer"
+                  className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-[var(--highlight-ink)] hover:bg-[var(--highlight-bg)] transition-colors cursor-pointer"
                 >
                   <Flag className="w-4 h-4" />
                 </button>
@@ -580,10 +583,10 @@ export function CommuteHotzone({
                   }
                   aria-pressed={isRecordingMemo}
                   title="语音笔记"
-                  className={`h-8 sm:h-9 rounded-full flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                  className={`min-h-[44px] rounded-full flex items-center justify-center gap-1 transition-colors cursor-pointer ${
                     isRecordingMemo
-                      ? "px-2.5 bg-[var(--danger-soft)] text-[var(--danger)] border border-[var(--danger-border)]"
-                      : "w-8 sm:w-9 text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                      ? "px-3 bg-[var(--danger-soft)] text-[var(--danger)] border border-[var(--danger-border)]"
+                      : "w-11 min-w-[44px] text-[var(--accent)] hover:bg-[var(--accent-soft)]"
                   }`}
                 >
                   {isRecordingMemo ? (
@@ -598,12 +601,25 @@ export function CommuteHotzone({
                   )}
                 </button>
 
+                {onOpenBlindCommute && (
+                  <button
+                    type="button"
+                    onClick={onOpenBlindCommute}
+                    data-testid="hotzone-blind-mode-btn"
+                    aria-label="进入盲听通勤模式"
+                    title="盲听大按键模式"
+                    className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--accent)] transition-colors cursor-pointer"
+                  >
+                    <Maximize2 className="w-4 h-4" />
+                  </button>
+                )}
+
                 {onClose && (
                   <button
                     type="button"
                     onClick={handleCloseAudioPlayer}
                     aria-label="关闭播放器"
-                    className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                    className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-[var(--text-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                   >
                     <X className="w-4 h-4" />
                   </button>

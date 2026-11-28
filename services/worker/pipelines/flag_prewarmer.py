@@ -12,6 +12,7 @@ from db.supabase_client import DatabaseStore
 from pipelines.sla_annotator import FALSE_FRIENDS_DE, FALSE_FRIENDS_JA
 from providers.llm_base import LLMProvider
 from providers.storage_r2 import R2StorageBackend, validate_r2_key
+from providers.storage_sync import SYNC_SCHEME_PREFIX, StorageSyncMirror
 from providers.transcribe_provider import TranscribeProvider
 from schemas import (
     CommuteFlagRow,
@@ -153,14 +154,16 @@ async def run_flag_prewarmer(
     llm: LLMProvider | None = None,
     transcribe: TranscribeProvider | None = None,
     settings: WorkerSettings | None = None,
+    sync_mirror: StorageSyncMirror | None = None,
     limit: int = 50,
 ) -> RunFlagPrewarmerResponse:
-    """Poll pending commute_flags, transcribe voice memos (mode='smart') & purge R2, prewarm Blue/Gold cards."""
+    """Poll pending commute_flags, transcribe voice memos (R2 or sync://) & purge staging, prewarm Blue/Gold cards."""
     cfg = settings or get_settings()
     pending_flags: list[CommuteFlagRow] = db.list_commute_flags(
         user_id, inbox_status="pending", limit=limit
     )
     transcribe_engine = transcribe or TranscribeProvider(settings=cfg)
+    mirror = sync_mirror or StorageSyncMirror(settings=cfg)
     scratch_dir = cfg.resolved_local_data_dir / "tmp"
     scratch_dir.mkdir(parents=True, exist_ok=True)
 
@@ -171,23 +174,36 @@ async def run_flag_prewarmer(
         next_memo_key: str | None = flag.voice_memo_r2_key
 
         if flag.voice_memo_r2_key:
-            valid_key = validate_r2_key(flag.voice_memo_r2_key)
-            if not valid_key.startswith(f"users/{user_id}/"):
-                raise PermissionError(
-                    f"Cross-user voice memo R2 key rejected for user {user_id}: {valid_key!r}"
+            if flag.voice_memo_r2_key.startswith(SYNC_SCHEME_PREFIX):
+                sync_path, memo_bytes = await mirror.fetch_mobile_memo(
+                    flag.voice_memo_r2_key, user_id=user_id
                 )
-            try:
-                memo_bytes = r2.get_bytes(valid_key)
-                with tempfile.TemporaryDirectory(dir=scratch_dir) as tmp_str:
-                    memo_path = Path(tmp_str) / f"{flag.id}.opus"
-                    memo_path.write_bytes(memo_bytes)
-                    tr_res = await transcribe_engine.transcribe_voice_memo(memo_path)
-                    transcript = tr_res.text.strip() or transcript
-                # Clean up R2 memo object only after successful transcription
-                r2.delete_object(valid_key)
+                if memo_bytes:
+                    with tempfile.TemporaryDirectory(dir=scratch_dir) as tmp_str:
+                        memo_path = Path(tmp_str) / f"{flag.id}.opus"
+                        memo_path.write_bytes(memo_bytes)
+                        tr_res = await transcribe_engine.transcribe_voice_memo(memo_path)
+                        transcript = tr_res.text.strip() or transcript
+                    await mirror.delete_paths([sync_path])
                 next_memo_key = None
-            except FileNotFoundError:
-                next_memo_key = None
+            else:
+                valid_key = validate_r2_key(flag.voice_memo_r2_key)
+                if not valid_key.startswith(f"users/{user_id}/"):
+                    raise PermissionError(
+                        f"Cross-user voice memo R2 key rejected for user {user_id}: {valid_key!r}"
+                    )
+                try:
+                    memo_bytes = r2.get_bytes(valid_key)
+                    with tempfile.TemporaryDirectory(dir=scratch_dir) as tmp_str:
+                        memo_path = Path(tmp_str) / f"{flag.id}.opus"
+                        memo_path.write_bytes(memo_bytes)
+                        tr_res = await transcribe_engine.transcribe_voice_memo(memo_path)
+                        transcript = tr_res.text.strip() or transcript
+                    # Clean up R2 memo object only after successful transcription
+                    r2.delete_object(valid_key)
+                    next_memo_key = None
+                except FileNotFoundError:
+                    next_memo_key = None
 
         article = db.get_article(flag.article_id, user_id)
         lang: CoreLang = (

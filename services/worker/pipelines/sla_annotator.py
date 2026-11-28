@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
 import re
+import time
 from typing import Any, Sequence
 import uuid
 
@@ -14,25 +16,49 @@ from pydantic import BaseModel, Field
 
 from config import DEFAULT_USER_ID, UserCognitiveProfile
 from db.supabase_client import DatabaseStore
-from pipelines.fsrs_engine import FSRS6Engine, compute_scaffold_tier
+from pipelines.coverage_baseline import estimate_article_coverage
+from pipelines.fsrs_engine import (
+    ACTIVE_REVIEW_R_MAX,
+    ACTIVE_REVIEW_R_MIN,
+    FSRS6Engine,
+    KNOWN_CUTOFF_R,
+    compute_scaffold_tier,
+)
+from pipelines.morphology import (
+    build_ja_bunsetsu_tokens,
+    detect_de_satzklammer,
+    lemmatize_de,
+    split_de_compounds,
+    tokenize_ja_morph,
+)
 from providers.llm_base import LLMProvider
 from schemas import (
     AudioTrack,
+    BundleAIMeta,
     BundleLang,
     BunsetsuToken,
     CharRange,
     CompoundSplit,
+    ComprehensionCheck,
     ConceptLedgerRow,
+    ContinuityDiff,
     CoreLang,
+    CoverageSummary,
     DeAtomic,
     Domain,
+    EphemeralGlossItem,
     ExecutivePulse,
     FalseFriendAlert,
     InlineAsset,
     JaAtomic,
     JaDeMorphology,
+    LangStage,
     LexicalLedgerRow,
+    PostReadingLoop,
+    PreReadingPrimer,
+    PreTeachBlocker,
     RenderMode,
+    RhetoricRole,
     SatzklammerArc,
     ScaffoldTier,
     SentenceXray,
@@ -42,8 +68,11 @@ from schemas import (
     StudySentence,
     StudyTarget,
     SyntaxArc,
+    TranslationStatus,
     TriLingualRelayAttach,
+    TriageRole,
     VerbLego,
+    _INFER_LEAK_MARKERS,
 )
 
 MAX_CANDIDATE_POOL = 35
@@ -52,9 +81,11 @@ DEFAULT_BUDGET_PER_1K = 10
 MAX_BUDGET_PER_1K = 12
 COMMUTE_MORNING_MAX_TARGETS = 6
 MAX_TARGETS_PER_PARAGRAPH = 3
-RETRIEVABILITY_MIN = 0.70
-RETRIEVABILITY_MAX = 0.89
-RETRIEVABILITY_KNOWN_CUTOFF = 0.90
+CHUNK_SIZE_PARAGRAPHS = 4
+CHUNK_TIMEOUT_SEC = 60.0
+RETRIEVABILITY_MIN = ACTIVE_REVIEW_R_MIN
+RETRIEVABILITY_MAX = ACTIVE_REVIEW_R_MAX
+RETRIEVABILITY_KNOWN_CUTOFF = KNOWN_CUTOFF_R
 
 _EN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'-]{2,}")
 _DE_WORD_RE = re.compile(r"[A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß-]{2,}")
@@ -433,11 +464,17 @@ class _LLMTargetChoice(BaseModel):
     mcqChoices: list[str] = Field(default_factory=list)
     etymologyOrTransfer: str | None = None
     falseFriendNote: str | None = None
+    triageRole: TriageRole | None = None
+    inferHint: str | None = None
+    polysemyWarning: str | None = None
 
 
 class _LLMSentencePlan(BaseModel):
     sid: str
     zhTranslation: str = ""
+    plainL2Paraphrase: str | None = None
+    rhetoricRole: RhetoricRole | None = None
+    hedgingNoteZh: str | None = None
     xray: SentenceXray | None = None
     selectedTargets: list[_LLMTargetChoice] = Field(default_factory=list)
 
@@ -453,6 +490,23 @@ class _LLMArticleAnnotation(BaseModel):
     coreThesis: str = ""
     causalChain: list[str] = Field(default_factory=list)
     paragraphs: list[_LLMParagraphPlan] = Field(default_factory=list)
+
+
+class _LLMMacroPass(BaseModel):
+    coreThesis: str = ""
+    causalChain: list[str] = Field(default_factory=list)
+    schemaContextZh: str = ""
+    predictionQuestion: str = ""
+    preTeachBlockers: list[PreTeachBlocker] = Field(default_factory=list)
+    comprehensionChecks: list[ComprehensionCheck] = Field(default_factory=list)
+    transferPromptZh: str = ""
+    ephemeralGlossary: list[EphemeralGlossItem] = Field(default_factory=list)
+    whatChangedZh: str | None = None
+
+
+class _RealtimeSentenceTranslation(BaseModel):
+    zhTranslation: str = Field(min_length=1)
+    plainL2Paraphrase: str | None = None
 
 
 @dataclass
@@ -528,12 +582,19 @@ def _normalize_lemma(token: str, lang: CoreLang) -> str:
 def _tokenize_paragraph(text: str, lang: CoreLang) -> list[tuple[str, str]]:
     """Return list of (surface, normalized_lemma) tokens in paragraph."""
     if lang == "ja":
+        morph = tokenize_ja_morph(text)
+        out: list[tuple[str, str]] = []
+        for tok in morph:
+            if len(tok.surface) >= 2 and (tok.has_kanji or re.search(r"[\u30a1-\u30f6]{2,}", tok.surface)):
+                out.append((tok.surface, tok.lemma or tok.surface))
+        if out:
+            return out
         tokens = _JA_TOKEN_RE.findall(text)
         return [(tok, tok) for tok in tokens if len(tok) >= 2]
     if lang == "de":
         tokens = _DE_WORD_RE.findall(text)
         return [
-            (tok, tok.lower())
+            (tok, lemmatize_de(tok))
             for tok in tokens
             if tok.lower() not in STOPWORDS_DE and len(tok) >= 3
         ]
@@ -601,7 +662,9 @@ def _rank_candidate_pool(
                 seen_lemmas.add(canon_key)
                 continue
             seen_lemmas.add(canon_key)
-            tier = compute_scaffold_tier(row.fsrs_stability)
+            tier = compute_scaffold_tier(
+                row.fsrs_stability, explicit_reps=row.explicit_reps
+            )
             if tier == 3:
                 excluded_known += 1
                 continue
@@ -963,7 +1026,9 @@ def enforce_attention_budget(
 
                 if row_tuple is not None:
                     row, r_val = row_tuple
-                    authoritative_tier = compute_scaffold_tier(row.fsrs_stability)
+                    authoritative_tier = compute_scaffold_tier(
+                        row.fsrs_stability, explicit_reps=row.explicit_reps
+                    )
                     has_review_ts = bool(
                         row.last_review_at is not None
                         or (row.fsrs_card_raw and row.fsrs_card_raw.get("last_review"))
@@ -997,6 +1062,8 @@ def enforce_attention_budget(
                 occupied_spans.append((start, end))
 
                 mcq = _normalize_mcq_choices(tier, target.mcqChoices, gloss_hint)
+                triage_role = target.triageRole
+                infer_hint = _sanitize_infer_hint(target.inferHint, gloss_hint, triage_role)
                 clean_target = StudyTarget(
                     lemma=clean_lemma,
                     charRange=(start, end),
@@ -1005,6 +1072,9 @@ def enforce_attention_budget(
                     mcqChoices=mcq,
                     etymologyOrTransfer=target.etymologyOrTransfer,
                     falseFriendNote=target.falseFriendNote,
+                    triageRole=triage_role,
+                    inferHint=infer_hint,
+                    polysemyWarning=target.polysemyWarning,
                 )
                 prio = priorities.get(key, 50.0 + (20.0 if tier in (1, 2) else 0.0))
                 valid_targets.append((clean_target, prio))
@@ -1302,28 +1372,11 @@ def build_ja_de_morphology(
     ledger = ledger_map or {}
 
     if lang == "ja":
-        bunsetsu: list[BunsetsuToken] = []
-        chunks = [c for c in re.split(r"([、。！？\s]+)", raw_text) if c]
-        for chunk in chunks:
-            if re.fullmatch(r"[、。！？\s]+", chunk):
-                bunsetsu.append(
-                    BunsetsuToken(surface=chunk, reading=None, gloss=None, hideFurigana=True)
-                )
-                continue
-            entry = ledger.get(chunk.lower())
-            known_tier = entry[0].scaffold_tier if entry else 0
-            hide_furi = known_tier >= 1 or (
-                bool(chunk) and all(ch in known_kana for ch in chunk if _JA_KANA_RE.match(ch))
-                and not any("\u4e00" <= ch <= "\u9fff" for ch in chunk)
-            )
-            bunsetsu.append(
-                BunsetsuToken(
-                    surface=chunk,
-                    reading=chunk if not hide_furi else None,
-                    gloss=entry[0].zh_core_gloss if entry else None,
-                    hideFurigana=hide_furi,
-                )
-            )
+        bunsetsu = build_ja_bunsetsu_tokens(
+            raw_text,
+            unlocked_kana=known_kana,
+            ledger_map=ledger,
+        )
 
         verb_lego: list[VerbLego] = []
         seen_surfaces: set[str] = set()
@@ -1411,8 +1464,8 @@ def build_ja_de_morphology(
         return JaDeMorphology(**morph_kwargs), activated_kana, []
 
     # German ("de")
-    splits = _split_german_compounds(raw_text)
-    arc = _detect_satzklammer(raw_text)
+    splits = split_de_compounds(raw_text)
+    arc, _de_backend = detect_de_satzklammer(raw_text)
     false_friends = [
         alert for term, alert in FALSE_FRIENDS_DE.items() if re.search(rf"\b{re.escape(term)}\b", raw_text)
     ]
@@ -1486,12 +1539,178 @@ def build_trilingual_relay_attach(
     return TriLingualRelayAttach(jaAtomic=ja_atomic, deAtomic=de_atomic)
 
 
-def _deterministic_zh_translation(raw_text: str, lang: CoreLang) -> str:
-    prefix = {"en": "【要点直译】", "ja": "【日语要旨】", "de": "【德语要旨】"}.get(lang, "【要点】")
-    snippet = raw_text.strip()
-    if len(snippet) > 120:
-        snippet = snippet[:117] + "..."
-    return f"{prefix}{snippet}"
+def _sanitize_infer_hint(
+    hint: str | None,
+    gloss_hint: str,
+    triage_role: TriageRole | None,
+) -> str | None:
+    """Strip any Chinese gloss leakage from SELF_INFER hints before constructing StudyTarget."""
+    if not hint or not hint.strip():
+        return None
+    cleaned = hint.strip()
+    if triage_role != "SELF_INFER":
+        return cleaned
+    low = cleaned.lower()
+    if any(marker in low for marker in _INFER_LEAK_MARKERS):
+        return "Look at the surrounding clause contrast and verb direction to infer its sense."
+    gloss_clean = (gloss_hint or "").strip()
+    if len(gloss_clean) >= 2 and gloss_clean.lower() in low:
+        return "Use the sentence polarity and domain context to deduce the meaning first."
+    return cleaned
+
+
+def _detect_rhetoric_role(raw_text: str, s_idx: int, p_idx: int) -> RhetoricRole:
+    low = raw_text.lower()
+    if any(w in low for w in ("however", "yet ", "although", "while ", "despite", "aber", "jedoch", "一方", "しかし")):
+        return "concession"
+    if any(w in low for w in ("critic", "risk", "counter", "warn", "challenge", "dagegen", "懸念")):
+        return "counterargument"
+    if any(w in low for w in ("%", "billion", "million", "data", "survey", "index", "basis points", "prozent", "％")):
+        return "evidence"
+    if any(w in low for w in ("therefore", "thus", "signals", "implies", "outlook", "will ", "folglich", "見通し")):
+        return "implication"
+    if p_idx == 0 and s_idx == 0:
+        return "claim"
+    return "background"
+
+
+def _detect_hedging_note_zh(raw_text: str) -> str | None:
+    low = raw_text.lower()
+    for cue, note in (
+        ("may ", "委婉措辞「may」保留了政策或市场转向的双向弹性，并非确定结论。"),
+        ("might ", "委婉措辞「might」提示低概率尾部情景，需警惕过度线性外推。"),
+        ("could ", "情态词「could」表达条件性传导，取决于后续数据配合。"),
+        ("appears to", "「appears to」说明作者仅基于表象迹象下谨慎判断。"),
+        ("suggests", "「suggests」属于弱因果推断，尚未形成硬性政策承诺。"),
+        ("dürfte", "德语虚拟式「dürfte」表示高概率推测而非既定事实。"),
+        ("つつある", "日语「つつある」强调渐进演变过程，尚未到达终点。"),
+    ):
+        if cue in low:
+            return note
+    return None
+
+
+def _build_cross_lingual_bridge_map(
+    concepts: Sequence[ConceptLedgerRow],
+    target_lang: CoreLang,
+) -> dict[str, tuple[str, str]]:
+    """Map target_lang term -> (source_lang, canonical_key) when mastered in another language."""
+    bridges: dict[str, tuple[str, str]] = {}
+    for concept in concepts:
+        terms = concept.trilingual_terms or {}
+        tgt_term = (terms.get(target_lang) or "").strip().lower()
+        if not tgt_term:
+            continue
+        for other_lang in ("en", "ja", "de"):
+            if other_lang == target_lang:
+                continue
+            other_term = (terms.get(other_lang) or "").strip()
+            if other_term:
+                bridges[tgt_term] = (other_lang, f"{other_lang.upper()}:{other_term}")
+                break
+    return bridges
+
+
+def _build_deterministic_five_zone_scaffolding(
+    *,
+    title: str,
+    paragraphs: Sequence[str],
+    lang: CoreLang,
+    domain: Domain,
+    pool: CandidatePoolResult,
+    coverage: CoverageSummary,
+    previous_article: tuple[str, str, str] | None = None,
+) -> tuple[PreReadingPrimer, ContinuityDiff | None, PostReadingLoop, list[EphemeralGlossItem], set[str]]:
+    """Construct honest deterministic 5-zone cognitive scaffolding when macro LLM pass is absent."""
+    # Pick 2-4 high-leverage pre-teach blockers (unknown domain terms or Tier 0 high-priority items)
+    blocker_cands = [
+        c
+        for c in pool.candidates
+        if c.scaffold_tier == 0 and c.bucket in ("new_i_plus_1", "lapsed_or_low")
+    ][:3]
+    pre_teach_blockers = [
+        PreTeachBlocker(
+            lemma=c.lemma,
+            zhGloss=c.zh_core_gloss or f"{c.lemma}（{domain}高频语境词）",
+            whyBlockerZh=(
+                f"该词在本文中反复承载核心因果传导，读前先建立锚点可显著降低卡顿。"
+                if c.false_friend_note is None
+                else f"注意伪友陷阱：{c.false_friend_note}"
+            ),
+            exampleL2=paragraphs[c.paragraph_indices[0]][:140]
+            if c.paragraph_indices and c.paragraph_indices[0] < len(paragraphs)
+            else None,
+        )
+        for c in blocker_cands
+    ]
+    blocker_lemmas = {b.lemma.lower() for b in pre_teach_blockers}
+
+    band_tip = {
+        "comfort": "当前覆盖率处于舒适区，可直接连贯阅读并留意句法修辞。",
+        "i_plus_1": "当前处于最佳 i+1 区间，先用 30 秒扫过核心阻断词再读正文。",
+        "stretch": "本文略有挑战，建议开启读前导听并先猜测高光词含义。",
+        "hardcore": "本文生词密度偏高，已优先提炼阻断词，阅读时可按需切出简明同语改写。",
+    }[coverage.difficultyBand]
+
+    primer = PreReadingPrimer(
+        schemaContextZh=f"主题脉络（{domain}）：围绕「{title[:64]}」展开。{band_tip}",
+        predictionQuestion=f"带着问题阅读：本文最核心的驱动变量是什么？它对 {domain} 后续预期带来怎样的二阶影响？",
+        preTeachBlockers=pre_teach_blockers,
+    )
+
+    continuity: ContinuityDiff | None = None
+    if previous_article is not None:
+        prev_id, prev_title, cluster_id = previous_article
+        continuity = ContinuityDiff(
+            previousArticleId=prev_id,
+            previousTitle=prev_title,
+            eventClusterId=cluster_id,
+            whatChangedZh=f"相较前文「{prev_title[:48]}」，本篇从新信源补充了「{title[:48]}」的最新进展与传导细节。",
+            isSameEvent=True,
+        )
+
+    # Pick 1-2 representative sentences for 20s shadowing
+    shadow_ids: list[str] = []
+    if paragraphs:
+        shadow_ids.append("p1_s1")
+        if len(paragraphs) >= 2:
+            shadow_ids.append("p2_s1")
+
+    post_loop = PostReadingLoop(
+        comprehensionChecks=[
+            ComprehensionCheck(
+                questionZh=f"读完「{title[:42]}」后，文中论证最关键的焦点指向哪一维度？",
+                options=[
+                    f"围绕 {domain} 核心变量的结构性传导与约束变化",
+                    "与本文主题无关的短期噪音与花边消息",
+                ],
+                answerIndex=0,
+                explanationZh="一手情报应剥离情绪噪音，紧盯政策、流动性或技术约束的真实边际变化。",
+            )
+        ],
+        shadowingSentenceIds=shadow_ids,
+        transferPromptZh="用 1 句自己的话总结：如果明天市场/行业按本文逻辑演变，最先承压的环节是什么？",
+    )
+
+    # Proper nouns / acronyms excluded from FSRS ledger -> Ephemeral Glossary
+    ephemeral: list[EphemeralGlossItem] = []
+    seen_ephem: set[str] = set()
+    joined = " ".join(paragraphs)[:2000]
+    for ac in re.findall(r"\b[A-Z]{2,6}\b", joined):
+        if ac in seen_ephem or ac in ("THE", "AND", "FOR", "WITH", "THIS", "THAT"):
+            continue
+        seen_ephem.add(ac)
+        ephemeral.append(
+            EphemeralGlossItem(
+                term=ac,
+                zhGloss=f"{ac}（文中机构/专有缩写，临时参照无需入库记忆）",
+                category="proper_noun",
+            )
+        )
+        if len(ephemeral) >= 5:
+            break
+
+    return primer, continuity, post_loop, ephemeral, blocker_lemmas
 
 
 def _build_offline_annotation(
@@ -1502,9 +1721,13 @@ def _build_offline_annotation(
     domain: Domain,
     pool: CandidatePoolResult,
     folded_by_para: dict[int, str],
+    blocker_lemmas: set[str] | None = None,
+    bridge_map: dict[str, tuple[str, str]] | None = None,
 ) -> _LLMArticleAnnotation:
     candidates_by_para: dict[int, list[CandidateItem]] = {idx: [] for idx in range(len(paragraphs))}
     assigned_lemmas: set[str] = set()
+    blockers = blocker_lemmas or set()
+    bridges = bridge_map or {}
 
     # Load-balance candidates across all paragraphs up to MAX_TARGETS_PER_PARAGRAPH without duplicates
     for item in pool.candidates:
@@ -1545,20 +1768,38 @@ def _build_offline_annotation(
                     used_in_para.add(ckey)
                     gloss_hint = cand.zh_core_gloss or f"{cand.lemma}（语境核心词）"
                     mcq = _normalize_mcq_choices(cand.scaffold_tier, [], gloss_hint)
+                    triage: TriageRole
+                    infer_hint: str | None = None
+                    if ckey in bridges:
+                        triage = "CROSS_LINGUAL_BRIDGE"
+                    elif cand.bucket == "critical_review":
+                        triage = "IN_CONTEXT_FSRS"
+                    elif ckey in blockers:
+                        triage = "PRE_TEACH_BLOCKER"
+                    else:
+                        triage = "SELF_INFER"
+                        infer_hint = "Check the verb action and contrast signal in this sentence before tapping."
                     chosen.append(
                         _LLMTargetChoice(
                             lemma=cand.lemma,
                             charRange=span,
                             inlineGloss=gloss_hint if cand.scaffold_tier == 0 else "",
                             mcqChoices=mcq,
-                            etymologyOrTransfer=f"高频{domain}语境锚点",
+                            etymologyOrTransfer=(
+                                f"跨语锚点 {bridges[ckey][1]}" if ckey in bridges else f"高频{domain}语境锚点"
+                            ),
                             falseFriendNote=cand.false_friend_note,
+                            triageRole=triage,
+                            inferHint=infer_hint,
                         )
                     )
+            # Honest offline mode: NEVER emit fake "【要点直译】+ rawText" pseudo-translations!
             sent_plans.append(
                 _LLMSentencePlan(
                     sid=sid,
-                    zhTranslation=_deterministic_zh_translation(sent_text, lang),
+                    zhTranslation="",
+                    rhetoricRole=_detect_rhetoric_role(sent_text, s_idx, p_idx),
+                    hedgingNoteZh=_detect_hedging_note_zh(sent_text),
                     xray=build_deterministic_xray(sent_text),
                     selectedTargets=chosen,
                 )
@@ -1619,6 +1860,8 @@ async def annotate_article(
     concepts: list[ConceptLedgerRow] = []
     budget_per_1k = DEFAULT_BUDGET_PER_1K
     unlocked_kana: set[str] = set()
+    user_stage: LangStage = "L1_SKELETON" if lang == "en" else "L0_ICEBREAK"
+    previous_cluster_article: tuple[str, str, str] | None = None
     resolved_render_mode: RenderMode = render_mode or (
         "ATOMIC_HEADLINE" if lang in ("ja", "de") and len(clean_paras) == 1 and len(clean_paras[0]) < 120 else "FULL_ARTICLE"
     )
@@ -1633,6 +1876,26 @@ async def annotate_article(
         budget_per_1k = int(en_cfg.get("target_budget_per_1k", DEFAULT_BUDGET_PER_1K))
         ja_cfg = profile.lang_profile.get("ja", {})
         unlocked_kana = set(ja_cfg.get("unlocked_kana", []))
+        lang_cfg = profile.lang_profile.get(lang, {})
+        raw_stage = lang_cfg.get("stage")
+        if raw_stage in ("L0_ICEBREAK", "L1_SKELETON", "L2_FULL"):
+            user_stage = raw_stage
+        # Continuity diff: check if current article belongs to a same_event_cluster_id with a prior article
+        try:
+            curr_art = db.get_article(aid, user_id)
+            if curr_art is not None and curr_art.same_event_cluster_id:
+                cluster_rows = db.list_articles(
+                    user_id, cluster_id=curr_art.same_event_cluster_id, limit=10
+                )
+                prior = next((r for r in cluster_rows if r.id != aid), None)
+                if prior is not None:
+                    previous_cluster_article = (
+                        prior.id,
+                        prior.title,
+                        curr_art.same_event_cluster_id,
+                    )
+        except Exception:
+            previous_cluster_article = None
 
     pool = select_candidate_pool(
         clean_paras,
@@ -1645,37 +1908,163 @@ async def annotate_article(
     known_folded, folded_by_para = detect_folded_concepts(
         clean_paras, domain=domain, concepts=concepts
     )
+    coverage_summary = estimate_article_coverage(
+        clean_paras,
+        lang=lang,
+        stage=user_stage,
+        lexical_entries=lexical_entries,
+    )
+    bridge_map = _build_cross_lingual_bridge_map(concepts, lang)
+    primer, continuity_diff, post_loop, ephemeral_glossary, blocker_lemmas = (
+        _build_deterministic_five_zone_scaffolding(
+            title=resolved_title,
+            paragraphs=clean_paras,
+            lang=lang,
+            domain=domain,
+            pool=pool,
+            coverage=coverage_summary,
+            previous_article=previous_cluster_article,
+        )
+    )
 
+    t0_ai = time.monotonic()
     plan: _LLMArticleAnnotation | None = None
+    ai_meta: BundleAIMeta | None = None
+    llm_used_real = False
+
     if clean_paras and llm is not None and llm.is_available():
         candidate_lines = [
             f"- {c.lemma} (bucket={c.bucket}, tier={c.scaffold_tier}, gloss={c.zh_core_gloss or 'TBD'})"
             for c in pool.candidates
         ]
-        numbered_paras = "\n".join(
-            f"[p{idx + 1}] {para}" for idx, para in enumerate(clean_paras)
-        )
-        prompt = (
-            f"Annotate this {lang} {domain} article.\n"
-            f"Title: {title}\n"
-            f"Word count: {pool.word_count}. Strict ceiling: <= {MAX_BUDGET_PER_1K} targets per 1,000 words "
-            f"and <= {MAX_TARGETS_PER_PARAGRAPH} targets per paragraph.\n"
-            f"Candidate pool (<=35, NEVER pick outside this pool or Tier 3):\n"
-            + "\n".join(candidate_lines)
-            + f"\n\nParagraphs:\n{numbered_paras}"
-        )
-        try:
-            plan = await llm.generate_structured(
-                prompt,
-                _LLMArticleAnnotation,
-                system_instruction=(
-                    "You are an SLA annotator. Return JSON matching _LLMArticleAnnotation "
-                    "with concise Chinese thesis, causalChain, sentence zhTranslation, xray ranges, "
-                    "and selectedTargets from the candidate pool."
-                ),
+
+        # Parallel chunked annotation (<=4 paragraphs per chunk, 60s timeout & isolated fallback per chunk)
+        chunks: list[tuple[int, list[str]]] = [
+            (start, clean_paras[start : start + CHUNK_SIZE_PARAGRAPHS])
+            for start in range(0, len(clean_paras), CHUNK_SIZE_PARAGRAPHS)
+        ]
+
+        async def _annotate_chunk(
+            chunk_start: int, chunk_paras: list[str]
+        ) -> tuple[_LLMArticleAnnotation | None, Any | None]:
+            numbered_paras = "\n".join(
+                f"[p{chunk_start + offset + 1}] {para}"
+                for offset, para in enumerate(chunk_paras)
             )
-        except Exception:
-            plan = None
+            prompt = (
+                f"Annotate this {lang} {domain} article chunk (paragraphs p{chunk_start + 1}..p{chunk_start + len(chunk_paras)}).\n"
+                f"Title: {resolved_title}\n"
+                f"Estimated coverage: {coverage_summary.estimatedCoveragePct}% ({coverage_summary.difficultyBand}).\n"
+                f"Word count: {pool.word_count}. Strict ceiling: <= {MAX_BUDGET_PER_1K} targets per 1,000 words "
+                f"and <= {MAX_TARGETS_PER_PARAGRAPH} targets per paragraph.\n"
+                f"Candidate pool (<=35, NEVER pick outside this pool or Tier 3):\n"
+                + "\n".join(candidate_lines)
+                + f"\n\nParagraphs:\n{numbered_paras}"
+            )
+            sys_inst = (
+                "You are an SLA annotator. Return JSON matching _LLMArticleAnnotation "
+                "with concise Chinese thesis, causalChain, authentic sentence zhTranslation, "
+                "optional plainL2Paraphrase for dense sentences, rhetoricRole, hedgingNoteZh, xray ranges, "
+                "and selectedTargets from the candidate pool (with triageRole and leak-free inferHint for SELF_INFER)."
+            )
+            try:
+                if hasattr(llm, "generate_structured_with_meta"):
+                    res_val, meta_obj = await asyncio.wait_for(
+                        llm.generate_structured_with_meta(
+                            prompt,
+                            _LLMArticleAnnotation,
+                            purpose="batch",
+                            system_instruction=sys_inst,
+                        ),
+                        timeout=CHUNK_TIMEOUT_SEC,
+                    )
+                    return res_val, meta_obj
+                res_val = await asyncio.wait_for(
+                    llm.generate_structured(
+                        prompt,
+                        _LLMArticleAnnotation,
+                        system_instruction=sys_inst,
+                    ),
+                    timeout=CHUNK_TIMEOUT_SEC,
+                )
+                return res_val, None
+            except Exception:
+                return None, None
+
+        chunk_results = await asyncio.gather(
+            *(_annotate_chunk(st, cp) for st, cp in chunks)
+        )
+        merged_paras: list[_LLMParagraphPlan] = []
+        merged_thesis = ""
+        merged_chain: list[str] = []
+        last_meta: Any | None = None
+        any_chunk_failed = False
+
+        for (chunk_start, chunk_paras), (chunk_plan, chunk_meta) in zip(chunks, chunk_results):
+            if chunk_meta is not None:
+                last_meta = chunk_meta
+            if chunk_plan is not None and chunk_plan.paragraphs:
+                llm_used_real = True
+                if not merged_thesis and chunk_plan.coreThesis:
+                    merged_thesis = chunk_plan.coreThesis
+                if not merged_chain and chunk_plan.causalChain:
+                    merged_chain = chunk_plan.causalChain
+                merged_paras.extend(chunk_plan.paragraphs)
+            else:
+                any_chunk_failed = True
+                # Isolated per-chunk deterministic fallback (never wipes successful chunks!)
+                fallback_chunk = _build_offline_annotation(
+                    title=resolved_title,
+                    paragraphs=chunk_paras,
+                    lang=lang,
+                    domain=domain,
+                    pool=pool,
+                    folded_by_para={
+                        k - chunk_start: v
+                        for k, v in folded_by_para.items()
+                        if chunk_start <= k < chunk_start + len(chunk_paras)
+                    },
+                    blocker_lemmas=blocker_lemmas,
+                    bridge_map=bridge_map,
+                )
+                for local_idx, fp in enumerate(fallback_chunk.paragraphs):
+                    real_pid = f"p{chunk_start + local_idx + 1}"
+                    fixed_sents = [
+                        s.model_copy(update={"sid": f"{real_pid}_s{s_i + 1}"})
+                        for s_i, s in enumerate(fp.sentences)
+                    ]
+                    merged_paras.append(
+                        fp.model_copy(update={"pid": real_pid, "sentences": fixed_sents})
+                    )
+
+        if llm_used_real:
+            plan = _LLMArticleAnnotation(
+                coreThesis=merged_thesis,
+                causalChain=merged_chain,
+                paragraphs=merged_paras,
+            )
+            elapsed_ms = int(round((time.monotonic() - t0_ai) * 1000))
+            if last_meta is not None:
+                ai_meta = BundleAIMeta(
+                    provider=str(last_meta.provider),
+                    model=str(last_meta.model),
+                    purpose=str(last_meta.purpose),
+                    latencyMs=int(last_meta.latency_ms or elapsed_ms),
+                    isFallback=bool(last_meta.is_fallback or any_chunk_failed),
+                    fallbackReason=(
+                        last_meta.fallback_reason
+                        or ("partial_chunk_fallback" if any_chunk_failed else None)
+                    ),
+                )
+            else:
+                ai_meta = BundleAIMeta(
+                    provider=llm.provider_name,
+                    model=str(getattr(llm, "model", llm.provider_name)),
+                    purpose="batch",
+                    latencyMs=elapsed_ms,
+                    isFallback=any_chunk_failed,
+                    fallbackReason="partial_chunk_fallback" if any_chunk_failed else None,
+                )
 
     if plan is None or not plan.paragraphs:
         plan = _build_offline_annotation(
@@ -1685,9 +2074,20 @@ async def annotate_article(
             domain=domain,
             pool=pool,
             folded_by_para=folded_by_para,
+            blocker_lemmas=blocker_lemmas,
+            bridge_map=bridge_map,
+        )
+        ai_meta = BundleAIMeta(
+            provider="offline",
+            model="deterministic_sla",
+            purpose="batch",
+            latencyMs=int(round((time.monotonic() - t0_ai) * 1000)),
+            isFallback=True,
+            fallbackReason="offline_or_llm_unavailable",
         )
 
     priority_map = {c.lemma.strip().lower(): c.priority for c in pool.candidates}
+    cand_bucket_map = {c.lemma.strip().lower(): c.bucket for c in pool.candidates}
     plan_by_pid = {p.pid: p for p in plan.paragraphs}
 
     raw_paragraphs: list[StudyParagraph] = []
@@ -1738,11 +2138,15 @@ async def annotate_article(
                         continue
                     key = clean_lemma.lower()
                     row_tuple = pool.ledger_map.get(key)
-                    tier: ScaffoldTier = (
-                        compute_scaffold_tier(row_tuple[0].fsrs_stability)
-                        if row_tuple is not None
-                        else 0
-                    )
+                    if row_tuple is not None:
+                        row, _r_val = row_tuple
+                        if row.scaffold_tier == 3:
+                            continue
+                        tier: ScaffoldTier = compute_scaffold_tier(
+                            row.fsrs_stability, explicit_reps=row.explicit_reps
+                        )
+                    else:
+                        tier = 0
                     if tier == 3:
                         continue
                     gloss_hint = (
@@ -1755,6 +2159,21 @@ async def annotate_article(
                         or clean_lemma
                     )
                     gloss = gloss_hint if tier == 0 else ""
+
+                    # Deterministic DB-driven triage role override (never relies purely on LLM guess!)
+                    resolved_role: TriageRole | None = choice.triageRole
+                    if key in bridge_map:
+                        resolved_role = "CROSS_LINGUAL_BRIDGE"
+                    elif cand_bucket_map.get(key) == "critical_review":
+                        resolved_role = "IN_CONTEXT_FSRS"
+                    elif key in blocker_lemmas:
+                        resolved_role = "PRE_TEACH_BLOCKER"
+                    elif resolved_role is None:
+                        resolved_role = "SELF_INFER"
+
+                    clean_hint = _sanitize_infer_hint(
+                        choice.inferHint, gloss_hint, resolved_role
+                    )
                     raw_targets.append(
                         StudyTarget(
                             lemma=clean_lemma,
@@ -1764,14 +2183,28 @@ async def annotate_article(
                             mcqChoices=_normalize_mcq_choices(tier, choice.mcqChoices, gloss_hint),
                             etymologyOrTransfer=choice.etymologyOrTransfer,
                             falseFriendNote=choice.falseFriendNote,
+                            triageRole=resolved_role,
+                            inferHint=clean_hint,
+                            polysemyWarning=choice.polysemyWarning,
                         )
                     )
 
             a_start, a_end = timings_map.get(sid, (0.0, 0.0))
             zh_trans = (
                 s_plan.zhTranslation.strip()
-                if s_plan is not None and s_plan.zhTranslation.strip()
-                else _deterministic_zh_translation(raw_sent, lang)
+                if s_plan is not None and s_plan.zhTranslation and s_plan.zhTranslation.strip()
+                else ""
+            )
+            trans_status: TranslationStatus = "ready" if zh_trans else "pending"
+            rhetoric_role = (
+                s_plan.rhetoricRole
+                if s_plan is not None and s_plan.rhetoricRole is not None
+                else _detect_rhetoric_role(raw_sent, s_idx, p_idx)
+            )
+            hedging_note = (
+                s_plan.hedgingNoteZh
+                if s_plan is not None and s_plan.hedgingNoteZh
+                else _detect_hedging_note_zh(raw_sent)
             )
             study_sentences.append(
                 StudySentence(
@@ -1783,6 +2216,14 @@ async def annotate_article(
                     xray=clean_xray,
                     targets=raw_targets,
                     jaDeMorphology=clean_morph,
+                    plainL2Paraphrase=(
+                        s_plan.plainL2Paraphrase.strip()
+                        if s_plan is not None and s_plan.plainL2Paraphrase
+                        else None
+                    ),
+                    rhetoricRole=rhetoric_role,
+                    hedgingNoteZh=hedging_note,
+                    translationStatus=trans_status,
                 )
             )
 
@@ -1848,8 +2289,69 @@ async def annotate_article(
         audioTrack=audio_track,
         paragraphs=budgeted_paragraphs,
         triLingualRelayAttach=tri_lingual_relay,
+        aiMeta=ai_meta,
+        preReadingPrimer=primer if clean_paras else None,
+        continuityDiff=continuity_diff,
+        postReadingLoop=post_loop if clean_paras else None,
+        ephemeralGlossary=ephemeral_glossary or None,
+        coverageSummary=coverage_summary if clean_paras else None,
     )
     return StudyBundle.model_validate(bundle.model_dump(mode="json", by_alias=True))
+
+
+async def translate_sentence_realtime(
+    raw_text: str,
+    *,
+    lang: CoreLang = "en",
+    mode: str = "fast",
+    llm: LLMProvider | None = None,
+) -> tuple[str, str | None, TranslationStatus, dict[str, Any]]:
+    """On-demand authentic sentence translation + optional plain L2 paraphrase (fast/deep)."""
+    text = raw_text.strip()
+    if llm is not None and llm.is_available():
+        purpose = "deep" if mode == "deep" else "fast"
+        prompt = (
+            f"Translate this {lang} sentence into natural, accurate Chinese and also provide "
+            f"an optional simpler {lang} plainL2Paraphrase.\nSentence: {text}"
+        )
+        try:
+            if hasattr(llm, "generate_structured_with_meta"):
+                res, meta = await llm.generate_structured_with_meta(
+                    prompt,
+                    _RealtimeSentenceTranslation,
+                    purpose=purpose,
+                    system_instruction="Return valid JSON with zhTranslation and optional plainL2Paraphrase.",
+                )
+                return (
+                    res.zhTranslation.strip(),
+                    res.plainL2Paraphrase.strip() if res.plainL2Paraphrase else None,
+                    "ready",
+                    meta.model_dump(mode="json"),
+                )
+            res = await llm.generate_structured(
+                prompt,
+                _RealtimeSentenceTranslation,
+                system_instruction="Return valid JSON with zhTranslation and optional plainL2Paraphrase.",
+            )
+            return (
+                res.zhTranslation.strip(),
+                res.plainL2Paraphrase.strip() if res.plainL2Paraphrase else None,
+                "ready",
+                {"provider": llm.provider_name, "purpose": purpose, "is_fallback": False},
+            )
+        except Exception as exc:
+            return (
+                "",
+                None,
+                "fallback",
+                {"provider": "offline", "is_fallback": True, "error": str(exc)[:120]},
+            )
+    return (
+        "",
+        None,
+        "pending",
+        {"provider": "offline", "is_fallback": True, "reason": "llm_unavailable"},
+    )
 
 
 __all__ = [
@@ -1876,5 +2378,6 @@ __all__ = [
     "select_candidate_pool",
     "select_candidates_from_tokens",
     "split_into_sentences",
+    "translate_sentence_realtime",
     "validate_and_clamp_xray",
 ]

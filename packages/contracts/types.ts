@@ -21,6 +21,27 @@ export type Domain = "finance" | "politics" | "ai";
 export type ScaffoldTier = 0 | 1 | 2 | 3;
 export type InlineAssetKind = "figure" | "formula" | "table";
 export type SyntaxArcKind = "satzklammer" | "particle_predicate" | "modifier";
+export type TriageRole =
+  | "PRE_TEACH_BLOCKER"
+  | "SELF_INFER"
+  | "IN_CONTEXT_FSRS"
+  | "CROSS_LINGUAL_BRIDGE"
+  | "EPHEMERAL_GLOSS";
+export type RhetoricRole =
+  | "claim"
+  | "evidence"
+  | "concession"
+  | "counterargument"
+  | "implication"
+  | "background";
+export type TranslationStatus = "ready" | "pending" | "fallback";
+export type DifficultyBand = "comfort" | "i_plus_1" | "stretch" | "hardcore";
+export type AudioChapterKind = "primer" | "narration" | "relay";
+export type StudyPlanMode = "COMMUTE_10M" | "FOCUS_20M" | "DEEP_45M";
+export type ErrorCategoryTag =
+  | "morphology"
+  | "synonym_nuance"
+  | "syntax_structure";
 
 /** Half-open character span [start, end). */
 export type CharRange = [number, number];
@@ -67,6 +88,9 @@ export interface StudyTarget {
   mcqChoices: string[];
   etymologyOrTransfer: string | null;
   falseFriendNote: string | null;
+  triageRole?: TriageRole;
+  inferHint?: string;
+  polysemyWarning?: string;
 }
 
 export interface InlineAsset {
@@ -136,6 +160,10 @@ export interface StudySentence {
   xray: SentenceXray;
   targets: StudyTarget[];
   jaDeMorphology: JaDeMorphology | null;
+  plainL2Paraphrase?: string;
+  rhetoricRole?: RhetoricRole;
+  hedgingNoteZh?: string;
+  translationStatus?: TranslationStatus;
 }
 
 export interface StudyParagraph {
@@ -172,6 +200,77 @@ export interface TriLingualRelayAttach {
   deAtomic?: DeAtomic | null;
 }
 
+export interface BundleAIMeta {
+  provider: string;
+  model: string;
+  purpose: string;
+  latencyMs: number;
+  isFallback: boolean;
+  fallbackReason?: string | null;
+}
+
+export interface PreTeachBlocker {
+  lemma: string;
+  zhGloss: string;
+  whyBlockerZh: string;
+  exampleL2?: string | null;
+  pronunciationHint?: string | null;
+}
+
+export interface PreReadingPrimer {
+  schemaContextZh: string;
+  predictionQuestion: string;
+  preTeachBlockers: PreTeachBlocker[];
+  primerAudioKey?: string | null;
+  primerDurationSec?: number | null;
+  primerTranscriptZh?: string | null;
+}
+
+export interface ContinuityDiff {
+  previousArticleId: string;
+  previousTitle: string;
+  eventClusterId: string;
+  whatChangedZh: string;
+  isSameEvent: boolean;
+}
+
+export interface ComprehensionCheck {
+  questionZh: string;
+  options: string[];
+  answerIndex: number;
+  explanationZh: string;
+}
+
+export interface PostReadingLoop {
+  comprehensionChecks: ComprehensionCheck[];
+  shadowingSentenceIds: string[];
+  transferPromptZh: string;
+}
+
+export interface AudioChapter {
+  id: string;
+  kind: AudioChapterKind;
+  title: string;
+  r2Key: string;
+  durationSec: number;
+  startSec: number;
+}
+
+export interface EphemeralGlossItem {
+  term: string;
+  zhGloss: string;
+  category: "proper_noun" | "jargon" | "one_off";
+}
+
+export interface CoverageSummary {
+  estimatedCoveragePct: number;
+  coverageIsEstimated: boolean;
+  explicitSampleSize: number;
+  difficultyBand: DifficultyBand;
+  unknownTokenCount: number;
+  totalContentTokens: number;
+}
+
 export interface StudyBundle {
   bundleVersion: "1.0";
   articleId: string;
@@ -184,6 +283,13 @@ export interface StudyBundle {
   audioTrack?: AudioTrack | null;
   paragraphs: StudyParagraph[];
   triLingualRelayAttach?: TriLingualRelayAttach | null;
+  aiMeta?: BundleAIMeta;
+  preReadingPrimer?: PreReadingPrimer;
+  continuityDiff?: ContinuityDiff;
+  postReadingLoop?: PostReadingLoop;
+  audioChapters?: AudioChapter[];
+  ephemeralGlossary?: EphemeralGlossItem[];
+  coverageSummary?: CoverageSummary;
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +320,13 @@ export type SourceType =
   | "podcast_rss";
 export type PosOrKind = "vocab" | "collocation" | "syntax_pattern";
 export type TrackHint = "track_a_lang" | "track_b_domain" | "both";
-export type InboxStatus = "pending" | "prewarmed" | "resolved";
+export type InboxStatus =
+  | "pending"
+  | "processing"
+  | "prewarmed"
+  | "resolved"
+  | "failed";
+export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "aborted";
 export type FsrsRating = 1 | 2 | 3 | 4;
 
 export interface LangProfileConfig {
@@ -290,6 +402,10 @@ export interface StudyArticleRow {
   published_at: string | null;
   expires_at: string | null;
   created_at?: string | null;
+  updated_at?: string | null;
+  user_edited_at?: string | null;
+  deleted_at?: string | null;
+  bundle_updated_at?: string | null;
 }
 
 export interface LexicalLedgerRow {
@@ -311,6 +427,13 @@ export interface LexicalLedgerRow {
   last_review_at: string | null;
   next_review_at: string | null;
   fsrs_card_raw: Record<string, unknown>;
+  explicit_reps?: number;
+  implicit_reps?: number;
+  triage_origin?: string;
+  bridge_source_lang?: string | null;
+  error_category_tag?: string | null;
+  leech_rehab_count?: number;
+  updated_at?: string | null;
 }
 
 export interface ConceptLedgerRow {
@@ -339,6 +462,10 @@ export interface CommuteFlagRow {
   prewarmed_gold_card: Record<string, unknown> | null;
   inbox_status: InboxStatus;
   created_at?: string | null;
+  claimed_by?: string | null;
+  claim_expires_at?: string | null;
+  attempt_count?: number;
+  last_error?: string | null;
 }
 
 export interface DossierRow {
@@ -349,6 +476,8 @@ export interface DossierRow {
   domain: Domain;
   evolving_synthesis: string | null;
   updated_at?: string | null;
+  user_edited_at?: string | null;
+  deleted_at?: string | null;
 }
 
 export interface ThesisCardRow {
@@ -366,6 +495,58 @@ export interface ThesisCardRow {
   fsrs_card_raw: Record<string, unknown>;
   exported_md_at: string | null;
   created_at?: string | null;
+  updated_at?: string | null;
+  user_edited_at?: string | null;
+  deleted_at?: string | null;
+}
+
+export interface WorkerNodeRow {
+  node_id: string;
+  user_id: string;
+  display_name: string;
+  tailscale_url: string | null;
+  priority: number;
+  last_heartbeat_at: string;
+  status: "online" | "busy" | "degraded" | "offline";
+  capabilities_json: Record<string, unknown>;
+  updated_at?: string | null;
+}
+
+export interface WorkerJobRunRow {
+  job_id: string;
+  user_id: string;
+  job_key: string;
+  job_type: string;
+  owner_run_id: string;
+  status: JobStatus;
+  lease_expires_at: string;
+  checkpoint_json: Record<string, unknown>;
+  result_json?: Record<string, unknown> | null;
+  started_at: string;
+  finished_at?: string | null;
+  error_text?: string | null;
+}
+
+export interface JobAcceptedResponse {
+  job_id: string;
+  job_key: string;
+  job_type: string;
+  status: JobStatus;
+  owner_run_id: string;
+  already_running?: boolean;
+}
+
+export interface WorkerStatusResponse {
+  node_id: string;
+  display_name: string;
+  priority: number;
+  mode: "offline" | "live";
+  timezone: string;
+  last_scheduler_tick_at: string | null;
+  last_prewarmer_run_at: string | null;
+  last_fsrs_replay_at: string | null;
+  active_jobs: WorkerJobRunRow[];
+  nodes: WorkerNodeRow[];
 }
 
 // ---------------------------------------------------------------------------
@@ -374,10 +555,15 @@ export interface ThesisCardRow {
 
 export type FsrsEventKind =
   | "lookup"
+  | "unblur"
   | "slash_mastered"
   | "paragraph_pass"
+  | "read_unclicked"
   | "card_review"
   | "mcq_answer"
+  | "self_infer_correct"
+  | "self_infer_wrong"
+  | "pre_teach_seen"
   | "thesis_review";
 
 export interface FsrsEventItem {
@@ -389,6 +575,9 @@ export interface FsrsEventItem {
   rating?: FsrsRating | null;
   surface_form?: string | null;
   is_correct?: boolean | null;
+  error_category_tag?: ErrorCategoryTag | null;
+  bridge_source_lang?: CoreLang | null;
+  same_day_pre_taught?: boolean;
   created_at?: string | null;
 }
 
@@ -610,6 +799,7 @@ export interface EscapeCurvePoint {
   date: string;
   coverage_pct: number;
   articles_sampled: number;
+  coverage_is_estimated?: boolean;
   target_95: number;
   target_98: number;
 }
@@ -647,6 +837,33 @@ export interface DashboardMetricsResponse {
   concept_heatmap: ConceptHeatmapCell[];
   transfer_audit: TransferAuditSummary;
   kana_phonics_matrix: KanaPhonicsMatrix;
+  ai_stats?: Record<string, unknown>;
+}
+
+export interface DailyStudyPlanRow {
+  user_id: string;
+  plan_date: string;
+  mode: StudyPlanMode;
+  plan_json: Record<string, unknown>;
+  ai_meta?: Record<string, unknown>;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface TranslateSentenceRequest {
+  user_id?: string | null;
+  sentence_id: string;
+  raw_text?: string | null;
+  mode?: "fast" | "deep";
+}
+
+export interface TranslateSentenceResponse {
+  article_id: string;
+  sentence_id: string;
+  zh_translation: string;
+  plain_l2_paraphrase?: string | null;
+  translation_status: TranslationStatus;
+  ai_meta?: Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------

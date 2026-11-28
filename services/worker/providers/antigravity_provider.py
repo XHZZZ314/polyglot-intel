@@ -394,6 +394,9 @@ class AntigravityProvider(LLMProvider):
         prompt: str,
         system_instruction: str | None,
         schema_model: type[BaseModel] | None,
+        *,
+        image_bytes: bytes | None = None,
+        image_mime_type: str | None = None,
     ) -> str:
         if self.model.lower().startswith(DEPRECATED_GEMINI_MODEL_PREFIXES):
             raise ValueError(
@@ -407,18 +410,36 @@ class AntigravityProvider(LLMProvider):
                 "Antigravity local agent requires GEMINI_API_KEY / GOOGLE_API_KEY."
             )
         ga = importlib.import_module("google.antigravity")
-        cfg = ga.LocalAgentConfig(
-            model=self.model,
-            system_instructions=system_instruction,
-            capabilities=ga.CapabilitiesConfig(
+        retry_cfg = None
+        if hasattr(ga, "RetryConfig") and hasattr(ga, "ModelAPIRetryConfig"):
+            retry_cfg = ga.RetryConfig(
+                api_retry=ga.ModelAPIRetryConfig(max_retries=1),
+                model_output_retry=ga.ModelOutputRetryConfig(max_retries=0)
+                if hasattr(ga, "ModelOutputRetryConfig")
+                else None,
+            )
+        cfg_kwargs: dict[str, Any] = {
+            "model": self.model,
+            "system_instructions": system_instruction,
+            "capabilities": ga.CapabilitiesConfig(
                 enabled_tools=[],
                 enable_subagents=False,
             ),
-            response_schema=schema_model,
-            api_key=resolved_key,
-        )
+            "response_schema": schema_model,
+            "api_key": resolved_key,
+        }
+        if retry_cfg is not None:
+            cfg_kwargs["retry_config"] = retry_cfg
+        cfg = ga.LocalAgentConfig(**cfg_kwargs)
         async with ga.Agent(cfg) as agent:
-            resp = await agent.chat(prompt)
+            if image_bytes is not None and image_mime_type and hasattr(ga, "Image"):
+                chat_input: Any = [
+                    prompt,
+                    ga.Image(data=image_bytes, mime_type=image_mime_type),
+                ]
+            else:
+                chat_input = prompt
+            resp = await agent.chat(chat_input)
             if schema_model is not None and hasattr(resp, "structured_output"):
                 structured = await resp.structured_output()
                 if structured is not None:
@@ -553,9 +574,11 @@ class AntigravityProvider(LLMProvider):
             and self._has_local_antigravity()
         ):
             text = await self._invoke_local(
-                f"{prompt}\n[Attached {mime_type} image, {len(image_bytes)} bytes]",
+                prompt,
                 None,
                 None,
+                image_bytes=image_bytes,
+                image_mime_type=mime_type,
             )
             return text or offline_caption
 

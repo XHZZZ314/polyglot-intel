@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Check, Clock, Flag, Mic, Play, Sparkles } from "lucide-react";
+import { Check, Clock, Flag, Mic, Play, RefreshCw, Sparkles } from "lucide-react";
 import type {
   CommuteFlagRow,
   InboxStatus,
@@ -26,7 +26,9 @@ type FilterOption = "all" | InboxStatus;
 const FILTER_LABELS: Array<{ value: FilterOption; label: string }> = [
   { value: "all", label: "全部" },
   { value: "pending", label: "待整理" },
+  { value: "processing", label: "解析中" },
   { value: "prewarmed", label: "已有解析" },
+  { value: "failed", label: "需重试" },
   { value: "resolved", label: "已完成" },
 ];
 
@@ -36,10 +38,20 @@ const STATUS_META: Record<InboxStatus, { label: string; className: string }> = {
     className:
       "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]",
   },
+  processing: {
+    label: "解析中",
+    className:
+      "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]",
+  },
   prewarmed: {
     label: "已有解析",
     className:
       "bg-[var(--highlight-bg)] text-[var(--highlight-ink)] border-[var(--highlight-border)]",
+  },
+  failed: {
+    label: "解析失败",
+    className:
+      "bg-[var(--danger-soft)] text-[var(--danger)] border-[var(--danger-border)]",
   },
   resolved: {
     label: "已完成",
@@ -66,6 +78,7 @@ export function DeepDiveInbox({
 }: DeepDiveInboxProps) {
   const storeLocalVoiceMemos = useAppStore((s) => s.localVoiceMemos);
   const storePlayVoiceMemo = useAppStore((s) => s.playVoiceMemo);
+  const retryFlag = useAppStore((s) => s.retryFlag);
   const localVoiceMemos = propLocalVoiceMemos ?? storeLocalVoiceMemos;
   const onPlayVoiceMemo = propOnPlayVoiceMemo ?? storePlayVoiceMemo;
 
@@ -249,22 +262,38 @@ export function DeepDiveInbox({
                   >
                     查看原文
                   </button>
-                  <button
-                    type="button"
-                    disabled={flag.inbox_status === "resolved"}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void onResolveFlag(flag.id);
-                    }}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
-                      flag.inbox_status === "resolved"
-                        ? "bg-[var(--success-soft)] text-[var(--success)] border-[var(--success-border)] cursor-default"
-                        : "bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:text-[var(--success)] hover:border-[var(--success-border)] hover:bg-[var(--success-soft)]"
-                    }`}
-                  >
-                    <Check className="w-3 h-3" />
-                    {flag.inbox_status === "resolved" ? "已完成" : "标为完成"}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {flag.inbox_status === "failed" && (
+                      <button
+                        type="button"
+                        data-testid={`retry-flag-${flag.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void retryFlag(flag.id);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--danger-soft)] text-[var(--danger)] border border-[var(--danger-border)] hover:opacity-90 transition-opacity cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        重试解析
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={flag.inbox_status === "resolved"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onResolveFlag(flag.id);
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
+                        flag.inbox_status === "resolved"
+                          ? "bg-[var(--success-soft)] text-[var(--success)] border-[var(--success-border)] cursor-default"
+                          : "bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:text-[var(--success)] hover:border-[var(--success-border)] hover:bg-[var(--success-soft)]"
+                      }`}
+                    >
+                      <Check className="w-3 h-3" />
+                      {flag.inbox_status === "resolved" ? "已完成" : "标为完成"}
+                    </button>
+                  </div>
                 </div>
               </li>
             );

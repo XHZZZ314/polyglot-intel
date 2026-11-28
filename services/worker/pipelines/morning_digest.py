@@ -18,6 +18,7 @@ from providers.storage_r2 import (
     build_bundle_json_key,
     build_morning_radio_key,
 )
+from providers.storage_sync import StorageSyncMirror
 from providers.tts_provider import TTSProvider, TTSSegmentInput
 from schemas import (
     ArticleBundleResponse,
@@ -285,8 +286,21 @@ async def run_morning_digest(
     auto_archive_hours = int(profile.commute_prefs.get("auto_archive_hours", 72))
 
     due_entries = db.list_due_lexical_entries(
-        user_id, before=due_cutoff, lang="en", limit=MAX_DUE_TARGETS
+        user_id, before=due_cutoff, lang="en", limit=MAX_DUE_TARGETS * 2
     )
+    # M3 Leech rehab prioritization: pull up to 3 leech words (lapses >= 4) to front of morning digest
+    if due_entries:
+        leeches = [r for r in due_entries if r.lapses >= 4][:3]
+        leech_ids = {r.id for r in leeches}
+        others = [r for r in due_entries if r.id not in leech_ids]
+        due_entries = (leeches + others)[:MAX_DUE_TARGETS]
+        for leech in leeches:
+            try:
+                db.upsert_lexical_entry(
+                    leech.model_copy(update={"leech_rehab_count": leech.leech_rehab_count + 1})
+                )
+            except Exception:
+                pass
     bundle_lang: Literal["en", "ja", "de", "tri_relay"] = "en"
     if not due_entries:
         non_en_due = db.list_due_lexical_entries(
@@ -617,7 +631,20 @@ async def run_morning_digest(
     )
 
     r2.put_bytes(radio_key, tts_res.opus_bytes, content_type="audio/ogg")
-    r2.put_json(bundle_key, validated_bundle.model_dump(mode="json", by_alias=True))
+    bundle_dict = validated_bundle.model_dump(mode="json", by_alias=True)
+    r2.put_json(bundle_key, bundle_dict)
+    try:
+        import json as _json_mod
+
+        mirror = StorageSyncMirror(settings=cfg)
+        await mirror.mirror_article_active_cache(
+            user_id=user_id,
+            article_id=article_id,
+            bundle_json_bytes=_json_mod.dumps(bundle_dict, ensure_ascii=False).encode("utf-8"),
+            narration_opus_bytes=tts_res.opus_bytes,
+        )
+    except Exception:
+        pass
 
     article_row = db.upsert_article(
         StudyArticleRow(

@@ -14,13 +14,21 @@ import uuid
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from auth import TokenBucketRateLimiter, WorkerAuthMiddleware
 from config import DEFAULT_USER_ID, UserCognitiveProfile, WorkerSettings, get_settings
 from db.supabase_client import (
     DatabaseStore,
     _deterministic_flag_id,
     create_db_client,
     normalize_utc_dt,
+)
+from job_runner import JobContext, JobRunner
+from pipelines.daily_planner import generate_daily_study_plan
+from pipelines.error_profiler import (
+    apply_error_profile_recommendation,
+    build_error_profile_advisory,
 )
 from pipelines.flag_prewarmer import (
     build_offline_track_a,
@@ -34,18 +42,35 @@ from pipelines.ingest_funnel import (
     ingest_url,
     run_ingest_pipeline,
 )
+from pipelines.metrics_snapshot import (
+    build_dashboard_metrics_response,
+    record_reading_session,
+    refresh_daily_metrics_snapshot,
+)
 from pipelines.morning_digest import run_morning_digest
+from pipelines.morphology import morphology_capabilities
+from pipelines.podcast_feed import (
+    PODCAST_BUCKET,
+    build_podcast_public_url,
+    configure_r2_abort_multipart_lifecycle,
+    publish_podcast_feed,
+)
+from pipelines.sla_annotator import translate_sentence_realtime
 from providers.antigravity_provider import AntigravityProvider
 from providers.gemini_api_provider import GeminiAPIProvider
 from providers.llm_base import LLMProvider
+from providers.model_router import ModelRouter, RoutingConfig
+from providers.secret_store import EndpointNotTrustedError
 from providers.storage_r2 import (
     R2StorageBackend,
     build_memo_audio_key,
     create_r2_store,
     validate_r2_key,
 )
+from providers.storage_sync import StorageSyncMirror
 from providers.transcribe_provider import TranscribeProvider
 from providers.tts_provider import TTSProvider
+from scheduler import WorkerScheduler
 from schemas import (
     ArticleBundleResponse,
     ArticleListResponse,
@@ -56,12 +81,15 @@ from schemas import (
     CoreLang,
     CreateCommuteFlagRequest,
     CreateCommuteFlagResponse,
+    DailyMetricsSnapshotRow,
+    DailyStudyPlanRow,
     DashboardMetricsResponse,
     Domain,
     DossierListResponse,
     DossierPurifyRequest,
     DossierPurifyResponse,
     DossierRow,
+    ErrorProfileAdvisoryResponse,
     EscapeCurvePoint,
     ExportMarkdownResponse,
     FsrsEventsRequest,
@@ -71,26 +99,33 @@ from schemas import (
     InboxStatus,
     IngestBookmarkletRequest,
     IngestUrlRequest,
+    JobAcceptedResponse,
     KanaPhonicsMatrix,
     LexicalLedgerRow,
     MetabolizeResponse,
+    ReadingSessionTelemetryRequest,
     RunFlagPrewarmerResponse,
     RunIngestRequest,
     RunIngestResponse,
     ScissorsMetricPoint,
     StudyArticleRow,
     StudyBundle,
+    StudyPlanMode,
     ThesisCardRow,
     TrackARequest,
     TrackAResponse,
     TrackBRequest,
     TrackBResponse,
     TransferAuditSummary,
+    TranslateSentenceRequest,
+    TranslateSentenceResponse,
     TtsPreviewRequest,
     TtsPreviewResponse,
     UpdateArticleRequest,
     UpdateCommuteFlagRequest,
     UserScopedRequest,
+    WorkerJobRunRow,
+    WorkerStatusResponse,
 )
 
 _CORS_ORIGINS: list[str] = [
@@ -279,6 +314,8 @@ def create_app(
     feed_fetcher: Any | None = None,
     audio_fetcher: Any | None = None,
     docling_converter: Any | None = None,
+    rate_limiter: TokenBucketRateLimiter | None = None,
+    start_scheduler: bool | None = None,
 ) -> FastAPI:
     """Create configured FastAPI app with dependency injection for offline/test and live modes."""
     cfg = settings or get_settings()
@@ -286,6 +323,8 @@ def create_app(
     _state: dict[str, Any] = {
         "db": db,
         "r2": r2,
+        "job_runner": None,
+        "scheduler": None,
     }
 
     def _get_db() -> DatabaseStore:
@@ -304,23 +343,173 @@ def create_app(
         backend="offline" if cfg.is_offline_mode else "auto",
     )
     transcribe_provider = transcribe or TranscribeProvider(settings=cfg)
+    sync_mirror = StorageSyncMirror(settings=cfg)
+    model_router = ModelRouter(
+        settings=cfg,
+        tts_provider=tts_provider,
+        transcribe_provider=transcribe_provider,
+    )
+    if llm is None and llm_provider is not None:
+        llm_provider = model_router
     fsrs = fsrs_engine or FSRS6Engine()
+
+    def _hydrate_router_from_db(uid: str) -> None:
+        try:
+            saved = _get_db().get_ai_routing_config(uid)
+            routing_raw = saved.get("routing_json") or {}
+            if routing_raw:
+                parsed = RoutingConfig.model_validate(
+                    {**routing_raw, "config_version": int(saved.get("config_version", 1))}
+                )
+                model_router.update_routing_config(parsed)
+        except Exception:
+            pass
+
+    def _get_job_runner() -> JobRunner:
+        if _state["job_runner"] is None:
+            _state["job_runner"] = JobRunner(_get_db(), cfg)
+        return _state["job_runner"]
+
+    def _make_daily_pipeline_runner(uid: str):
+        async def _run_daily(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="ingest")
+            ingest_res = await run_ingest_pipeline(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                max_l2=3,
+                llm=llm_provider,
+                tts=tts_provider,
+                transcribe=transcribe_provider,
+                fsrs_engine=fsrs,
+                settings=cfg,
+                feed_fetcher=feed_fetcher,
+                audio_fetcher=audio_fetcher,
+                docling_converter=docling_converter,
+            )
+            ctx.update_checkpoint(stage="digest", l2_count=ingest_res.l2_count)
+            digest_res = await run_morning_digest(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                llm=llm_provider,
+                tts=tts_provider,
+                settings=cfg,
+            )
+            ctx.update_checkpoint(stage="metabolize", digest_article_id=digest_res.article.id)
+            expired = _get_db().metabolize_expired_articles(uid)
+            audio_keys = [item[1] for item in expired if item[1]]
+            purged_keys: list[str] = []
+            if audio_keys:
+                try:
+                    purged_keys = _get_r2().delete_objects(audio_keys)
+                except Exception:
+                    purged_keys = []
+            for archived_id, _ in expired:
+                try:
+                    await sync_mirror.purge_article_active_cache(uid, archived_id)
+                except Exception:
+                    pass
+            ctx.update_checkpoint(stage="podcast_feed")
+            podcast_url: str | None = None
+            try:
+                pod_res = await publish_podcast_feed(
+                    _get_db(),
+                    _get_r2(),
+                    user_id=uid,
+                    settings=cfg,
+                )
+                podcast_url = pod_res.feed_url
+            except Exception:
+                podcast_url = None
+            ctx.update_checkpoint(stage="plan_and_metrics")
+            try:
+                await generate_daily_study_plan(
+                    _get_db(), user_id=uid, mode="FOCUS_20M", fsrs_engine=fsrs
+                )
+                refresh_daily_metrics_snapshot(
+                    _get_db(),
+                    _get_r2(),
+                    user_id=uid,
+                    ai_stats=model_router.get_ai_stats_snapshot(),
+                )
+            except Exception:
+                pass
+            ctx.update_checkpoint(stage="done")
+            return {
+                "ingest": ingest_res.model_dump(mode="json"),
+                "digest_article_id": digest_res.article.id,
+                "archived_ids": [item[0] for item in expired],
+                "purged_audio_keys": purged_keys,
+                "podcast_feed_url": podcast_url,
+            }
+
+        return _run_daily
+
+    async def _periodic_prewarm(uid: str, _owner_run_id: str) -> int:
+        try:
+            await sync_mirror.consume_mobile_uploaded_bundles(
+                _get_db(), _get_r2(), user_id=uid
+            )
+        except Exception:
+            pass
+        res = await run_flag_prewarmer(
+            _get_db(),
+            _get_r2(),
+            user_id=uid,
+            llm=llm_provider,
+            transcribe=transcribe_provider,
+            settings=cfg,
+            sync_mirror=sync_mirror,
+        )
+        return res.processed_count
+
+    def _get_scheduler() -> WorkerScheduler:
+        if _state["scheduler"] is None:
+            _state["scheduler"] = WorkerScheduler(
+                db=_get_db(),
+                settings=cfg,
+                job_runner=_get_job_runner(),
+                fsrs_engine=fsrs,
+                daily_pipeline_factory=_make_daily_pipeline_runner,
+                prewarm_runner=_periodic_prewarm,
+            )
+        return _state["scheduler"]
+
+    should_start_scheduler = (
+        cfg.enable_background_scheduler if start_scheduler is None else start_scheduler
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         application.state.db = _get_db()
         application.state.r2 = _get_r2()
+        _hydrate_router_from_db(cfg.user_id)
+        application.state.job_runner = _get_job_runner()
+        application.state.scheduler = _get_scheduler()
+        if should_start_scheduler:
+            application.state.scheduler.start()
         try:
             yield
         finally:
+            if _state["scheduler"] is not None:
+                await _state["scheduler"].stop()
+            if _state["job_runner"] is not None:
+                await _state["job_runner"].shutdown()
             if owns_db and _state["db"] is not None:
                 _state["db"].close()
                 _state["db"] = None
 
     app = FastAPI(
         title="Polyglot Intel Local Worker API",
-        version="1.0.0",
+        version="3.0.0",
         lifespan=lifespan,
+    )
+    # Auth runs inside CORS so 401/403/429 responses retain CORS headers for web clients
+    app.add_middleware(
+        WorkerAuthMiddleware,
+        settings=cfg,
+        rate_limiter=rate_limiter,
     )
     app.add_middleware(
         CORSMiddleware,
@@ -334,6 +523,7 @@ def create_app(
     app.state.db = db
     app.state.r2 = r2
     app.state.llm = llm_provider
+    app.state.model_router = model_router
     app.state.tts = tts_provider
     app.state.transcribe = transcribe_provider
     app.state.fsrs_engine = fsrs
@@ -511,17 +701,22 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    # 7. POST /api/pipelines/run-ingest
-    @app.post("/api/pipelines/run-ingest", response_model=RunIngestResponse)
+    # 7. POST /api/pipelines/run-ingest (202 Accepted + job_id via JobRunner; ?sync=true for direct wait)
+    @app.post("/api/pipelines/run-ingest")
     async def api_run_ingest(
         req: RunIngestRequest | None = Body(default=None),
-    ) -> RunIngestResponse:
+        sync: bool = Query(default=False),
+    ) -> Response:
         uid = _validate_uuid_param(
             req.user_id if req else None, default=cfg.user_id, label="user_id"
         )
         max_l2 = req.max_l2 if req else 3
-        try:
-            return await run_ingest_pipeline(
+        if max_l2 < 1:
+            raise HTTPException(status_code=422, detail="max_l2 must be >= 1")
+
+        async def _exec(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="ingest", max_l2=max_l2)
+            res = await run_ingest_pipeline(
                 _get_db(),
                 _get_r2(),
                 user_id=uid,
@@ -535,38 +730,92 @@ def create_app(
                 audio_fetcher=audio_fetcher,
                 docling_converter=docling_converter,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            ctx.update_checkpoint(stage="done", l2_count=res.l2_count)
+            return res.model_dump(mode="json")
 
-    # 8. POST /api/pipelines/run-morning-digest
-    @app.post("/api/pipelines/run-morning-digest", response_model=ArticleBundleResponse)
+        if sync:
+            try:
+                res = await run_ingest_pipeline(
+                    _get_db(),
+                    _get_r2(),
+                    user_id=uid,
+                    max_l2=max_l2,
+                    llm=llm_provider,
+                    tts=tts_provider,
+                    transcribe=transcribe_provider,
+                    fsrs_engine=fsrs,
+                    settings=cfg,
+                    feed_fetcher=feed_fetcher,
+                    audio_fetcher=audio_fetcher,
+                    docling_converter=docling_converter,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
+
+        accepted = await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_adhoc_job_key(uid, "run_ingest"),
+            job_type="run_ingest",
+            runner=_exec,
+        )
+        return JSONResponse(status_code=202, content=accepted.model_dump(mode="json"))
+
+    # 8. POST /api/pipelines/run-morning-digest (202 Accepted + job_id)
+    @app.post("/api/pipelines/run-morning-digest")
     async def api_run_morning_digest(
         req: UserScopedRequest | None = Body(default=None),
-    ) -> ArticleBundleResponse:
+        sync: bool = Query(default=False),
+    ) -> Response:
         uid = _validate_uuid_param(
             req.user_id if req else None, default=cfg.user_id, label="user_id"
-        )
-        return await run_morning_digest(
-            _get_db(),
-            _get_r2(),
-            user_id=uid,
-            llm=llm_provider,
-            tts=tts_provider,
-            settings=cfg,
         )
 
-    # 9. POST /api/pipelines/run-flag-prewarmer
-    @app.post(
-        "/api/pipelines/run-flag-prewarmer", response_model=RunFlagPrewarmerResponse
-    )
+        async def _exec(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="morning_digest")
+            res = await run_morning_digest(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                llm=llm_provider,
+                tts=tts_provider,
+                settings=cfg,
+            )
+            ctx.update_checkpoint(stage="done", article_id=res.article.id)
+            return res.model_dump(mode="json")
+
+        if sync:
+            res = await run_morning_digest(
+                _get_db(),
+                _get_r2(),
+                user_id=uid,
+                llm=llm_provider,
+                tts=tts_provider,
+                settings=cfg,
+            )
+            return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
+
+        accepted = await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_adhoc_job_key(uid, "run_morning_digest"),
+            job_type="run_morning_digest",
+            runner=_exec,
+        )
+        return JSONResponse(status_code=202, content=accepted.model_dump(mode="json"))
+
+    # 9. POST /api/pipelines/run-flag-prewarmer (202 Accepted + job_id)
+    @app.post("/api/pipelines/run-flag-prewarmer")
     async def api_run_flag_prewarmer(
         req: UserScopedRequest | None = Body(default=None),
-    ) -> RunFlagPrewarmerResponse:
+        sync: bool = Query(default=False),
+    ) -> Response:
         uid = _validate_uuid_param(
             req.user_id if req else None, default=cfg.user_id, label="user_id"
         )
-        try:
-            return await run_flag_prewarmer(
+
+        async def _exec(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="flag_prewarmer")
+            res = await run_flag_prewarmer(
                 _get_db(),
                 _get_r2(),
                 user_id=uid,
@@ -574,29 +823,236 @@ def create_app(
                 transcribe=transcribe_provider,
                 settings=cfg,
             )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
+            ctx.update_checkpoint(stage="done", processed_count=res.processed_count)
+            return res.model_dump(mode="json")
 
-    # 10. POST /api/pipelines/metabolize
-    @app.post("/api/pipelines/metabolize", response_model=MetabolizeResponse)
-    def api_metabolize(
+        if sync:
+            try:
+                res = await run_flag_prewarmer(
+                    _get_db(),
+                    _get_r2(),
+                    user_id=uid,
+                    llm=llm_provider,
+                    transcribe=transcribe_provider,
+                    settings=cfg,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            return JSONResponse(status_code=200, content=res.model_dump(mode="json"))
+
+        accepted = await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_adhoc_job_key(uid, "run_flag_prewarmer"),
+            job_type="run_flag_prewarmer",
+            runner=_exec,
+        )
+        return JSONResponse(status_code=202, content=accepted.model_dump(mode="json"))
+
+    # 10. POST /api/pipelines/metabolize (202 Accepted + job_id)
+    @app.post("/api/pipelines/metabolize")
+    async def api_metabolize(
         req: UserScopedRequest | None = Body(default=None),
-    ) -> MetabolizeResponse:
+        sync: bool = Query(default=False),
+    ) -> Response:
         uid = _validate_uuid_param(
             req.user_id if req else None, default=cfg.user_id, label="user_id"
         )
-        expired = _get_db().metabolize_expired_articles(uid)
-        archived_ids = [item[0] for item in expired]
-        audio_keys = [item[1] for item in expired if item[1]]
-        purged_keys: list[str] = []
-        if audio_keys:
-            try:
-                purged_keys = _get_r2().delete_objects(audio_keys)
-            except Exception:
-                purged_keys = []
-        return MetabolizeResponse(
-            archived_ids=archived_ids, purged_audio_keys=purged_keys
+
+        async def _do_metabolize() -> MetabolizeResponse:
+            expired = _get_db().metabolize_expired_articles(uid)
+            archived_ids = [item[0] for item in expired]
+            audio_keys = [item[1] for item in expired if item[1]]
+            purged_keys: list[str] = []
+            if audio_keys:
+                try:
+                    purged_keys = _get_r2().delete_objects(audio_keys)
+                except Exception:
+                    purged_keys = []
+            for archived_id, _ in expired:
+                try:
+                    await sync_mirror.purge_article_active_cache(uid, archived_id)
+                except Exception:
+                    pass
+            return MetabolizeResponse(
+                archived_ids=archived_ids, purged_audio_keys=purged_keys
+            )
+
+        if sync:
+            return JSONResponse(
+                status_code=200, content=(await _do_metabolize()).model_dump(mode="json")
+            )
+
+        async def _exec(ctx: JobContext) -> dict[str, Any]:
+            ctx.update_checkpoint(stage="metabolize")
+            res = await _do_metabolize()
+            ctx.update_checkpoint(stage="done", archived=len(res.archived_ids))
+            return res.model_dump(mode="json")
+
+        accepted = await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_adhoc_job_key(uid, "metabolize"),
+            job_type="metabolize",
+            runner=_exec,
         )
+        return JSONResponse(status_code=202, content=accepted.model_dump(mode="json"))
+
+    # 10b. POST /api/pipelines/run-daily (Unified full daily pipeline via JobRunner -> 202 + job_id)
+    @app.post(
+        "/api/pipelines/run-daily",
+        status_code=202,
+        response_model=JobAcceptedResponse,
+    )
+    async def api_run_daily(
+        req: UserScopedRequest | None = Body(default=None),
+    ) -> JobAcceptedResponse:
+        uid = _validate_uuid_param(
+            req.user_id if req else None, default=cfg.user_id, label="user_id"
+        )
+        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return await _get_job_runner().submit_job(
+            user_id=uid,
+            job_key=JobRunner.build_daily_job_key(uid, date_str),
+            job_type="daily_pipeline",
+            runner=_make_daily_pipeline_runner(uid),
+            initial_checkpoint={"date": date_str, "trigger": "manual"},
+        )
+
+    # 10c. GET /api/jobs/{job_id}
+    @app.get("/api/jobs/{job_id}", response_model=WorkerJobRunRow)
+    def api_get_job(
+        job_id: str,
+        user_id: str | None = Query(default=None),
+    ) -> WorkerJobRunRow:
+        jid = _validate_uuid_param(job_id, label="job_id")
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        row = _get_job_runner().get_job(jid, uid)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Job {jid} not found")
+        return row
+
+    # 10d. GET /api/worker/status
+    @app.get("/api/worker/status", response_model=WorkerStatusResponse)
+    def api_worker_status(
+        user_id: str | None = Query(default=None),
+    ) -> WorkerStatusResponse:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        return _get_scheduler().get_status(uid)
+
+    # 10e. GET /api/worker/models (M2 model discovery across Google + OpenAI-compat + custom)
+    @app.get("/api/worker/models")
+    async def api_worker_models() -> dict[str, Any]:
+        return await model_router.discover_models()
+
+    # 10f. GET /api/worker/ai-config (Sanitized 5-slot routing + masked local secrets + circuits)
+    @app.get("/api/worker/ai-config")
+    def api_get_ai_config(
+        user_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        _hydrate_router_from_db(uid)
+        payload = model_router.get_sanitized_config()
+        payload["morphology"] = morphology_capabilities()
+        return payload
+
+    # 10g. POST /api/worker/ai-config (Update 5-slot routing + local-only secrets + trusted base_url)
+    @app.post("/api/worker/ai-config")
+    def api_update_ai_config(
+        body: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        uid = _validate_uuid_param(body.get("user_id"), default=cfg.user_id, label="user_id")
+        routing_payload = body.get("routing") or {}
+        approve_base_url = bool(body.get("approve_openai_base_url", False))
+        gemini_key = body.get("gemini_api_key")
+        openai_key = body.get("openai_compat_api_key")
+
+        try:
+            merged_routing = {**model_router.config.model_dump(mode="json"), **routing_payload}
+            candidate_cfg = RoutingConfig.model_validate(merged_routing)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid routing config: {exc}") from exc
+
+        # Enforce TrustedEndpointStore SSRF guard before persisting any OpenAI-compat base_url
+        urls_to_check: list[str] = []
+        if candidate_cfg.openai_compat_base_url:
+            urls_to_check.append(candidate_cfg.openai_compat_base_url)
+        for slot in ("fast", "batch", "deep"):
+            tgt = getattr(candidate_cfg, slot)
+            if tgt.provider == "openai_compat" and tgt.base_url:
+                urls_to_check.append(tgt.base_url)
+
+        for raw_url in urls_to_check:
+            if not model_router.trusted_endpoints.is_allowed(raw_url):
+                if approve_base_url:
+                    try:
+                        model_router.trusted_endpoints.approve_origin(raw_url)
+                    except EndpointNotTrustedError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Untrusted OpenAI-compatible base_url {raw_url!r}. "
+                            "Explicitly confirm approve_openai_base_url=true on this trusted host."
+                        ),
+                    )
+
+        updated_cfg = model_router.update_routing_config(
+            candidate_cfg,
+            gemini_api_key=gemini_key if isinstance(gemini_key, str) else None,
+            openai_compat_api_key=openai_key if isinstance(openai_key, str) else None,
+            approve_openai_base_url=approve_base_url,
+        )
+        # Persist ONLY non-secret routing config to DB (keys stay in OS keyring / local 0600 file!)
+        _get_db().upsert_ai_routing_config(
+            uid,
+            updated_cfg.model_dump(mode="json"),
+            config_version=updated_cfg.config_version,
+        )
+        out = model_router.get_sanitized_config()
+        out["morphology"] = morphology_capabilities()
+        return out
+
+    # 10h. GET /api/worker/podcast-url (Private-token RSS subscription URL + R2 lifecycle check)
+    @app.get("/api/worker/podcast-url")
+    def api_get_podcast_url(
+        user_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        row = _get_db().get_ai_routing_config(uid)
+        token = str(row["podcast_feed_token"])
+        is_live = not cfg.is_offline_mode and bool(cfg.supabase_url) and bool(cfg.supabase_service_role_key)
+        feed_url = build_podcast_public_url(
+            supabase_url=cfg.supabase_url,
+            feed_token=token,
+            offline_mode=not is_live,
+        )
+        return {
+            "feed_url": feed_url,
+            "bucket": PODCAST_BUCKET,
+            "token_preview": f"{token[:6]}...{token[-4:]}" if len(token) >= 12 else "****",
+            "r2_lifecycle": configure_r2_abort_multipart_lifecycle(_get_r2()),
+        }
+
+    # 10i. POST /api/worker/podcast-token/rotate (Rotate private podcast RSS token & republish)
+    @app.post("/api/worker/podcast-token/rotate")
+    async def api_rotate_podcast_token(
+        req: UserScopedRequest | None = Body(default=None),
+    ) -> dict[str, Any]:
+        uid = _validate_uuid_param(
+            req.user_id if req else None, default=cfg.user_id, label="user_id"
+        )
+        new_token = _get_db().rotate_podcast_feed_token(uid)
+        pub = await publish_podcast_feed(
+            _get_db(),
+            _get_r2(),
+            user_id=uid,
+            settings=cfg,
+        )
+        return {
+            "feed_url": pub.feed_url,
+            "item_count": pub.item_count,
+            "token_preview": f"{new_token[:6]}...{new_token[-4:]}",
+        }
 
     # 11. GET /api/commute/inbox
     @app.get("/api/commute/inbox", response_model=CommuteInboxResponse)
@@ -939,6 +1395,13 @@ def create_app(
 
         markdown = _build_dossier_markdown(dossier, cards, articles_by_id, exported_at)
         target_path.write_text(markdown, encoding="utf-8")
+        try:
+            import asyncio
+
+            loop = asyncio.get_running_loop()
+            loop.create_task(sync_mirror.mirror_vault_markdown(uid, safe_slug, markdown))
+        except RuntimeError:
+            pass
 
         for card in cards:
             _get_db().update_thesis_card(
@@ -951,105 +1414,142 @@ def create_app(
             exported_md_at=exported_at,
         )
 
-    # 20. GET /api/dashboard/metrics
+    # 20. GET /api/dashboard/metrics (M3 real daily_metrics_snapshots — ZERO synthetic formulas!)
     @app.get("/api/dashboard/metrics", response_model=DashboardMetricsResponse)
     def api_dashboard_metrics(
         user_id: str | None = Query(default=None),
     ) -> DashboardMetricsResponse:
         uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
-        profile = _get_db().get_user_profile(uid)
-        lexical = _get_db().list_lexical_entries(uid)
-        concepts = _get_db().list_concepts(uid)
-        articles = _get_db().list_articles(uid, limit=200)
-
-        total_lemmas = len(lexical)
-        tier3_mastered = sum(1 for row in lexical if row.scaffold_tier == 3)
-        if total_lemmas > 0:
-            stabilities = [float(row.fsrs_stability) for row in lexical]
-            median_half_life = round(float(statistics.median(stabilities)), 2)
-            non_en = sum(1 for row in lexical if row.lang != "en")
-            cross_lingual_pct = round((non_en / total_lemmas) * 100.0, 1)
-        else:
-            median_half_life = 0.0
-            cross_lingual_pct = 0.0
-
-        # Concept heatmap across (lang x domain x depth_level)
-        present_langs_by_domain: dict[Domain, set[CoreLang]] = {}
-        for art in articles:
-            if art.lang in ("en", "ja", "de"):
-                present_langs_by_domain.setdefault(art.domain, set()).add(art.lang)
-
-        heatmap_counts: dict[tuple[CoreLang, Domain, int], int] = {}
-        for concept in concepts:
-            active_langs: set[CoreLang] = set()
-            for lg in ("en", "ja", "de"):
-                if (concept.trilingual_terms.get(lg) or "").strip():
-                    active_langs.add(lg)  # type: ignore[arg-type]
-            if not active_langs:
-                active_langs = present_langs_by_domain.get(concept.domain, {"en"})
-            for lg in active_langs:
-                key = (lg, concept.domain, int(concept.depth_level))
-                heatmap_counts[key] = heatmap_counts.get(key, 0) + 1
-
-        concept_heatmap = [
-            ConceptHeatmapCell(
-                lang=lg,
-                domain=dom,
-                depth_level=depth,
-                count=heatmap_counts.get((lg, dom, depth), 0),
-            )
-            for lg in ("en", "ja", "de")
-            for dom in ("finance", "politics", "ai")
-            for depth in (1, 2, 3)
-        ]
-
-        # Escape curve & scissors metrics computed from articles & lexical coverage
-        known_ratio = (tier3_mastered / total_lemmas) if total_lemmas else 0.0
-        # Approximate baseline comprehension coverage anchored on known Tier 3 + Tier 2 ratio
-        tier2_plus = (
-            sum(1 for r in lexical if r.scaffold_tier >= 2) / total_lemmas
-            if total_lemmas
-            else 0.0
+        return build_dashboard_metrics_response(
+            _get_db(),
+            _get_r2(),
+            user_id=uid,
+            ai_stats=model_router.get_ai_stats_snapshot(),
         )
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        coverage_pct = round(min(99.5, 82.0 + known_ratio * 12.0 + tier2_plus * 5.0), 1)
-        scaffolds_per_1k = round(max(2.0, 12.0 - known_ratio * 6.0), 1)
-        reading_wpm = round(140.0 + known_ratio * 85.0, 1)
-        escape_curve = [
-            EscapeCurvePoint(
-                date=today_str,
-                coverage_pct=coverage_pct,
-                articles_sampled=len(articles),
-            )
-        ]
-        scissors_metrics = [
-            ScissorsMetricPoint(
-                date=today_str,
-                scaffolds_per_1k=scaffolds_per_1k,
-                reading_wpm=reading_wpm,
-            )
-        ]
 
-        lang_prof = profile.lang_profile if profile else {}
-        unlocked_kana = list((lang_prof.get("ja") or {}).get("unlocked_kana", []))
-        unlocked_phonemes = list((lang_prof.get("de") or {}).get("unlocked_phonemes", []))
+    # 20b. GET /api/plans/today (M3 daily adaptive study planner: 10m / 20m / 45m)
+    @app.get("/api/plans/today", response_model=DailyStudyPlanRow)
+    async def api_daily_study_plan(
+        user_id: str | None = Query(default=None),
+        mode: StudyPlanMode = Query(default="FOCUS_20M"),
+    ) -> DailyStudyPlanRow:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        return await generate_daily_study_plan(
+            _get_db(),
+            user_id=uid,
+            mode=mode,
+            llm=llm_provider,
+            fsrs_engine=fsrs,
+        )
 
-        return DashboardMetricsResponse(
-            escape_curve=escape_curve,
-            scissors_metrics=scissors_metrics,
-            concept_heatmap=concept_heatmap,
-            transfer_audit=TransferAuditSummary(
-                total_lemmas=total_lemmas,
-                tier3_mastered=tier3_mastered,
-                median_half_life_days=median_half_life,
-                cross_lingual_leverage_pct=cross_lingual_pct,
-            ),
-            kana_phonics_matrix=KanaPhonicsMatrix(
-                unlocked_kana=unlocked_kana,
-                unlocked_phonemes=unlocked_phonemes,
-                total_kana=92,
-                total_phonemes=24,
-            ),
+    # 20c. POST /api/telemetry/reading-session (M3 real WPM & focus minutes excluding audio)
+    @app.post("/api/telemetry/reading-session", response_model=DailyMetricsSnapshotRow)
+    def api_reading_session_telemetry(
+        req: ReadingSessionTelemetryRequest,
+    ) -> DailyMetricsSnapshotRow:
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        return record_reading_session(_get_db(), user_id=uid, req=req)
+
+    # 20d. POST /api/articles/{article_id}/translate-sentence (M3 real-time sentence translation write-back)
+    @app.post(
+        "/api/articles/{article_id}/translate-sentence",
+        response_model=TranslateSentenceResponse,
+    )
+    async def api_translate_sentence(
+        article_id: str,
+        req: TranslateSentenceRequest,
+    ) -> TranslateSentenceResponse:
+        aid = _validate_uuid_param(article_id, label="article_id")
+        uid = _validate_uuid_param(req.user_id, default=cfg.user_id, label="user_id")
+        db_store = _get_db()
+        article = db_store.get_article(aid, uid)
+        if article is None or not article.r2_bundle_key:
+            raise HTTPException(status_code=404, detail=f"Bundle not found for article {aid}")
+        try:
+            payload = _get_r2().get_json(article.r2_bundle_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404, detail=f"Bundle object missing in R2 for article {aid}"
+            ) from exc
+
+        bundle = StudyBundle.model_validate(payload)
+        target_raw = req.raw_text
+        found_sent = False
+        for para in bundle.paragraphs:
+            for sent in para.sentences:
+                if sent.sid == req.sentence_id:
+                    found_sent = True
+                    target_raw = target_raw or sent.rawText
+                    break
+            if found_sent:
+                break
+        if not found_sent and not target_raw:
+            raise HTTPException(
+                status_code=404, detail=f"Sentence {req.sentence_id} not found in article {aid}"
+            )
+        core_lang: CoreLang = bundle.lang if bundle.lang in ("en", "ja", "de") else "en"
+        zh_text, plain_l2, status, meta = await translate_sentence_realtime(
+            target_raw or "",
+            lang=core_lang,
+            mode=req.mode,
+            llm=llm_provider,
+        )
+
+        # Write back updated sentence translation to R2 bundle JSON & bump bundle_updated_at!
+        if found_sent and zh_text:
+            updated_paras = []
+            for para in bundle.paragraphs:
+                new_sents = []
+                for sent in para.sentences:
+                    if sent.sid == req.sentence_id:
+                        new_sents.append(
+                            sent.model_copy(
+                                update={
+                                    "zhTranslation": zh_text,
+                                    "plainL2Paraphrase": plain_l2 or sent.plainL2Paraphrase,
+                                    "translationStatus": status,
+                                }
+                            )
+                        )
+                    else:
+                        new_sents.append(sent)
+                updated_paras.append(para.model_copy(update={"sentences": new_sents}))
+            updated_bundle = bundle.model_copy(update={"paragraphs": updated_paras})
+            _get_r2().put_json(
+                article.r2_bundle_key,
+                updated_bundle.model_dump(mode="json", by_alias=True),
+            )
+            db_store.update_article(
+                aid, uid, {"bundle_updated_at": datetime.now(timezone.utc)}
+            )
+
+        return TranslateSentenceResponse(
+            article_id=aid,
+            sentence_id=req.sentence_id,
+            zh_translation=zh_text,
+            plain_l2_paraphrase=plain_l2,
+            translation_status=status,
+            ai_meta=meta,
+        )
+
+    # 20e. GET /api/error-profile & POST /api/error-profile/apply (M3 n>=10 weekly error profiler)
+    @app.get("/api/error-profile", response_model=ErrorProfileAdvisoryResponse)
+    def api_error_profile(
+        user_id: str | None = Query(default=None),
+    ) -> ErrorProfileAdvisoryResponse:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        return build_error_profile_advisory(_get_db(), user_id=uid)
+
+    @app.post("/api/error-profile/apply")
+    def api_apply_error_profile(
+        body: dict[str, Any] = Body(default={}),
+    ) -> dict[str, Any]:
+        uid = _validate_uuid_param(body.get("user_id"), default=cfg.user_id, label="user_id")
+        action = str(body.get("action") or "accept").strip().lower()
+        if action not in ("accept", "revert"):
+            raise HTTPException(status_code=422, detail="action must be 'accept' or 'revert'")
+        return apply_error_profile_recommendation(
+            _get_db(), user_id=uid, action=action  # type: ignore[arg-type]
         )
 
     # 21. GET /api/media/{r2_key:path}

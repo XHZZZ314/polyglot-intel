@@ -5,6 +5,7 @@ import type {
   CommuteInboxResponse,
   CreateCommuteFlagRequest,
   CreateCommuteFlagResponse,
+  DailyStudyPlanRow,
   DashboardMetricsResponse,
   DossierListResponse,
   DossierPurifyRequest,
@@ -18,6 +19,7 @@ import type {
   IngestBookmarkletRequest,
   IngestPdfMeta,
   IngestUrlRequest,
+  JobAcceptedResponse,
   MetabolizeResponse,
   ReadStatus,
   RunFlagPrewarmerResponse,
@@ -25,15 +27,21 @@ import type {
   RunIngestResponse,
   StudyArticleRow,
   StudyBundle,
+  StudyPlanMode,
   TrackARequest,
   TrackAResponse,
   TrackBRequest,
   TrackBResponse,
+  TranslateSentenceRequest,
+  TranslateSentenceResponse,
   TtsPreviewRequest,
   TtsPreviewResponse,
+  WorkerJobRunRow,
+  WorkerStatusResponse,
 } from "@polyglot-intel/contracts";
 import {
   getEffectiveWorkerUrl,
+  getWorkerBearerToken,
   isWorkerReachableConfigured,
 } from "./appSettings";
 import { USER_ID } from "./supabase";
@@ -76,6 +84,10 @@ export class ApiError extends Error {
   }
 }
 
+export function isSupportedBundleVersion(version: unknown): boolean {
+  return version === "1.0" || version === "1.1";
+}
+
 export function normalizeBundlePayload(
   payload: StudyBundle | ArticleBundleResponse
 ): { bundle: StudyBundle; article?: StudyArticleRow } {
@@ -87,7 +99,7 @@ export function normalizeBundlePayload(
     typeof payload.bundle === "object"
   ) {
     const wrapped = payload as ArticleBundleResponse;
-    if (wrapped.bundle.bundleVersion !== "1.0") {
+    if (!isSupportedBundleVersion(wrapped.bundle.bundleVersion)) {
       throw new ApiError("Invalid StudyBundle version in wrapped response", 422);
     }
     return { bundle: wrapped.bundle, article: wrapped.article };
@@ -96,7 +108,7 @@ export function normalizeBundlePayload(
     payload &&
     typeof payload === "object" &&
     "bundleVersion" in payload &&
-    (payload as StudyBundle).bundleVersion === "1.0"
+    isSupportedBundleVersion((payload as StudyBundle).bundleVersion)
   ) {
     return { bundle: payload as StudyBundle };
   }
@@ -137,6 +149,10 @@ async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise
     const headers: Record<string, string> = {
       ...(options.headers ?? {}),
     };
+    const bearer = getWorkerBearerToken();
+    if (bearer && !headers.Authorization && path !== "/health") {
+      headers.Authorization = `Bearer ${bearer}`;
+    }
     if (!isFormData && options.body !== undefined && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
@@ -534,5 +550,129 @@ export async function fetchMediaBytes(r2Key: string): Promise<Uint8Array> {
 export async function fetchMediaJson<T = StudyBundle>(r2Key: string): Promise<T> {
   const bytes = await fetchMediaBytes(r2Key);
   const text = new TextDecoder("utf-8").decode(bytes);
-  return JSON.parse(text) as T;
+  const parsed = JSON.parse(text) as T;
+  if (
+    parsed &&
+    typeof parsed === "object" &&
+    "bundleVersion" in (parsed as Record<string, unknown>) &&
+    !isSupportedBundleVersion((parsed as { bundleVersion?: unknown }).bundleVersion)
+  ) {
+    throw new ApiError("Unsupported StudyBundle version in media JSON", 422);
+  }
+  return parsed;
+}
+
+// --- v3.0 M1/M2/M3 Worker Management, Jobs, AI Routing, Plans & Telemetry ---
+
+export function triggerDailyPipeline(
+  userId = USER_ID
+): Promise<JobAcceptedResponse> {
+  return apiFetch<JobAcceptedResponse>("/api/pipelines/run-daily", {
+    method: "POST",
+    body: { user_id: userId },
+  });
+}
+
+export function fetchJobStatus(
+  jobId: string,
+  userId = USER_ID
+): Promise<WorkerJobRunRow> {
+  const qs = buildQuery({ user_id: userId });
+  return apiFetch<WorkerJobRunRow>(`/api/jobs/${encodeURIComponent(jobId)}${qs}`);
+}
+
+export function fetchWorkerStatus(
+  userId = USER_ID
+): Promise<WorkerStatusResponse> {
+  const qs = buildQuery({ user_id: userId });
+  return apiFetch<WorkerStatusResponse>(`/api/worker/status${qs}`);
+}
+
+export function fetchWorkerModels(): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>("/api/worker/models");
+}
+
+export function fetchWorkerAiConfig(
+  userId = USER_ID
+): Promise<Record<string, unknown>> {
+  const qs = buildQuery({ user_id: userId });
+  return apiFetch<Record<string, unknown>>(`/api/worker/ai-config${qs}`);
+}
+
+export function updateWorkerAiConfig(
+  body: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>("/api/worker/ai-config", {
+    method: "POST",
+    body: { user_id: USER_ID, ...body },
+  });
+}
+
+export function fetchWorkerPodcastUrl(
+  userId = USER_ID
+): Promise<{ feed_url: string; bucket: string; token_preview: string; r2_lifecycle?: Record<string, unknown> }> {
+  const qs = buildQuery({ user_id: userId });
+  return apiFetch(`/api/worker/podcast-url${qs}`);
+}
+
+export function rotateWorkerPodcastToken(
+  userId = USER_ID
+): Promise<{ feed_url: string; item_count: number; token_preview: string }> {
+  return apiFetch("/api/worker/podcast-token/rotate", {
+    method: "POST",
+    body: { user_id: userId },
+  });
+}
+
+export function fetchDailyStudyPlan(
+  mode: StudyPlanMode = "FOCUS_20M",
+  userId = USER_ID
+): Promise<DailyStudyPlanRow> {
+  const qs = buildQuery({ user_id: userId, mode });
+  return apiFetch<DailyStudyPlanRow>(`/api/plans/today${qs}`);
+}
+
+export function postReadingSessionTelemetry(req: {
+  article_id: string;
+  lang: "en" | "ja" | "de";
+  words_read: number;
+  active_reading_sec: number;
+  audio_playing?: boolean;
+  completed?: boolean;
+  user_id?: string;
+}): Promise<Record<string, unknown>> {
+  return apiFetch("/api/telemetry/reading-session", {
+    method: "POST",
+    body: { user_id: req.user_id ?? USER_ID, ...req },
+  });
+}
+
+export function postTranslateSentence(
+  articleId: string,
+  req: TranslateSentenceRequest
+): Promise<TranslateSentenceResponse> {
+  return apiFetch<TranslateSentenceResponse>(
+    `/api/articles/${encodeURIComponent(articleId)}/translate-sentence`,
+    {
+      method: "POST",
+      body: { ...req, user_id: req.user_id ?? USER_ID },
+    }
+  );
+}
+
+export function fetchErrorProfile(
+  userId = USER_ID
+): Promise<Record<string, unknown>> {
+  const qs = buildQuery({ user_id: userId });
+  return apiFetch(`/api/error-profile${qs}`);
+}
+
+export function applyErrorProfile(
+  action: "accept" | "revert",
+  userId = USER_ID
+): Promise<Record<string, unknown>> {
+  return apiFetch("/api/error-profile/apply", {
+    method: "POST",
+    body: { user_id: userId, action },
+  });
 }
