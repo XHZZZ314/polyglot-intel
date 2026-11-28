@@ -94,7 +94,7 @@ export function CommuteBlindMode({ open, onClose }: CommuteBlindModeProps) {
     setFeedback(msg);
     setTimeout(() => {
       setFeedback((curr) => (curr === msg ? null : curr));
-    }, 2200);
+    }, 3500);
   };
 
   const handleTogglePlay = async () => {

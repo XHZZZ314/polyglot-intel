@@ -1,4 +1,4 @@
-import type { CommuteFlagRow } from "@polyglot-intel/contracts";
+import type { CommuteFlagRow, StudyBundle } from "@polyglot-intel/contracts";
 import * as api from "@/lib/api";
 import {
   isWorkerReachableConfigured,
@@ -42,6 +42,58 @@ import {
   type SyncSlice,
   type TrackBThreadItem,
 } from "./types";
+
+function hydrateSeedBundleWithV3Fields(
+  freshSeed: StudyBundle,
+  cached: StudyBundle
+): StudyBundle {
+  const freshParaMap = new Map(freshSeed.paragraphs.map((p) => [p.pid, p]));
+  const mergedParagraphs = cached.paragraphs.map((para) => {
+    const freshPara = freshParaMap.get(para.pid);
+    if (!freshPara) return para;
+    const freshSentMap = new Map(freshPara.sentences.map((s) => [s.sid, s]));
+    return {
+      ...para,
+      sentences: para.sentences.map((sent) => {
+        const freshSent = freshSentMap.get(sent.sid);
+        if (!freshSent) return sent;
+        const freshTargetMap = new Map(
+          freshSent.targets.map((t) => [t.lemma.toLowerCase(), t])
+        );
+        return {
+          ...sent,
+          plainL2Paraphrase:
+            sent.plainL2Paraphrase ?? freshSent.plainL2Paraphrase,
+          rhetoricRole: sent.rhetoricRole ?? freshSent.rhetoricRole,
+          hedgingNoteZh: sent.hedgingNoteZh ?? freshSent.hedgingNoteZh,
+          translationStatus:
+            sent.translationStatus ?? freshSent.translationStatus,
+          targets: sent.targets.map((t) => {
+            const ft = freshTargetMap.get(t.lemma.toLowerCase());
+            if (!ft) return t;
+            return {
+              ...t,
+              triageRole: t.triageRole ?? ft.triageRole,
+              inferHint: t.inferHint ?? ft.inferHint,
+              polysemyWarning: t.polysemyWarning ?? ft.polysemyWarning,
+            };
+          }),
+        };
+      }),
+    };
+  });
+  return {
+    ...cached,
+    aiMeta: cached.aiMeta ?? freshSeed.aiMeta,
+    preReadingPrimer: cached.preReadingPrimer ?? freshSeed.preReadingPrimer,
+    continuityDiff: cached.continuityDiff ?? freshSeed.continuityDiff,
+    postReadingLoop: cached.postReadingLoop ?? freshSeed.postReadingLoop,
+    audioChapters: cached.audioChapters ?? freshSeed.audioChapters,
+    ephemeralGlossary: cached.ephemeralGlossary ?? freshSeed.ephemeralGlossary,
+    coverageSummary: cached.coverageSummary ?? freshSeed.coverageSummary,
+    paragraphs: mergedParagraphs,
+  };
+}
 
 export function createSyncSlice(
   set: StoreSet,
@@ -255,10 +307,18 @@ export function createSyncSlice(
           persisted && persisted.articles.length > 0
             ? mergeArticlesPreservingLocal(persisted.articles, prev.articles)
             : prev.articles;
-        const baseBundles =
+        const baseBundles: Record<string, StudyBundle> =
           persisted && Object.keys(persisted.bundlesById).length > 0
             ? { ...prev.bundlesById, ...persisted.bundlesById }
-            : prev.bundlesById;
+            : { ...prev.bundlesById };
+        for (const [aid, freshBundle] of Object.entries(prev.bundlesById)) {
+          if (isBuiltInSeedArticleId(aid) && baseBundles[aid]) {
+            baseBundles[aid] = hydrateSeedBundleWithV3Fields(
+              freshBundle,
+              baseBundles[aid]
+            );
+          }
+        }
         const baseLedger =
           persisted && persisted.lexicalLedger.length > 0
             ? persisted.lexicalLedger

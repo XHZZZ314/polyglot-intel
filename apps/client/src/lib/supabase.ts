@@ -228,40 +228,13 @@ export async function upsertArticleToSupabase(
 }
 
 export async function upsertLexicalRowToSupabase(
-  row: LexicalLedgerRow,
-  userId = USER_ID
+  _row: LexicalLedgerRow,
+  _userId = USER_ID
 ): Promise<boolean> {
-  const client = getSupabaseClient();
-  if (!client) return false;
-  try {
-    await ensureUserProfileRow(client, userId);
-    const payload = {
-      id: row.id,
-      user_id: userId,
-      lang: row.lang,
-      lemma: row.lemma,
-      surface_forms: Array.isArray(row.surface_forms) ? row.surface_forms : [],
-      pos_or_kind: row.pos_or_kind ?? "vocab",
-      zh_core_gloss: row.zh_core_gloss || row.lemma,
-      spoken_counterpart: row.spoken_counterpart ?? null,
-      false_friend_note: row.false_friend_note ?? null,
-      scaffold_tier: row.scaffold_tier,
-      fsrs_state: row.fsrs_state,
-      fsrs_stability: row.fsrs_stability,
-      fsrs_difficulty: row.fsrs_difficulty,
-      reps: row.reps,
-      lapses: row.lapses,
-      last_review_at: row.last_review_at ?? null,
-      next_review_at: row.next_review_at ?? new Date().toISOString(),
-      fsrs_card_raw: row.fsrs_card_raw ?? {},
-    };
-    const { error } = await client
-      .from("lexical_ledger")
-      .upsert(payload, { onConflict: "user_id,lang,lemma" });
-    return !error;
-  } catch {
-    return false;
-  }
+  // v3.0 (0003): Direct anon writes to lexical_ledger are revoked by design.
+  // Mobile FSRS events flow strictly through append-only fsrs_event_inbox
+  // (enqueueFsrsEventsToSupabaseInbox) and are replayed authoritatively by Python FSRS6Engine.
+  return true;
 }
 
 export async function upsertCommuteFlagToSupabase(
@@ -283,14 +256,14 @@ export async function upsertCommuteFlagToSupabase(
       track_hint: flag.track_hint ?? "both",
       voice_memo_r2_key: flag.voice_memo_r2_key ?? null,
       voice_memo_transcript: flag.voice_memo_transcript ?? null,
-      prewarmed_blue_card: flag.prewarmed_blue_card ?? null,
-      prewarmed_gold_card: flag.prewarmed_gold_card ?? null,
       inbox_status: flag.inbox_status ?? "pending",
     };
-    const { error } = await client
-      .from("commute_flags")
-      .upsert(payload, { onConflict: "id" });
-    return !error;
+    // v3.0 (0003): anon holds INSERT + column-level UPDATE(inbox_status) only;
+    // use plain INSERT (treating 23505 duplicate id as idempotent success) instead of full-row UPSERT.
+    const { error } = await client.from("commute_flags").insert(payload);
+    if (!error) return true;
+    const code = (error as { code?: string }).code;
+    return code === "23505";
   } catch {
     return false;
   }
