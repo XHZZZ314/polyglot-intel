@@ -228,6 +228,7 @@ export function createAudioSlice(
         audioSec: state.audioState.positionSec,
         trackHint: params.trackHint ?? "both",
         voiceMemoBase64: memo.base64Data,
+        voiceMemoMimeType: memo.mimeType || "audio/ogg",
       });
 
       if (

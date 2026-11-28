@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { nativeAudioBridge } from "./nativeAudioBridge";
 
 export type ReadingTheme = "paper" | "ink" | "night";
 export type LegacyReadingTheme = ReadingTheme | "light" | "dark";
@@ -157,6 +158,8 @@ export function applyReadingPrefs(prefs: ReadingPrefs): void {
     void root.offsetHeight;
     root.classList.remove("theme-switching");
   }
+
+  void nativeAudioBridge.setSystemBarTheme({ theme: clean.theme });
 }
 
 export function saveReadingPrefs(prefs: ReadingPrefs): void {

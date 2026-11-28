@@ -250,15 +250,14 @@ export async function probeBestWorkerNode(
     const url = normalizeUrlString(node.tailscale_url);
     const started = Date.now();
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const res = await fetch(`${url}/health`, {
-          method: "GET",
+      if (Capacitor.isNativePlatform()) {
+        const res = await CapacitorHttp.get({
+          url: `${url}/health`,
+          connectTimeout: timeoutMs,
+          readTimeout: timeoutMs,
           headers: { Accept: "application/json" },
-          signal: controller.signal,
         });
-        if (res.ok) {
+        if (res.status >= 200 && res.status < 300) {
           setDiscoveredWorkerUrl(url);
           return {
             nodeId: node.node_id,
@@ -266,8 +265,26 @@ export async function probeBestWorkerNode(
             latencyMs: Date.now() - started,
           };
         }
-      } finally {
-        clearTimeout(timer);
+      } else {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const res = await fetch(`${url}/health`, {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            signal: controller.signal,
+          });
+          if (res.ok) {
+            setDiscoveredWorkerUrl(url);
+            return {
+              nodeId: node.node_id,
+              url,
+              latencyMs: Date.now() - started,
+            };
+          }
+        } finally {
+          clearTimeout(timer);
+        }
       }
     } catch {
       // Silently try next priority node or fall back to cloud standalone mode

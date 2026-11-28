@@ -218,10 +218,22 @@ export async function upsertArticleToSupabase(
       published_at: article.published_at ?? new Date().toISOString(),
       expires_at: article.expires_at ?? null,
     };
-    const { error } = await client
-      .from("study_articles")
-      .upsert(payload, { onConflict: "id" });
-    return !error;
+    // v3.0 (0003): anon holds INSERT + column-level UPDATE only; avoid full-row UPSERT
+    // (PostgreSQL checks UPDATE privileges on all columns in ON CONFLICT DO UPDATE).
+    const { error } = await client.from("study_articles").insert(payload);
+    if (!error) return true;
+    const code = (error as { code?: string }).code;
+    if (code === "23505") {
+      return updateArticleStatusInSupabase(
+        article.id,
+        {
+          is_pinned: Boolean(article.is_pinned),
+          read_status: article.read_status,
+        },
+        userId
+      );
+    }
+    return false;
   } catch {
     return false;
   }
@@ -286,10 +298,25 @@ export async function upsertDossierToSupabase(
       evolving_synthesis: dossier.evolving_synthesis ?? null,
       updated_at: dossier.updated_at ?? new Date().toISOString(),
     };
-    const { error } = await client
-      .from("dossiers")
-      .upsert(payload, { onConflict: "user_id,slug" });
-    return !error;
+    // v3.0 (0003): anon has INSERT + patch_dossier_user_fields RPC (no table-level UPDATE).
+    const { error } = await client.from("dossiers").insert(payload);
+    if (!error) return true;
+    const code = (error as { code?: string }).code;
+    if (code === "23505") {
+      if (typeof client.rpc === "function") {
+        const { error: rpcError } = await client.rpc("patch_dossier_user_fields", {
+          p_dossier_id: dossier.id,
+          p_user_id: userId,
+          p_title: dossier.title,
+          p_evolving_synthesis: dossier.evolving_synthesis ?? null,
+          p_deleted_at: null,
+          p_client_edited_at: new Date().toISOString(),
+        });
+        return !rpcError;
+      }
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -324,10 +351,11 @@ export async function upsertThesisCardToSupabase(
       fsrs_card_raw: card.fsrs_card_raw ?? {},
       exported_md_at: card.exported_md_at ?? null,
     };
-    const { error } = await client
-      .from("thesis_cards")
-      .upsert(payload, { onConflict: "id" });
-    return !error;
+    // v3.0 (0003): anon holds INSERT only on thesis_cards; treat 23505 as idempotent success.
+    const { error } = await client.from("thesis_cards").insert(payload);
+    if (!error) return true;
+    const code = (error as { code?: string }).code;
+    return code === "23505";
   } catch {
     return false;
   }
@@ -349,20 +377,20 @@ export async function updateArticleStatusInSupabase(
     // Prefer M1/M4 field-level RPC `patch_article_user_fields` so stale client copies NEVER overwrite funnel_stage / r2 keys!
     if (typeof client.rpc === "function") {
       const { error: rpcError } = await client.rpc("patch_article_user_fields", {
-        p_user_id: userId,
         p_article_id: articleId,
-        p_read_status: patch.read_status ?? null,
+        p_user_id: userId,
         p_is_pinned: patch.is_pinned ?? null,
+        p_read_status: patch.read_status ?? null,
         p_deleted_at: patch.deleted_at ?? null,
-        p_user_edited_at: new Date().toISOString(),
+        p_client_edited_at: new Date().toISOString(),
       });
       if (!rpcError) return true;
     }
 
+    // Fallback only updates columns granted to anon in 0003 (never expires_at).
     const updateBody: Record<string, unknown> = {};
     if (patch.read_status !== undefined) updateBody.read_status = patch.read_status;
     if (patch.is_pinned !== undefined) updateBody.is_pinned = patch.is_pinned;
-    if (patch.expires_at !== undefined) updateBody.expires_at = patch.expires_at;
     if (patch.deleted_at !== undefined) updateBody.deleted_at = patch.deleted_at;
     if (Object.keys(updateBody).length === 0) return true;
     updateBody.user_edited_at = new Date().toISOString();
@@ -430,10 +458,60 @@ export async function fetchDailyStudyPlanFromSupabase(
       .select("*")
       .eq("user_id", userId)
       .eq("plan_date", planDate)
-      .eq("mode", mode)
       .maybeSingle();
     if (error || !data) return null;
-    return data as DailyStudyPlanRow;
+
+    const raw = data as {
+      user_id: string;
+      plan_date: string;
+      default_budget?: StudyPlanMode;
+      plan_json?: Record<string, unknown> | null;
+      created_at?: string | null;
+      updated_at?: string | null;
+    };
+    const storedPlan =
+      raw.plan_json && typeof raw.plan_json === "object" ? raw.plan_json : {};
+    const modesMap = storedPlan._modes as
+      | Record<
+          string,
+          { plan_json?: Record<string, unknown>; ai_meta?: Record<string, unknown> | null }
+        >
+      | undefined;
+    const modeEntry = modesMap?.[mode];
+
+    let resolvedPlanJson: Record<string, unknown> | null = null;
+    let resolvedAiMeta: Record<string, unknown> | null = null;
+
+    if (modeEntry?.plan_json && typeof modeEntry.plan_json === "object") {
+      resolvedPlanJson = modeEntry.plan_json;
+      resolvedAiMeta =
+        modeEntry.ai_meta && typeof modeEntry.ai_meta === "object"
+          ? modeEntry.ai_meta
+          : null;
+    } else if (!raw.default_budget || raw.default_budget === mode) {
+      const cleaned: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(storedPlan)) {
+        if (!k.startsWith("_")) cleaned[k] = v;
+      }
+      resolvedPlanJson = cleaned;
+      const meta = storedPlan._ai_meta;
+      resolvedAiMeta =
+        meta && typeof meta === "object" ? (meta as Record<string, unknown>) : null;
+    }
+
+    if (!resolvedPlanJson || Object.keys(resolvedPlanJson).length === 0) {
+      return null;
+    }
+
+    return {
+      user_id: raw.user_id,
+      plan_date: String(raw.plan_date),
+      mode,
+      plan_json: resolvedPlanJson,
+      ai_meta: resolvedAiMeta ?? undefined,
+      created_at: raw.created_at ?? undefined,
+      updated_at: raw.updated_at ?? undefined,
+    };
   } catch {
     return null;
   }
@@ -491,20 +569,36 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
+function normalizeMemoUploadFormat(mimeType?: string | null): {
+  ext: "opus" | "webm" | "m4a";
+  contentType: "audio/ogg" | "audio/webm" | "audio/mp4";
+} {
+  const lower = (mimeType ?? "").toLowerCase();
+  if (lower.includes("mp4") || lower.includes("m4a") || lower.includes("aac")) {
+    return { ext: "m4a", contentType: "audio/mp4" };
+  }
+  if (lower.includes("webm")) {
+    return { ext: "webm", contentType: "audio/webm" };
+  }
+  return { ext: "opus", contentType: "audio/ogg" };
+}
+
 export async function uploadMobileMemoToSupabaseSync(
   flagId: string,
   base64Audio: string,
-  userId = USER_ID
+  userId = USER_ID,
+  mimeType?: string | null
 ): Promise<string | null> {
   const client = getSupabaseClient();
   if (!client || !base64Audio) return null;
   try {
-    const objectPath = `users/${userId}/mobile_uploads/memos/${flagId}.opus`;
+    const { ext, contentType } = normalizeMemoUploadFormat(mimeType);
+    const objectPath = `users/${userId}/mobile_uploads/memos/${flagId}.${ext}`;
     const bytes = decodeBase64ToBytes(base64Audio);
     const { error } = await client.storage
       .from(SYNC_STORAGE_BUCKET)
       .upload(objectPath, bytes, {
-        contentType: "audio/ogg",
+        contentType,
         upsert: true,
       });
     if (error) return null;

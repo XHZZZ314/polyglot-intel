@@ -13,6 +13,10 @@ import type {
 } from "@polyglot-intel/contracts";
 import * as api from "@/lib/api";
 import { isWorkerReachableConfigured } from "@/lib/appSettings";
+import {
+  fetchDailyStudyPlanFromSupabase,
+  isSupabaseConfigured,
+} from "@/lib/supabase";
 import { useAppStore } from "@/store/useAppStore";
 
 export interface TodayPlanBarProps {
@@ -45,13 +49,23 @@ export function TodayPlanBar({
   const [remotePlan, setRemotePlan] = useState<DailyStudyPlanRow | null>(null);
 
   useEffect(() => {
-    if (isOfflineSimulated || !isWorkerReachableConfigured()) {
+    if (isOfflineSimulated) {
       setRemotePlan(null);
       return;
     }
     let cancelled = false;
-    void api
-      .fetchDailyStudyPlan(mode)
+    const todayDate = new Date().toISOString().slice(0, 10);
+    const loader = isWorkerReachableConfigured()
+      ? api.fetchDailyStudyPlan(mode).catch(() =>
+          isSupabaseConfigured()
+            ? fetchDailyStudyPlanFromSupabase(todayDate, mode)
+            : null
+        )
+      : isSupabaseConfigured()
+      ? fetchDailyStudyPlanFromSupabase(todayDate, mode)
+      : Promise.resolve(null);
+
+    void loader
       .then((plan) => {
         if (!cancelled) setRemotePlan(plan);
       })

@@ -214,6 +214,7 @@ export interface StudySlice {
     audioSec?: number | null;
     trackHint?: TrackHint;
     voiceMemoBase64?: string | null;
+    voiceMemoMimeType?: string | null;
   }) => Promise<CommuteFlagRow>;
   resolveFlag: (flagId: string) => Promise<void>;
   retryFlag: (flagId: string) => Promise<void>;
@@ -982,7 +983,8 @@ export function createSliceContext(
         stagedMemoRef = await uploadMobileMemoToSupabaseSync(
           fid,
           req.voice_memo_base64,
-          uid
+          uid,
+          req.voice_memo_mime_type
         );
       }
       const flag: CommuteFlagRow = existing

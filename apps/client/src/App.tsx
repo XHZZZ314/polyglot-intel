@@ -16,6 +16,7 @@ import { DossiersView } from "@/features/dossiers";
 import { SettingsConsole } from "@/features/settings";
 import { IngestionModal, WorkbenchView } from "@/features/workbench";
 import { writePendingWorkbenchAnchor } from "@/features/workbench/types";
+import { nativeAudioBridge } from "@/lib/nativeAudioBridge";
 import { useReadingPrefs } from "@/lib/theme";
 import { useAppStore, type DesktopTab } from "@/store/useAppStore";
 
@@ -74,6 +75,8 @@ export default function App() {
   const [mobileInReader, setMobileInReader] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
+  const [backExitHintVisible, setBackExitHintVisible] = useState(false);
+  const lastBackPressMsRef = useRef(0);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
     detectNarrowViewport()
   );
@@ -197,6 +200,56 @@ export default function App() {
       setMobileInReader(true);
     }
   };
+
+  // Intercept Android hardware / edge-swipe back gesture so users step back smoothly instead of exiting
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let hintTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleAndroidBack = (evt: Event) => {
+      if (evt.defaultPrevented) return;
+      evt.preventDefault();
+      if (syncPopoverOpen) {
+        setSyncPopoverOpen(false);
+        return;
+      }
+      if (importOpen) {
+        setImportOpen(false);
+        return;
+      }
+      if (effectiveMode === "mobile" && activeTab === "read" && mobileInReader) {
+        setCommuteSubView("feed");
+        setMobileInReader(false);
+        return;
+      }
+      if (activeTab !== "read") {
+        handleSelectTab("read");
+        return;
+      }
+      const now = Date.now();
+      if (now - lastBackPressMsRef.current < 2000) {
+        setBackExitHintVisible(false);
+        void nativeAudioBridge.moveTaskToBack();
+        return;
+      }
+      lastBackPressMsRef.current = now;
+      setBackExitHintVisible(true);
+      if (hintTimer) clearTimeout(hintTimer);
+      hintTimer = setTimeout(() => setBackExitHintVisible(false), 2000);
+    };
+    window.addEventListener("yudu:android-back", handleAndroidBack);
+    return () => {
+      window.removeEventListener("yudu:android-back", handleAndroidBack);
+      if (hintTimer) clearTimeout(hintTimer);
+    };
+  }, [
+    activeTab,
+    effectiveMode,
+    handleSelectTab,
+    importOpen,
+    mobileInReader,
+    setCommuteSubView,
+    syncPopoverOpen,
+  ]);
 
   const currentTabMeta =
     NAV_TABS.find((t) => t.id === activeTab) ?? NAV_TABS[0];
@@ -464,6 +517,16 @@ export default function App() {
         onClose={() => setImportOpen(false)}
         onImported={handleImported}
       />
+
+      {backExitHintVisible && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-[var(--text-primary)] text-[var(--bg-canvas)] text-xs font-medium shadow-md pointer-events-none"
+        >
+          再按一次返回桌面
+        </div>
+      )}
     </div>
   );
 }

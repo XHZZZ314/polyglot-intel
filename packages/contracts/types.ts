@@ -590,6 +590,7 @@ export interface OutboxFlagPayload {
   audio_sec?: number | null;
   track_hint: TrackHint;
   voice_memo_base64?: string | null;
+  voice_memo_mime_type?: string | null;
 }
 
 export type OutboxEvent =
@@ -686,6 +687,7 @@ export interface CreateCommuteFlagRequest {
   audio_sec?: number | null;
   track_hint?: TrackHint;
   voice_memo_base64?: string | null;
+  voice_memo_mime_type?: string | null;
 }
 
 export interface CreateCommuteFlagResponse {
@@ -939,6 +941,8 @@ export interface NativeAudioBridgePlugin {
     durationSec: number;
     mimeType?: string;
   }>;
+  setSystemBarTheme?(options: { theme: "paper" | "ink" | "night" }): Promise<void>;
+  moveTaskToBack?(): Promise<void>;
   addListener(
     eventName: "onDoubleTapFlag",
     listenerFunc: (event: DoubleTapFlagEvent) => void

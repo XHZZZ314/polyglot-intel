@@ -59,6 +59,19 @@ export function CommuteView({
     }
   }, [audioState.isPlaying, isRecordingMemo]);
 
+  // Close Blind Commute overlay on Android hardware/gesture back before App shell handles it
+  useEffect(() => {
+    if (typeof window === "undefined" || !blindModeOpen) return;
+    const handleAndroidBack = (evt: Event) => {
+      evt.preventDefault();
+      setBlindModeOpen(false);
+    };
+    window.addEventListener("yudu:android-back", handleAndroidBack);
+    return () => {
+      window.removeEventListener("yudu:android-back", handleAndroidBack);
+    };
+  }, [blindModeOpen]);
+
   // Inform App shell when entering/exiting full-screen reader
   useEffect(() => {
     onReaderModeChange?.(effectiveView === "reader");

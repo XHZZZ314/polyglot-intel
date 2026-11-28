@@ -1112,6 +1112,26 @@ class NativeAudioBridgeService implements NativeAudioBridgePlugin {
     };
   }
 
+  async setSystemBarTheme(options: {
+    theme: "paper" | "ink" | "night";
+  }): Promise<void> {
+    if (!Capacitor.isNativePlatform()) return;
+    try {
+      await NativeAudioBridge.setSystemBarTheme?.(options);
+    } catch {
+      // Best-effort native bar sync
+    }
+  }
+
+  async moveTaskToBack(): Promise<void> {
+    if (!Capacitor.isNativePlatform()) return;
+    try {
+      await NativeAudioBridge.moveTaskToBack?.();
+    } catch {
+      // Ignore
+    }
+  }
+
   async triggerHapticFlagFeedback(): Promise<void> {
     if (Capacitor.isNativePlatform()) {
       try {

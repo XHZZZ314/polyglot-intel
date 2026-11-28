@@ -46,6 +46,7 @@ import {
   syncKanaPhonicsToSupabase,
   updateArticleStatusInSupabase,
   updateCommuteFlagStatusInSupabase,
+  uploadMobileMemoToSupabaseSync,
   upsertCommuteFlagToSupabase,
   upsertDossierToSupabase,
   upsertLexicalRowToSupabase,
@@ -637,6 +638,7 @@ export function createStudySlice(
             audio_sec: params.audioSec ?? get().audioState.positionSec,
             track_hint: trackHint,
             voice_memo_base64: params.voiceMemoBase64 ?? null,
+            voice_memo_mime_type: params.voiceMemoMimeType ?? null,
           },
         };
         const res = await enqueueOutboxEvent(evt);
@@ -664,6 +666,7 @@ export function createStudySlice(
             audio_sec: params.audioSec ?? get().audioState.positionSec,
             track_hint: trackHint,
             voice_memo_base64: params.voiceMemoBase64 ?? null,
+            voice_memo_mime_type: params.voiceMemoMimeType ?? null,
           });
           set((prev) => ({
             commuteFlags: prev.commuteFlags.map((f) =>
@@ -679,18 +682,39 @@ export function createStudySlice(
         }
       }
 
-      const synced = await upsertCommuteFlagToSupabase(optimisticFlag, USER_ID);
+      let flagToSync = optimisticFlag;
+      if (params.voiceMemoBase64) {
+        const stagedMemoRef = await uploadMobileMemoToSupabaseSync(
+          optimisticFlag.id,
+          params.voiceMemoBase64,
+          USER_ID,
+          params.voiceMemoMimeType
+        );
+        if (stagedMemoRef) {
+          flagToSync = {
+            ...optimisticFlag,
+            voice_memo_r2_key: stagedMemoRef,
+          };
+          set((prev) => ({
+            commuteFlags: prev.commuteFlags.map((f) =>
+              f.id === optimisticFlag.id ? flagToSync : f
+            ),
+          }));
+        }
+      }
+
+      const synced = await upsertCommuteFlagToSupabase(flagToSync, USER_ID);
       if (!synced) {
         await enqueueFlag();
       } else {
         void updateArticleStatusInSupabase(
           params.articleId,
-          { is_pinned: true, expires_at: null },
+          { is_pinned: true },
           USER_ID
         );
       }
       await ctx.persistCurrentState();
-      return optimisticFlag;
+      return flagToSync;
     },
 
     resolveFlag: async (flagId: string) => {

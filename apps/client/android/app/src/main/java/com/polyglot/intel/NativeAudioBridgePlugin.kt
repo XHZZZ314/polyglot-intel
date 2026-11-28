@@ -8,7 +8,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.content.pm.PackageManager
 import androidx.annotation.OptIn
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -54,6 +56,7 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
     private var activeMemoMimeType: String = "audio/ogg"
     private var activeMemoMaxSec: Int = 10
     private var memoStartedAtMs: Long = 0L
+    private var notificationPermissionRequested: Boolean = false
     private var memoAutoStopRunnable: Runnable? = null
 
     @Volatile
@@ -214,6 +217,8 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
         lastIsPlaying = true
         lastPlaybackRate = rate
 
+        requestPostNotificationsIfNeeded()
+
         ensureServiceAndController { service, controller ->
             if (service != null) {
                 service.loadAndPlay(
@@ -327,6 +332,45 @@ class NativeAudioBridgePlugin : Plugin(), CommuteBridgeListener {
                 call.resolve(JSObject().put("spoken", false).put("reason", "service_unavailable"))
             }
         }
+    }
+
+    private fun requestPostNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (notificationPermissionRequested) return
+        val act = activity ?: return
+        val granted = ContextCompat.checkSelfPermission(
+            act,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) return
+        notificationPermissionRequested = true
+        runOnMain {
+            try {
+                ActivityCompat.requestPermissions(
+                    act,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    4209
+                )
+            } catch (_: Throwable) {
+                // Non-fatal: audio playback still proceeds even if permission dialog cannot show
+            }
+        }
+    }
+
+    @PluginMethod
+    fun setSystemBarTheme(call: PluginCall) {
+        val theme = call.getString("theme") ?: "paper"
+        val mainActivity = activity as? MainActivity
+        mainActivity?.applySystemBarTheme(theme)
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun moveTaskToBack(call: PluginCall) {
+        runOnMain {
+            activity?.moveTaskToBack(true)
+        }
+        call.resolve()
     }
 
     @PluginMethod

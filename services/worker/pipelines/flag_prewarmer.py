@@ -179,8 +179,11 @@ async def run_flag_prewarmer(
                     flag.voice_memo_r2_key, user_id=user_id
                 )
                 if memo_bytes:
+                    suffix = Path(sync_path).suffix.lower()
+                    if suffix not in {".opus", ".webm", ".m4a"}:
+                        suffix = ".opus"
                     with tempfile.TemporaryDirectory(dir=scratch_dir) as tmp_str:
-                        memo_path = Path(tmp_str) / f"{flag.id}.opus"
+                        memo_path = Path(tmp_str) / f"{flag.id}{suffix}"
                         memo_path.write_bytes(memo_bytes)
                         tr_res = await transcribe_engine.transcribe_voice_memo(memo_path)
                         transcript = tr_res.text.strip() or transcript

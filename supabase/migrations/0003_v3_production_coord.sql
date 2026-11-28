@@ -742,10 +742,10 @@ BEGIN
             WITH CHECK (
                 bucket_id = 'polyglot-sync'
                 AND (
-                    name ~ '^users/[0-9a-f-]{36}/mobile_uploads/memos/[0-9a-f-]{36}\.(opus|webm)$'
+                    name ~ '^users/[0-9a-f-]{36}/mobile_uploads/memos/[0-9a-f-]{36}\.(opus|webm|m4a)$'
                     OR name ~ '^users/[0-9a-f-]{36}/mobile_uploads/bundles/[0-9a-f-]{36}\.json$'
                 )
-                AND COALESCE(metadata->>'mimetype', '') IN ('audio/ogg', 'audio/webm', 'application/json')
+                AND COALESCE(metadata->>'mimetype', '') IN ('audio/ogg', 'audio/webm', 'audio/mp4', 'application/json')
                 AND COALESCE((metadata->>'size')::bigint, 0) <= 2097152
             )
         $pol$;
