@@ -15,6 +15,13 @@ from pydantic import BaseModel, Field
 from config import DEFAULT_USER_ID, UserCognitiveProfile
 from db.supabase_client import DatabaseStore
 from pipelines.fsrs_engine import FSRS6Engine, compute_scaffold_tier
+from pipelines.morphology import (
+    build_ja_bunsetsu_tokens,
+    detect_de_satzklammer,
+    lemmatize_de,
+    split_de_compounds,
+    tokenize_ja_morph,
+)
 from providers.llm_base import LLMProvider
 from schemas import (
     AudioTrack,
@@ -528,12 +535,19 @@ def _normalize_lemma(token: str, lang: CoreLang) -> str:
 def _tokenize_paragraph(text: str, lang: CoreLang) -> list[tuple[str, str]]:
     """Return list of (surface, normalized_lemma) tokens in paragraph."""
     if lang == "ja":
+        morph = tokenize_ja_morph(text)
+        out: list[tuple[str, str]] = []
+        for tok in morph:
+            if len(tok.surface) >= 2 and (tok.has_kanji or re.search(r"[\u30a1-\u30f6]{2,}", tok.surface)):
+                out.append((tok.surface, tok.lemma or tok.surface))
+        if out:
+            return out
         tokens = _JA_TOKEN_RE.findall(text)
         return [(tok, tok) for tok in tokens if len(tok) >= 2]
     if lang == "de":
         tokens = _DE_WORD_RE.findall(text)
         return [
-            (tok, tok.lower())
+            (tok, lemmatize_de(tok))
             for tok in tokens
             if tok.lower() not in STOPWORDS_DE and len(tok) >= 3
         ]
@@ -1302,28 +1316,11 @@ def build_ja_de_morphology(
     ledger = ledger_map or {}
 
     if lang == "ja":
-        bunsetsu: list[BunsetsuToken] = []
-        chunks = [c for c in re.split(r"([、。！？\s]+)", raw_text) if c]
-        for chunk in chunks:
-            if re.fullmatch(r"[、。！？\s]+", chunk):
-                bunsetsu.append(
-                    BunsetsuToken(surface=chunk, reading=None, gloss=None, hideFurigana=True)
-                )
-                continue
-            entry = ledger.get(chunk.lower())
-            known_tier = entry[0].scaffold_tier if entry else 0
-            hide_furi = known_tier >= 1 or (
-                bool(chunk) and all(ch in known_kana for ch in chunk if _JA_KANA_RE.match(ch))
-                and not any("\u4e00" <= ch <= "\u9fff" for ch in chunk)
-            )
-            bunsetsu.append(
-                BunsetsuToken(
-                    surface=chunk,
-                    reading=chunk if not hide_furi else None,
-                    gloss=entry[0].zh_core_gloss if entry else None,
-                    hideFurigana=hide_furi,
-                )
-            )
+        bunsetsu = build_ja_bunsetsu_tokens(
+            raw_text,
+            unlocked_kana=known_kana,
+            ledger_map=ledger,
+        )
 
         verb_lego: list[VerbLego] = []
         seen_surfaces: set[str] = set()
@@ -1411,8 +1408,8 @@ def build_ja_de_morphology(
         return JaDeMorphology(**morph_kwargs), activated_kana, []
 
     # German ("de")
-    splits = _split_german_compounds(raw_text)
-    arc = _detect_satzklammer(raw_text)
+    splits = split_de_compounds(raw_text)
+    arc, _de_backend = detect_de_satzklammer(raw_text)
     false_friends = [
         alert for term, alert in FALSE_FRIENDS_DE.items() if re.search(rf"\b{re.escape(term)}\b", raw_text)
     ]

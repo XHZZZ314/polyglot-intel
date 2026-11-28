@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 from typing import Any, Iterator, Sequence
@@ -443,6 +444,23 @@ class DatabaseStore(ABC):
     ) -> int:
         raise NotImplementedError
 
+    # --- v3.0 Worker AI Routing Config & Private Podcast Feed Token ---
+    def get_ai_routing_config(self, user_id: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def upsert_ai_routing_config(
+        self,
+        user_id: str,
+        routing_json: dict[str, Any],
+        *,
+        config_version: int | None = None,
+        podcast_feed_token: str | None = None,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def rotate_podcast_feed_token(self, user_id: str) -> str:
+        raise NotImplementedError
+
     def close(self) -> None:  # pragma: no cover - optional lifecycle hook
         return None
 
@@ -645,6 +663,14 @@ CREATE TABLE IF NOT EXISTS fsrs_event_inbox (
     created_at TEXT NOT NULL,
     processed_at TEXT,
     PRIMARY KEY (user_id, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS worker_ai_routing_config (
+    user_id TEXT PRIMARY KEY REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    routing_json TEXT NOT NULL DEFAULT '{}',
+    config_version INTEGER NOT NULL DEFAULT 1,
+    podcast_feed_token TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 """
 
@@ -2174,6 +2200,81 @@ class OfflineSupabaseStore(DatabaseStore):
             )
             return int(cur.rowcount)
 
+    def get_ai_routing_config(self, user_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM worker_ai_routing_config WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is not None:
+                return {
+                    "user_id": row["user_id"],
+                    "routing_json": _json_loads(row["routing_json"], {}),
+                    "config_version": int(row["config_version"]),
+                    "podcast_feed_token": row["podcast_feed_token"],
+                    "updated_at": row["updated_at"],
+                }
+            token = secrets.token_hex(32)
+            now_iso = normalize_utc_iso(_utc_now())
+            self._conn.execute(
+                """
+                INSERT INTO worker_ai_routing_config (
+                    user_id, routing_json, config_version, podcast_feed_token, updated_at
+                ) VALUES (?, '{}', 1, ?, ?)
+                """,
+                (user_id, token, now_iso),
+            )
+            return {
+                "user_id": user_id,
+                "routing_json": {},
+                "config_version": 1,
+                "podcast_feed_token": token,
+                "updated_at": now_iso,
+            }
+
+    def upsert_ai_routing_config(
+        self,
+        user_id: str,
+        routing_json: dict[str, Any],
+        *,
+        config_version: int | None = None,
+        podcast_feed_token: str | None = None,
+    ) -> dict[str, Any]:
+        existing = self.get_ai_routing_config(user_id)
+        next_ver = (
+            int(config_version)
+            if config_version is not None
+            else int(existing["config_version"]) + 1
+        )
+        next_token = podcast_feed_token or str(existing["podcast_feed_token"])
+        now_iso = normalize_utc_iso(_utc_now())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO worker_ai_routing_config (
+                    user_id, routing_json, config_version, podcast_feed_token, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    routing_json = excluded.routing_json,
+                    config_version = excluded.config_version,
+                    podcast_feed_token = excluded.podcast_feed_token,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, _json_dumps(routing_json), next_ver, next_token, now_iso),
+            )
+        return self.get_ai_routing_config(user_id)
+
+    def rotate_podcast_feed_token(self, user_id: str) -> str:
+        existing = self.get_ai_routing_config(user_id)
+        new_token = secrets.token_hex(32)
+        self.upsert_ai_routing_config(
+            user_id,
+            existing["routing_json"],
+            config_version=int(existing["config_version"]) + 1,
+            podcast_feed_token=new_token,
+        )
+        return new_token
+
 
 class LiveSupabaseStore(DatabaseStore):
     """Live Supabase PostgREST + RPC store with local SQLite event_id deduplication sidecar."""
@@ -3101,6 +3202,93 @@ class LiveSupabaseStore(DatabaseStore):
             .execute()
         )
         return len(resp.data or [])
+
+    def get_ai_routing_config(self, user_id: str) -> dict[str, Any]:
+        resp = (
+            self._client.table("worker_ai_routing_config")
+            .select("*")
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        rows = resp.data or []
+        if rows:
+            item = rows[0]
+            return {
+                "user_id": item["user_id"],
+                "routing_json": _json_loads(item.get("routing_json"), {}),
+                "config_version": int(item.get("config_version", 1)),
+                "podcast_feed_token": str(item.get("podcast_feed_token") or ""),
+                "updated_at": item.get("updated_at"),
+            }
+        token = secrets.token_hex(32)
+        payload = {
+            "user_id": user_id,
+            "routing_json": {},
+            "config_version": 1,
+            "podcast_feed_token": token,
+            "updated_at": normalize_utc_iso(_utc_now()),
+        }
+        ins = (
+            self._client.table("worker_ai_routing_config")
+            .upsert(payload, on_conflict="user_id")
+            .execute()
+        )
+        out = (ins.data or [payload])[0]
+        return {
+            "user_id": out["user_id"],
+            "routing_json": _json_loads(out.get("routing_json"), {}),
+            "config_version": int(out.get("config_version", 1)),
+            "podcast_feed_token": str(out.get("podcast_feed_token") or token),
+            "updated_at": out.get("updated_at"),
+        }
+
+    def upsert_ai_routing_config(
+        self,
+        user_id: str,
+        routing_json: dict[str, Any],
+        *,
+        config_version: int | None = None,
+        podcast_feed_token: str | None = None,
+    ) -> dict[str, Any]:
+        existing = self.get_ai_routing_config(user_id)
+        next_ver = (
+            int(config_version)
+            if config_version is not None
+            else int(existing["config_version"]) + 1
+        )
+        next_token = podcast_feed_token or str(existing["podcast_feed_token"]) or secrets.token_hex(32)
+        payload = {
+            "user_id": user_id,
+            "routing_json": routing_json,
+            "config_version": next_ver,
+            "podcast_feed_token": next_token,
+            "updated_at": normalize_utc_iso(_utc_now()),
+        }
+        resp = (
+            self._client.table("worker_ai_routing_config")
+            .upsert(payload, on_conflict="user_id")
+            .execute()
+        )
+        out = (resp.data or [payload])[0]
+        return {
+            "user_id": out["user_id"],
+            "routing_json": _json_loads(out.get("routing_json"), {}),
+            "config_version": int(out.get("config_version", next_ver)),
+            "podcast_feed_token": str(out.get("podcast_feed_token") or next_token),
+            "updated_at": out.get("updated_at"),
+        }
+
+    def rotate_podcast_feed_token(self, user_id: str) -> str:
+        existing = self.get_ai_routing_config(user_id)
+        new_token = secrets.token_hex(32)
+        self.upsert_ai_routing_config(
+            user_id,
+            existing["routing_json"],
+            config_version=int(existing["config_version"]) + 1,
+            podcast_feed_token=new_token,
+        )
+        return new_token
 
 
 def create_db_client(

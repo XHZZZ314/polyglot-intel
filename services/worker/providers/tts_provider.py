@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import dataclass, field
 import math
@@ -95,6 +96,7 @@ class TTSResult:
     duration_sec: float
     segments: list[TTSSegmentTiming] = field(default_factory=list)
     backend_used: Literal["gemini_tts", "edge_tts", "offline_tone"] = "offline_tone"
+    backend_counts: dict[str, int] = field(default_factory=dict)
     request_payload: dict[str, Any] = field(default_factory=dict)
 
 
@@ -586,19 +588,33 @@ class TTSProvider:
             stem = f"seg_{seg_index:04d}_{sub_idx:02d}"
             if chosen_backend == "gemini_tts":
                 voice = seg.voice or DEFAULT_GEMINI_VOICES.get(seg.lang, "Kore")
-                try:
-                    wav_path = await self._synthesize_gemini_single_chunk(
-                        chunk_text,
-                        voice=voice,
-                        style=seg.style,
-                        out_wav_path=work_dir / f"{stem}.wav",
-                    )
-                    files.append(wav_path)
+                gemini_ok = False
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        wav_path = await self._synthesize_gemini_single_chunk(
+                            chunk_text,
+                            voice=voice,
+                            style=seg.style,
+                            out_wav_path=work_dir / f"{stem}.wav",
+                        )
+                        files.append(wav_path)
+                        gemini_ok = True
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+                        is_rate_limit = status_code == 429 or "429" in str(exc) or "rate" in str(exc).lower()
+                        if is_rate_limit and attempt < 2:
+                            await asyncio.sleep(0.3 * (2**attempt))
+                            continue
+                        break
+                if gemini_ok:
                     continue
-                except Exception:
-                    if not self._settings.tts_fallback_enabled:
-                        raise
-                    used = "edge_tts"
+                if not self._settings.tts_fallback_enabled:
+                    assert last_exc is not None
+                    raise last_exc
+                used = "edge_tts"
 
             if used == "edge_tts":
                 edge_voice = _resolve_edge_voice(seg)
@@ -647,6 +663,7 @@ class TTSProvider:
             tmp_dir = Path(tmp_str)
             all_files: list[Path] = []
             seg_file_counts: list[int] = []
+            backend_counts: dict[str, int] = {}
 
             for idx, seg in enumerate(segments):
                 seg_files, used = await self._render_single_segment(
@@ -655,7 +672,22 @@ class TTSProvider:
                     work_dir=tmp_dir,
                     seg_index=idx,
                 )
+                # Prevent mixed-voice Frankenstein audio: if Gemini failed mid-article,
+                # cleanly re-synthesize the entire article on the fallback backend so voice stays uniform.
+                if chosen_backend == "gemini_tts" and used != "gemini_tts" and idx > 0:
+                    fallback_override: Literal["edge", "offline"] = (
+                        "offline" if used == "offline_tone" else "edge"
+                    )
+                    return await self.synthesize_segments(
+                        segments,
+                        output_path=output_path,
+                        backend_override=fallback_override,
+                        _request_payload_override=request_payload,
+                    )
+                if chosen_backend == "gemini_tts" and used != "gemini_tts":
+                    chosen_backend = used
                 actual_backend = used
+                backend_counts[used] = backend_counts.get(used, 0) + 1
                 all_files.extend(seg_files)
                 seg_file_counts.append(len(seg_files))
 
@@ -691,6 +723,7 @@ class TTSProvider:
                 duration_sec=total_dur,
                 segments=timings,
                 backend_used=actual_backend,
+                backend_counts=backend_counts,
                 request_payload=request_payload,
             )
 

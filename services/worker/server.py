@@ -38,9 +38,18 @@ from pipelines.ingest_funnel import (
     run_ingest_pipeline,
 )
 from pipelines.morning_digest import run_morning_digest
+from pipelines.morphology import morphology_capabilities
+from pipelines.podcast_feed import (
+    PODCAST_BUCKET,
+    build_podcast_public_url,
+    configure_r2_abort_multipart_lifecycle,
+    publish_podcast_feed,
+)
 from providers.antigravity_provider import AntigravityProvider
 from providers.gemini_api_provider import GeminiAPIProvider
 from providers.llm_base import LLMProvider
+from providers.model_router import ModelRouter, RoutingConfig
+from providers.secret_store import EndpointNotTrustedError
 from providers.storage_r2 import (
     R2StorageBackend,
     build_memo_audio_key,
@@ -315,7 +324,26 @@ def create_app(
         backend="offline" if cfg.is_offline_mode else "auto",
     )
     transcribe_provider = transcribe or TranscribeProvider(settings=cfg)
+    model_router = ModelRouter(
+        settings=cfg,
+        tts_provider=tts_provider,
+        transcribe_provider=transcribe_provider,
+    )
+    if llm is None and llm_provider is not None:
+        llm_provider = model_router
     fsrs = fsrs_engine or FSRS6Engine()
+
+    def _hydrate_router_from_db(uid: str) -> None:
+        try:
+            saved = _get_db().get_ai_routing_config(uid)
+            routing_raw = saved.get("routing_json") or {}
+            if routing_raw:
+                parsed = RoutingConfig.model_validate(
+                    {**routing_raw, "config_version": int(saved.get("config_version", 1))}
+                )
+                model_router.update_routing_config(parsed)
+        except Exception:
+            pass
 
     def _get_job_runner() -> JobRunner:
         if _state["job_runner"] is None:
@@ -357,12 +385,25 @@ def create_app(
                     purged_keys = _get_r2().delete_objects(audio_keys)
                 except Exception:
                     purged_keys = []
+            ctx.update_checkpoint(stage="podcast_feed")
+            podcast_url: str | None = None
+            try:
+                pod_res = await publish_podcast_feed(
+                    _get_db(),
+                    _get_r2(),
+                    user_id=uid,
+                    settings=cfg,
+                )
+                podcast_url = pod_res.feed_url
+            except Exception:
+                podcast_url = None
             ctx.update_checkpoint(stage="done")
             return {
                 "ingest": ingest_res.model_dump(mode="json"),
                 "digest_article_id": digest_res.article.id,
                 "archived_ids": [item[0] for item in expired],
                 "purged_audio_keys": purged_keys,
+                "podcast_feed_url": podcast_url,
             }
 
         return _run_daily
@@ -398,6 +439,7 @@ def create_app(
     async def lifespan(application: FastAPI):
         application.state.db = _get_db()
         application.state.r2 = _get_r2()
+        _hydrate_router_from_db(cfg.user_id)
         application.state.job_runner = _get_job_runner()
         application.state.scheduler = _get_scheduler()
         if should_start_scheduler:
@@ -436,6 +478,7 @@ def create_app(
     app.state.db = db
     app.state.r2 = r2
     app.state.llm = llm_provider
+    app.state.model_router = model_router
     app.state.tts = tts_provider
     app.state.transcribe = transcribe_provider
     app.state.fsrs_engine = fsrs
@@ -844,6 +887,122 @@ def create_app(
     ) -> WorkerStatusResponse:
         uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
         return _get_scheduler().get_status(uid)
+
+    # 10e. GET /api/worker/models (M2 model discovery across Google + OpenAI-compat + custom)
+    @app.get("/api/worker/models")
+    async def api_worker_models() -> dict[str, Any]:
+        return await model_router.discover_models()
+
+    # 10f. GET /api/worker/ai-config (Sanitized 5-slot routing + masked local secrets + circuits)
+    @app.get("/api/worker/ai-config")
+    def api_get_ai_config(
+        user_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        _hydrate_router_from_db(uid)
+        payload = model_router.get_sanitized_config()
+        payload["morphology"] = morphology_capabilities()
+        return payload
+
+    # 10g. POST /api/worker/ai-config (Update 5-slot routing + local-only secrets + trusted base_url)
+    @app.post("/api/worker/ai-config")
+    def api_update_ai_config(
+        body: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        uid = _validate_uuid_param(body.get("user_id"), default=cfg.user_id, label="user_id")
+        routing_payload = body.get("routing") or {}
+        approve_base_url = bool(body.get("approve_openai_base_url", False))
+        gemini_key = body.get("gemini_api_key")
+        openai_key = body.get("openai_compat_api_key")
+
+        try:
+            merged_routing = {**model_router.config.model_dump(mode="json"), **routing_payload}
+            candidate_cfg = RoutingConfig.model_validate(merged_routing)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid routing config: {exc}") from exc
+
+        # Enforce TrustedEndpointStore SSRF guard before persisting any OpenAI-compat base_url
+        urls_to_check: list[str] = []
+        if candidate_cfg.openai_compat_base_url:
+            urls_to_check.append(candidate_cfg.openai_compat_base_url)
+        for slot in ("fast", "batch", "deep"):
+            tgt = getattr(candidate_cfg, slot)
+            if tgt.provider == "openai_compat" and tgt.base_url:
+                urls_to_check.append(tgt.base_url)
+
+        for raw_url in urls_to_check:
+            if not model_router.trusted_endpoints.is_allowed(raw_url):
+                if approve_base_url:
+                    try:
+                        model_router.trusted_endpoints.approve_origin(raw_url)
+                    except EndpointNotTrustedError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Untrusted OpenAI-compatible base_url {raw_url!r}. "
+                            "Explicitly confirm approve_openai_base_url=true on this trusted host."
+                        ),
+                    )
+
+        updated_cfg = model_router.update_routing_config(
+            candidate_cfg,
+            gemini_api_key=gemini_key if isinstance(gemini_key, str) else None,
+            openai_compat_api_key=openai_key if isinstance(openai_key, str) else None,
+            approve_openai_base_url=approve_base_url,
+        )
+        # Persist ONLY non-secret routing config to DB (keys stay in OS keyring / local 0600 file!)
+        _get_db().upsert_ai_routing_config(
+            uid,
+            updated_cfg.model_dump(mode="json"),
+            config_version=updated_cfg.config_version,
+        )
+        out = model_router.get_sanitized_config()
+        out["morphology"] = morphology_capabilities()
+        return out
+
+    # 10h. GET /api/worker/podcast-url (Private-token RSS subscription URL + R2 lifecycle check)
+    @app.get("/api/worker/podcast-url")
+    def api_get_podcast_url(
+        user_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        uid = _validate_uuid_param(user_id, default=cfg.user_id, label="user_id")
+        row = _get_db().get_ai_routing_config(uid)
+        token = str(row["podcast_feed_token"])
+        is_live = not cfg.is_offline_mode and bool(cfg.supabase_url) and bool(cfg.supabase_service_role_key)
+        feed_url = build_podcast_public_url(
+            supabase_url=cfg.supabase_url,
+            feed_token=token,
+            offline_mode=not is_live,
+        )
+        return {
+            "feed_url": feed_url,
+            "bucket": PODCAST_BUCKET,
+            "token_preview": f"{token[:6]}...{token[-4:]}" if len(token) >= 12 else "****",
+            "r2_lifecycle": configure_r2_abort_multipart_lifecycle(_get_r2()),
+        }
+
+    # 10i. POST /api/worker/podcast-token/rotate (Rotate private podcast RSS token & republish)
+    @app.post("/api/worker/podcast-token/rotate")
+    async def api_rotate_podcast_token(
+        req: UserScopedRequest | None = Body(default=None),
+    ) -> dict[str, Any]:
+        uid = _validate_uuid_param(
+            req.user_id if req else None, default=cfg.user_id, label="user_id"
+        )
+        new_token = _get_db().rotate_podcast_feed_token(uid)
+        pub = await publish_podcast_feed(
+            _get_db(),
+            _get_r2(),
+            user_id=uid,
+            settings=cfg,
+        )
+        return {
+            "feed_url": pub.feed_url,
+            "item_count": pub.item_count,
+            "token_preview": f"{new_token[:6]}...{new_token[-4:]}",
+        }
 
     # 11. GET /api/commute/inbox
     @app.get("/api/commute/inbox", response_model=CommuteInboxResponse)
