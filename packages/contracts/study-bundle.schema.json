@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://polyglot-intel.local/schemas/study-bundle.v1.json",
-  "title": "StudyBundle v1.0",
-  "description": "Canonical StudyBundle v1.0 contract decoupling Python 3.13 worker pipelines from React 19 / Capacitor clients.",
+  "title": "StudyBundle v1.1",
+  "description": "Canonical StudyBundle v1.0/v1.1 contract decoupling Python 3.13 worker pipelines from React 19 / Capacitor clients.",
   "type": "object",
   "required": [
     "bundleVersion",
@@ -18,7 +18,8 @@
   "additionalProperties": false,
   "properties": {
     "bundleVersion": {
-      "const": "1.0"
+      "type": "string",
+      "enum": ["1.0", "1.1"]
     },
     "articleId": {
       "type": "string",
@@ -37,6 +38,27 @@
     "title": {
       "type": "string",
       "minLength": 1
+    },
+    "titleZh": {
+      "type": ["string", "null"]
+    },
+    "fullTranslationZh": {
+      "type": ["string", "null"]
+    },
+    "articleOverview": {
+      "anyOf": [
+        { "$ref": "#/$defs/ArticleOverview" },
+        { "type": "null" }
+      ]
+    },
+    "articleLexicon": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/BaseLexiconEntry" }
+        },
+        { "type": "null" }
+      ]
     },
     "sourceMeta": {
       "$ref": "#/$defs/SourceMeta"
@@ -258,7 +280,13 @@
           ]
         },
         "inferHint": { "type": ["string", "null"] },
-        "polysemyWarning": { "type": ["string", "null"] }
+        "polysemyWarning": { "type": ["string", "null"] },
+        "baseMeaningZh": { "type": ["string", "null"] },
+        "contextMeaningZh": { "type": ["string", "null"] },
+        "nuanceBridgeZh": { "type": ["string", "null"] },
+        "pos": { "type": ["string", "null"] },
+        "ipaOrReading": { "type": ["string", "null"] },
+        "collocation": { "type": ["string", "null"] }
       }
     },
     "InlineAsset": {
@@ -441,6 +469,35 @@
         "translationStatus": {
           "type": "string",
           "enum": ["ready", "pending", "fallback"]
+        },
+        "tokens": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/SentenceToken" }
+            },
+            { "type": "null" }
+          ]
+        },
+        "clauseChunks": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ClauseChunk" }
+            },
+            { "type": "null" }
+          ]
+        },
+        "literalGlossZh": { "type": ["string", "null"] },
+        "discourseNoteZh": { "type": ["string", "null"] },
+        "contextualNotes": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ContextualNote" }
+            },
+            { "type": "null" }
+          ]
         }
       }
     },
@@ -469,6 +526,17 @@
         "inlineAssets": {
           "type": "array",
           "items": { "$ref": "#/$defs/InlineAsset" }
+        },
+        "zhTranslation": { "type": ["string", "null"] },
+        "discourseRoleZh": { "type": ["string", "null"] },
+        "discourseConnectors": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            { "type": "null" }
+          ]
         }
       }
     },
@@ -685,6 +753,118 @@
         "difficultyBand": { "type": "string", "enum": ["comfort", "i_plus_1", "stretch", "hardcore"] },
         "unknownTokenCount": { "type": "integer", "minimum": 0 },
         "totalContentTokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ArticleOutlineItem": {
+      "type": "object",
+      "required": ["titleZh", "pids"],
+      "additionalProperties": false,
+      "properties": {
+        "titleZh": { "type": "string", "minLength": 1 },
+        "pids": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "roleZh": { "type": ["string", "null"] }
+      }
+    },
+    "ArticleGlossaryItem": {
+      "type": "object",
+      "required": ["term", "baseMeaningZh", "articleTranslationZh"],
+      "additionalProperties": false,
+      "properties": {
+        "term": { "type": "string", "minLength": 1 },
+        "baseMeaningZh": { "type": "string", "minLength": 1 },
+        "articleTranslationZh": { "type": "string", "minLength": 1 },
+        "noteZh": { "type": ["string", "null"] }
+      }
+    },
+    "ArticleOverview": {
+      "type": "object",
+      "required": ["summaryZh", "outline", "glossary"],
+      "additionalProperties": false,
+      "properties": {
+        "summaryZh": { "type": "string", "minLength": 1 },
+        "registerAndToneZh": { "type": ["string", "null"] },
+        "outline": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ArticleOutlineItem" }
+        },
+        "glossary": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ArticleGlossaryItem" }
+        }
+      }
+    },
+    "BaseLexiconEntry": {
+      "type": "object",
+      "required": ["lemma", "baseMeanings"],
+      "additionalProperties": false,
+      "properties": {
+        "lemma": { "type": "string", "minLength": 1 },
+        "pos": { "type": ["string", "null"] },
+        "ipaOrReading": { "type": ["string", "null"] },
+        "genderOrPlural": { "type": ["string", "null"] },
+        "baseMeanings": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "freqBand": { "type": ["string", "null"] }
+      }
+    },
+    "SentenceToken": {
+      "type": "object",
+      "required": ["surface", "lemma"],
+      "additionalProperties": false,
+      "properties": {
+        "surface": { "type": "string" },
+        "lemma": { "type": "string" },
+        "pos": { "type": ["string", "null"] },
+        "reading": { "type": ["string", "null"] },
+        "start": { "type": ["integer", "null"], "minimum": 0 },
+        "end": { "type": ["integer", "null"], "minimum": 0 },
+        "isPunct": { "type": ["boolean", "null"] }
+      }
+    },
+    "ClauseChunk": {
+      "type": "object",
+      "required": ["text", "roleZh", "glossZh"],
+      "additionalProperties": false,
+      "properties": {
+        "text": { "type": "string" },
+        "roleZh": { "type": "string" },
+        "glossZh": { "type": "string" }
+      }
+    },
+    "ContextualNote": {
+      "type": "object",
+      "required": ["id", "surface", "lemma", "contextMeaningZh"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "surface": { "type": "string", "minLength": 1 },
+        "lemma": { "type": "string", "minLength": 1 },
+        "isPhrase": { "type": ["boolean", "null"] },
+        "spanStart": { "type": ["integer", "null"], "minimum": 0 },
+        "spanEnd": { "type": ["integer", "null"], "minimum": 0 },
+        "pos": { "type": ["string", "null"] },
+        "ipaOrReading": { "type": ["string", "null"] },
+        "contextMeaningZh": { "type": "string" },
+        "baseMeaningContrastZh": { "type": ["string", "null"] },
+        "nuanceBridgeZh": { "type": ["string", "null"] },
+        "grammarRoleZh": { "type": ["string", "null"] },
+        "collocation": { "type": ["string", "null"] },
+        "occurrencePids": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            { "type": "null" }
+          ]
+        },
+        "isHighlightTarget": { "type": ["boolean", "null"] },
+        "isEphemeral": { "type": ["boolean", "null"] }
       }
     }
   }

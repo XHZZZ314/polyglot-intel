@@ -1,4 +1,4 @@
-"""Pydantic v2 1:1 contracts for StudyBundle v1.0, Supabase rows, and FastAPI DTOs."""
+"""Pydantic v2 1:1 contracts for StudyBundle v1.0/v1.1, Supabase rows, and FastAPI DTOs."""
 
 from __future__ import annotations
 
@@ -83,9 +83,10 @@ def _validate_http_url(value: str) -> str:
 HttpUrlStr = Annotated[str, AfterValidator(_validate_http_url)]
 
 # ---------------------------------------------------------------------------
-# 1. StudyBundle v1.0 Canonical Models (SPEC.md §5)
+# 1. StudyBundle v1.0 / v1.1 Canonical Models (SPEC.md §5)
 # ---------------------------------------------------------------------------
 
+BundleVersion = Literal["1.0", "1.1"]
 CoreLang = Literal["en", "ja", "de"]
 BundleLang = Literal["en", "ja", "de", "tri_relay"]
 RenderMode = Literal["FULL_ARTICLE", "PULSE_CARD", "DIGLOT_WEAVE", "ATOMIC_HEADLINE"]
@@ -192,6 +193,12 @@ class StudyTarget(_StrictBundleModel):
     triageRole: TriageRole | None = None
     inferHint: str | None = None
     polysemyWarning: str | None = None
+    baseMeaningZh: str | None = None
+    contextMeaningZh: str | None = None
+    nuanceBridgeZh: str | None = None
+    pos: str | None = None
+    ipaOrReading: str | None = None
+    collocation: str | None = None
 
     @model_validator(mode="after")
     def _validate_target_invariants(self) -> StudyTarget:
@@ -223,7 +230,17 @@ class StudyTarget(_StrictBundleModel):
         self, handler: SerializerFunctionWrapHandler
     ) -> dict[str, Any]:
         data = handler(self)
-        for field_name in ("triageRole", "inferHint", "polysemyWarning"):
+        for field_name in (
+            "triageRole",
+            "inferHint",
+            "polysemyWarning",
+            "baseMeaningZh",
+            "contextMeaningZh",
+            "nuanceBridgeZh",
+            "pos",
+            "ipaOrReading",
+            "collocation",
+        ):
             if getattr(self, field_name) is None:
                 data.pop(field_name, None)
         return data
@@ -319,6 +336,94 @@ class JaDeMorphology(_StrictBundleModel):
         return data
 
 
+class SentenceToken(_StrictBundleModel):
+    surface: str
+    lemma: str
+    pos: str | None = None
+    reading: str | None = None
+    start: int | None = Field(default=None, ge=0)
+    end: int | None = Field(default=None, ge=0)
+    isPunct: bool | None = None
+
+    @model_validator(mode="after")
+    def _validate_span_order(self) -> SentenceToken:
+        if self.start is not None and self.end is not None and self.start > self.end:
+            raise ValueError(
+                f"SentenceToken start ({self.start}) must be <= end ({self.end})"
+            )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_omit_unset_optional(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        for field_name in ("pos", "reading", "start", "end", "isPunct"):
+            if getattr(self, field_name) is None:
+                data.pop(field_name, None)
+        return data
+
+
+class ClauseChunk(_StrictBundleModel):
+    text: str
+    roleZh: str
+    glossZh: str
+
+
+class ContextualNote(_StrictBundleModel):
+    id: str = Field(min_length=1)
+    surface: str = Field(min_length=1)
+    lemma: str = Field(min_length=1)
+    isPhrase: bool | None = None
+    spanStart: int | None = Field(default=None, ge=0)
+    spanEnd: int | None = Field(default=None, ge=0)
+    pos: str | None = None
+    ipaOrReading: str | None = None
+    contextMeaningZh: str
+    baseMeaningContrastZh: str | None = None
+    nuanceBridgeZh: str | None = None
+    grammarRoleZh: str | None = None
+    collocation: str | None = None
+    occurrencePids: list[str] | None = None
+    isHighlightTarget: bool | None = None
+    isEphemeral: bool | None = None
+
+    @model_validator(mode="after")
+    def _validate_span_order(self) -> ContextualNote:
+        if (
+            self.spanStart is not None
+            and self.spanEnd is not None
+            and self.spanStart > self.spanEnd
+        ):
+            raise ValueError(
+                f"ContextualNote spanStart ({self.spanStart}) must be <= spanEnd ({self.spanEnd})"
+            )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_omit_unset_optional(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        for field_name in (
+            "isPhrase",
+            "spanStart",
+            "spanEnd",
+            "pos",
+            "ipaOrReading",
+            "baseMeaningContrastZh",
+            "nuanceBridgeZh",
+            "grammarRoleZh",
+            "collocation",
+            "occurrencePids",
+            "isHighlightTarget",
+            "isEphemeral",
+        ):
+            if getattr(self, field_name) is None:
+                data.pop(field_name, None)
+        return data
+
+
 class StudySentence(_StrictBundleModel):
     sid: str = Field(min_length=1)
     audioStartSec: float = Field(ge=0.0)
@@ -332,6 +437,11 @@ class StudySentence(_StrictBundleModel):
     rhetoricRole: RhetoricRole | None = None
     hedgingNoteZh: str | None = None
     translationStatus: TranslationStatus | None = None
+    tokens: list[SentenceToken] | None = None
+    clauseChunks: list[ClauseChunk] | None = None
+    literalGlossZh: str | None = None
+    discourseNoteZh: str | None = None
+    contextualNotes: list[ContextualNote] | None = None
 
     @model_validator(mode="after")
     def _validate_sentence_bounds(self) -> StudySentence:
@@ -373,6 +483,11 @@ class StudySentence(_StrictBundleModel):
             "rhetoricRole",
             "hedgingNoteZh",
             "translationStatus",
+            "tokens",
+            "clauseChunks",
+            "literalGlossZh",
+            "discourseNoteZh",
+            "contextualNotes",
         ):
             if getattr(self, field_name) is None:
                 data.pop(field_name, None)
@@ -387,6 +502,9 @@ class StudyParagraph(_StrictBundleModel):
     audioEndSec: float = Field(ge=0.0)
     sentences: list[StudySentence]
     inlineAssets: list[InlineAsset]
+    zhTranslation: str | None = None
+    discourseRoleZh: str | None = None
+    discourseConnectors: list[str] | None = None
 
     @model_validator(mode="after")
     def _validate_audio_bounds(self) -> StudyParagraph:
@@ -395,6 +513,20 @@ class StudyParagraph(_StrictBundleModel):
                 f"Paragraph audioEndSec ({self.audioEndSec}) < audioStartSec ({self.audioStartSec})"
             )
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_omit_unset_v3_fields(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        for field_name in (
+            "zhTranslation",
+            "discourseRoleZh",
+            "discourseConnectors",
+        ):
+            if getattr(self, field_name) is None:
+                data.pop(field_name, None)
+        return data
 
 
 class JaAtomic(_StrictBundleModel):
@@ -508,6 +640,72 @@ class CoverageSummary(_StrictBundleModel):
     totalContentTokens: int = Field(default=0, ge=0)
 
 
+class ArticleOutlineItem(_StrictBundleModel):
+    titleZh: str = Field(min_length=1)
+    pids: list[str] = Field(default_factory=list)
+    roleZh: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_omit_unset_optional(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        if self.roleZh is None:
+            data.pop("roleZh", None)
+        return data
+
+
+class ArticleGlossaryItem(_StrictBundleModel):
+    term: str = Field(min_length=1)
+    baseMeaningZh: str = Field(min_length=1)
+    articleTranslationZh: str = Field(min_length=1)
+    noteZh: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_omit_unset_optional(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        if self.noteZh is None:
+            data.pop("noteZh", None)
+        return data
+
+
+class ArticleOverview(_StrictBundleModel):
+    summaryZh: str = Field(min_length=1)
+    registerAndToneZh: str | None = None
+    outline: list[ArticleOutlineItem] = Field(default_factory=list)
+    glossary: list[ArticleGlossaryItem] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _serialize_omit_unset_optional(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        if self.registerAndToneZh is None:
+            data.pop("registerAndToneZh", None)
+        return data
+
+
+class BaseLexiconEntry(_StrictBundleModel):
+    lemma: str = Field(min_length=1)
+    pos: str | None = None
+    ipaOrReading: str | None = None
+    genderOrPlural: str | None = None
+    baseMeanings: list[str] = Field(default_factory=list)
+    freqBand: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_omit_unset_optional(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        for field_name in ("pos", "ipaOrReading", "genderOrPlural", "freqBand"):
+            if getattr(self, field_name) is None:
+                data.pop(field_name, None)
+        return data
+
+
 _STUDY_BUNDLE_OPTIONAL_V3_FIELDS = (
     "aiMeta",
     "preReadingPrimer",
@@ -516,16 +714,24 @@ _STUDY_BUNDLE_OPTIONAL_V3_FIELDS = (
     "audioChapters",
     "ephemeralGlossary",
     "coverageSummary",
+    "titleZh",
+    "fullTranslationZh",
+    "articleOverview",
+    "articleLexicon",
 )
 
 
 class StudyBundle(_StrictBundleModel):
-    bundleVersion: Literal["1.0"] = "1.0"
+    bundleVersion: BundleVersion = "1.0"
     articleId: UUIDStr
     lang: BundleLang
     renderMode: RenderMode
     domain: Domain
     title: str = Field(min_length=1)
+    titleZh: str | None = None
+    fullTranslationZh: str | None = None
+    articleOverview: ArticleOverview | None = None
+    articleLexicon: dict[str, BaseLexiconEntry] | None = None
     sourceMeta: SourceMeta
     executivePulse: ExecutivePulse
     audioTrack: AudioTrack | None = None
@@ -563,7 +769,14 @@ PosOrKind = Literal["vocab", "collocation", "syntax_pattern"]
 TrackHint = Literal["track_a_lang", "track_b_domain", "both"]
 InboxStatus = Literal["pending", "processing", "prewarmed", "resolved", "failed"]
 JobStatus = Literal["queued", "running", "succeeded", "failed", "aborted"]
+DeepAnalysisStatus = Literal["queued", "processing", "ready", "failed"]
 FsrsRating = Literal[1, 2, 3, 4]
+
+
+def _coerce_none_to_ready(value: Any) -> Any:
+    if value is None:
+        return "ready"
+    return value
 
 
 class PulseSummaryZh(BaseModel):
@@ -618,6 +831,9 @@ class StudyArticleRow(BaseModel):
     user_edited_at: datetime | None = None
     deleted_at: datetime | None = None
     bundle_updated_at: datetime | None = None
+    deep_analysis_status: Annotated[
+        DeepAnalysisStatus, BeforeValidator(_coerce_none_to_ready)
+    ] = "ready"
 
 
 class LexicalLedgerRow(BaseModel):
@@ -646,6 +862,15 @@ class LexicalLedgerRow(BaseModel):
     error_category_tag: str | None = None
     leech_rehab_count: int = Field(default=0, ge=0)
     updated_at: datetime | None = None
+    context_sentence: str | None = None
+    context_translation_zh: str | None = None
+    context_meaning_zh: str | None = None
+    base_meaning_zh: str | None = None
+    nuance_bridge_zh: str | None = None
+    source_article_id: UUIDStr | None = None
+    audio_r2_key: str | None = None
+    audio_clip_start_sec: float | None = Field(default=None, ge=0.0)
+    audio_clip_end_sec: float | None = Field(default=None, ge=0.0)
 
 
 class ConceptLedgerRow(BaseModel):
@@ -856,6 +1081,7 @@ class CreateCommuteFlagRequest(BaseModel):
     audio_sec: float | None = Field(default=None, ge=0.0)
     track_hint: TrackHint = "both"
     voice_memo_base64: str | None = None
+    voice_memo_mime_type: str | None = None
 
 
 class CreateCommuteFlagResponse(BaseModel):
@@ -911,6 +1137,15 @@ class FsrsEventItem(BaseModel):
     bridge_source_lang: CoreLang | None = None
     same_day_pre_taught: bool = False
     created_at: datetime | None = None
+    context_sentence: str | None = None
+    context_translation_zh: str | None = None
+    context_meaning_zh: str | None = None
+    base_meaning_zh: str | None = None
+    nuance_bridge_zh: str | None = None
+    source_article_id: UUIDStr | None = None
+    audio_r2_key: str | None = None
+    audio_clip_start_sec: float | None = Field(default=None, ge=0.0)
+    audio_clip_end_sec: float | None = Field(default=None, ge=0.0)
 
 
 class FsrsEventsRequest(BaseModel):
@@ -1109,6 +1344,33 @@ class TranslateSentenceResponse(BaseModel):
     plain_l2_paraphrase: str | None = None
     translation_status: TranslationStatus = "ready"
     ai_meta: dict[str, Any] = Field(default_factory=dict)
+
+
+LookupWordSource = Literal["bundle", "dict", "llm"]
+
+
+class LookupWordRequest(BaseModel):
+    user_id: UUIDStr | None = None
+    surface: NonBlankStr
+    lemma: str | None = None
+    paragraphId: str | None = None
+    sentenceId: str | None = None
+    sentenceText: str | None = None
+    phraseContext: str | None = None
+
+
+class LookupWordResponse(BaseModel):
+    surface: str = Field(min_length=1)
+    lemma: str = Field(min_length=1)
+    pos: str | None = None
+    ipaOrReading: str | None = None
+    contextMeaningZh: str
+    baseMeanings: list[str] = Field(default_factory=list)
+    baseMeaningContrastZh: str | None = None
+    nuanceBridgeZh: str | None = None
+    grammarRoleZh: str | None = None
+    collocation: str | None = None
+    source: LookupWordSource
 
 
 class ErrorProfileAdvisoryResponse(BaseModel):

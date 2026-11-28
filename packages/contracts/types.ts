@@ -7,9 +7,10 @@
 export const DEFAULT_USER_ID = "00000000-0000-0000-0000-000000000001" as const;
 
 // ---------------------------------------------------------------------------
-// 1. StudyBundle v1.0 Canonical Types (SPEC.md §5)
+// 1. StudyBundle v1.0 / v1.1 Canonical Types (SPEC.md §5)
 // ---------------------------------------------------------------------------
 
+export type BundleVersion = "1.0" | "1.1";
 export type CoreLang = "en" | "ja" | "de";
 export type BundleLang = CoreLang | "tri_relay";
 export type RenderMode =
@@ -91,6 +92,47 @@ export interface StudyTarget {
   triageRole?: TriageRole;
   inferHint?: string;
   polysemyWarning?: string;
+  baseMeaningZh?: string | null;
+  contextMeaningZh?: string | null;
+  nuanceBridgeZh?: string | null;
+  pos?: string | null;
+  ipaOrReading?: string | null;
+  collocation?: string | null;
+}
+
+export interface SentenceToken {
+  surface: string;
+  lemma: string;
+  pos?: string | null;
+  reading?: string | null;
+  start?: number | null;
+  end?: number | null;
+  isPunct?: boolean | null;
+}
+
+export interface ClauseChunk {
+  text: string;
+  roleZh: string;
+  glossZh: string;
+}
+
+export interface ContextualNote {
+  id: string;
+  surface: string;
+  lemma: string;
+  isPhrase?: boolean | null;
+  spanStart?: number | null;
+  spanEnd?: number | null;
+  pos?: string | null;
+  ipaOrReading?: string | null;
+  contextMeaningZh: string;
+  baseMeaningContrastZh?: string | null;
+  nuanceBridgeZh?: string | null;
+  grammarRoleZh?: string | null;
+  collocation?: string | null;
+  occurrencePids?: string[] | null;
+  isHighlightTarget?: boolean | null;
+  isEphemeral?: boolean | null;
 }
 
 export interface InlineAsset {
@@ -164,6 +206,11 @@ export interface StudySentence {
   rhetoricRole?: RhetoricRole;
   hedgingNoteZh?: string;
   translationStatus?: TranslationStatus;
+  tokens?: SentenceToken[] | null;
+  clauseChunks?: ClauseChunk[] | null;
+  literalGlossZh?: string | null;
+  discourseNoteZh?: string | null;
+  contextualNotes?: ContextualNote[] | null;
 }
 
 export interface StudyParagraph {
@@ -174,6 +221,9 @@ export interface StudyParagraph {
   audioEndSec: number;
   sentences: StudySentence[];
   inlineAssets: InlineAsset[];
+  zhTranslation?: string | null;
+  discourseRoleZh?: string | null;
+  discourseConnectors?: string[] | null;
 }
 
 export interface JaAtomic {
@@ -271,13 +321,46 @@ export interface CoverageSummary {
   totalContentTokens: number;
 }
 
+export interface ArticleOutlineItem {
+  titleZh: string;
+  pids: string[];
+  roleZh?: string | null;
+}
+
+export interface ArticleGlossaryItem {
+  term: string;
+  baseMeaningZh: string;
+  articleTranslationZh: string;
+  noteZh?: string | null;
+}
+
+export interface ArticleOverview {
+  summaryZh: string;
+  registerAndToneZh?: string | null;
+  outline: ArticleOutlineItem[];
+  glossary: ArticleGlossaryItem[];
+}
+
+export interface BaseLexiconEntry {
+  lemma: string;
+  pos?: string | null;
+  ipaOrReading?: string | null;
+  genderOrPlural?: string | null;
+  baseMeanings: string[];
+  freqBand?: string | null;
+}
+
 export interface StudyBundle {
-  bundleVersion: "1.0";
+  bundleVersion: BundleVersion;
   articleId: string;
   lang: BundleLang;
   renderMode: RenderMode;
   domain: Domain;
   title: string;
+  titleZh?: string | null;
+  fullTranslationZh?: string | null;
+  articleOverview?: ArticleOverview | null;
+  articleLexicon?: Record<string, BaseLexiconEntry> | null;
   sourceMeta: SourceMeta;
   executivePulse: ExecutivePulse;
   audioTrack?: AudioTrack | null;
@@ -327,6 +410,7 @@ export type InboxStatus =
   | "resolved"
   | "failed";
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "aborted";
+export type DeepAnalysisStatus = "queued" | "processing" | "ready" | "failed";
 export type FsrsRating = 1 | 2 | 3 | 4;
 
 export interface LangProfileConfig {
@@ -406,6 +490,7 @@ export interface StudyArticleRow {
   user_edited_at?: string | null;
   deleted_at?: string | null;
   bundle_updated_at?: string | null;
+  deep_analysis_status?: DeepAnalysisStatus | null;
 }
 
 export interface LexicalLedgerRow {
@@ -434,6 +519,15 @@ export interface LexicalLedgerRow {
   error_category_tag?: string | null;
   leech_rehab_count?: number;
   updated_at?: string | null;
+  context_sentence?: string | null;
+  context_translation_zh?: string | null;
+  context_meaning_zh?: string | null;
+  base_meaning_zh?: string | null;
+  nuance_bridge_zh?: string | null;
+  source_article_id?: string | null;
+  audio_r2_key?: string | null;
+  audio_clip_start_sec?: number | null;
+  audio_clip_end_sec?: number | null;
 }
 
 export interface ConceptLedgerRow {
@@ -579,6 +673,15 @@ export interface FsrsEventItem {
   bridge_source_lang?: CoreLang | null;
   same_day_pre_taught?: boolean;
   created_at?: string | null;
+  context_sentence?: string | null;
+  context_translation_zh?: string | null;
+  context_meaning_zh?: string | null;
+  base_meaning_zh?: string | null;
+  nuance_bridge_zh?: string | null;
+  source_article_id?: string | null;
+  audio_r2_key?: string | null;
+  audio_clip_start_sec?: number | null;
+  audio_clip_end_sec?: number | null;
 }
 
 export interface OutboxFlagPayload {
@@ -866,6 +969,32 @@ export interface TranslateSentenceResponse {
   plain_l2_paraphrase?: string | null;
   translation_status: TranslationStatus;
   ai_meta?: Record<string, unknown>;
+}
+
+export type LookupWordSource = "bundle" | "dict" | "llm";
+
+export interface LookupWordRequest {
+  user_id?: string | null;
+  surface: string;
+  lemma?: string | null;
+  paragraphId?: string | null;
+  sentenceId?: string | null;
+  sentenceText?: string | null;
+  phraseContext?: string | null;
+}
+
+export interface LookupWordResponse {
+  surface: string;
+  lemma: string;
+  pos?: string | null;
+  ipaOrReading?: string | null;
+  contextMeaningZh: string;
+  baseMeanings: string[];
+  baseMeaningContrastZh?: string | null;
+  nuanceBridgeZh?: string | null;
+  grammarRoleZh?: string | null;
+  collocation?: string | null;
+  source: LookupWordSource;
 }
 
 // ---------------------------------------------------------------------------
