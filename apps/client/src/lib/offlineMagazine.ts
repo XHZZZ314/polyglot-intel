@@ -180,6 +180,12 @@ export interface SyncMagazineResult {
   failedIds: string[];
   decayResult: DecayResult;
   telemetry: MagazineTelemetry;
+  updatedBundles?: Record<string, StudyBundle>;
+}
+
+export interface CachedArticleAssetsIndex {
+  cachedBundleIds: Record<string, boolean>;
+  cachedAudioIds: Record<string, boolean>;
 }
 
 export interface PendingArticleStatusPatch {
@@ -418,12 +424,25 @@ export class IndexedDBMagazineBackend implements MagazineStorageBackend {
   private readonly dbName = "polyglot_intel_magazine_v1";
   private readonly storeName = "files";
   private memoryFallback = new MemoryMagazineBackend();
+  private dbInstance: IDBDatabase | null = null;
+  private dbPromise: Promise<IDBDatabase | null> | null = null;
+
+  private resetCachedConnection(): void {
+    this.dbInstance = null;
+    this.dbPromise = null;
+  }
 
   private openDb(): Promise<IDBDatabase | null> {
     if (typeof indexedDB === "undefined") {
       return Promise.resolve(null);
     }
-    return new Promise((resolve) => {
+    if (this.dbInstance) {
+      return Promise.resolve(this.dbInstance);
+    }
+    if (this.dbPromise) {
+      return this.dbPromise;
+    }
+    this.dbPromise = new Promise<IDBDatabase | null>((resolve) => {
       try {
         const req = indexedDB.open(this.dbName, 1);
         req.onupgradeneeded = () => {
@@ -432,12 +451,77 @@ export class IndexedDBMagazineBackend implements MagazineStorageBackend {
             db.createObjectStore(this.storeName);
           }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
+        req.onsuccess = () => {
+          const db = req.result;
+          this.dbInstance = db;
+          db.onclose = () => {
+            if (this.dbInstance === db) {
+              this.resetCachedConnection();
+            }
+          };
+          db.onversionchange = () => {
+            if (this.dbInstance === db) {
+              this.resetCachedConnection();
+            }
+            try {
+              db.close();
+            } catch {
+              // Ignore
+            }
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          this.resetCachedConnection();
+          resolve(null);
+        };
+        req.onblocked = () => {
+          this.resetCachedConnection();
+          resolve(null);
+        };
       } catch {
+        this.resetCachedConnection();
         resolve(null);
       }
     });
+    return this.dbPromise;
+  }
+
+  close(): void {
+    const db = this.dbInstance;
+    this.resetCachedConnection();
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  private async withDb<T>(
+    operation: (db: IDBDatabase) => Promise<T>,
+    fallback: () => Promise<T>
+  ): Promise<T> {
+    const db = await this.openDb();
+    if (!db) {
+      return fallback();
+    }
+    try {
+      return await operation(db);
+    } catch (err) {
+      // Retry once if the cached IDBDatabase was closed externally (InvalidStateError)
+      const name = err && typeof err === "object" ? (err as { name?: string }).name : "";
+      if (name === "InvalidStateError") {
+        this.resetCachedConnection();
+        const freshDb = await this.openDb();
+        if (freshDb) {
+          return operation(freshDb);
+        }
+        return fallback();
+      }
+      throw err;
+    }
   }
 
   async readText(relPath: string): Promise<string | null> {
@@ -451,90 +535,70 @@ export class IndexedDBMagazineBackend implements MagazineStorageBackend {
 
   async writeBytes(relPath: string, bytes: Uint8Array): Promise<void> {
     const safe = assertSafeRelativePath(relPath);
-    const db = await this.openDb();
-    if (!db) {
-      await this.memoryFallback.writeBytes(safe, bytes);
-      return;
-    }
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(this.storeName, "readwrite");
-      tx.objectStore(this.storeName).put(new Uint8Array(bytes), safe);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error);
-      };
-    });
+    await this.withDb(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(this.storeName, "readwrite");
+          tx.objectStore(this.storeName).put(new Uint8Array(bytes), safe);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+        }),
+      () => this.memoryFallback.writeBytes(safe, bytes)
+    );
   }
 
   async readBytes(relPath: string): Promise<Uint8Array | null> {
     const safe = assertSafeRelativePath(relPath);
-    const db = await this.openDb();
-    if (!db) {
-      return this.memoryFallback.readBytes(safe);
-    }
-    return new Promise((resolve) => {
-      const tx = db.transaction(this.storeName, "readonly");
-      const req = tx.objectStore(this.storeName).get(safe);
-      req.onsuccess = () => {
-        db.close();
-        const val = req.result;
-        if (val instanceof Uint8Array) resolve(val);
-        else if (val instanceof ArrayBuffer) resolve(new Uint8Array(val));
-        else resolve(null);
-      };
-      req.onerror = () => {
-        db.close();
-        resolve(null);
-      };
-    });
+    return this.withDb(
+      (db) =>
+        new Promise<Uint8Array | null>((resolve) => {
+          const tx = db.transaction(this.storeName, "readonly");
+          const req = tx.objectStore(this.storeName).get(safe);
+          req.onsuccess = () => {
+            const val = req.result;
+            if (val instanceof Uint8Array) resolve(val);
+            else if (val instanceof ArrayBuffer) resolve(new Uint8Array(val));
+            else resolve(null);
+          };
+          req.onerror = () => resolve(null);
+        }),
+      () => this.memoryFallback.readBytes(safe)
+    );
   }
 
   async deleteFile(relPath: string): Promise<void> {
     const safe = assertSafeRelativePath(relPath);
-    const db = await this.openDb();
-    if (!db) {
-      await this.memoryFallback.deleteFile(safe);
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(this.storeName, "readwrite");
-      tx.objectStore(this.storeName).delete(safe);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    });
+    await this.withDb(
+      (db) =>
+        new Promise<void>((resolve) => {
+          const tx = db.transaction(this.storeName, "readwrite");
+          tx.objectStore(this.storeName).delete(safe);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        }),
+      () => this.memoryFallback.deleteFile(safe)
+    );
   }
 
   async listFiles(prefix = ""): Promise<string[]> {
     const cleanPrefix = assertSafePrefix(prefix);
-    const db = await this.openDb();
-    if (!db) {
-      return this.memoryFallback.listFiles(cleanPrefix);
-    }
-    return new Promise((resolve) => {
-      const tx = db.transaction(this.storeName, "readonly");
-      const req = tx.objectStore(this.storeName).getAllKeys();
-      req.onsuccess = () => {
-        db.close();
-        const keys = (req.result as string[]).filter(
-          (k) => !cleanPrefix || k.startsWith(cleanPrefix)
-        );
-        resolve(keys.sort());
-      };
-      req.onerror = () => {
-        db.close();
-        resolve([]);
-      };
-    });
+    return this.withDb(
+      (db) =>
+        new Promise<string[]>((resolve) => {
+          const tx = db.transaction(this.storeName, "readonly");
+          const req = tx.objectStore(this.storeName).getAllKeys();
+          req.onsuccess = () => {
+            const keys = (req.result as string[]).filter(
+              (k) => !cleanPrefix || k.startsWith(cleanPrefix)
+            );
+            resolve(keys.sort());
+          };
+          req.onerror = () => resolve([]);
+        }),
+      () => this.memoryFallback.listFiles(cleanPrefix)
+    );
   }
 
   async getFileSize(relPath: string): Promise<number> {
@@ -710,6 +774,17 @@ function getArticleDirPrefix(articleId: string): string {
   return `magazine/${assertSafeArticleId(articleId)}`;
 }
 
+export function isRemoteBundleNewer(
+  remoteBundleUpdatedAt: string | null | undefined,
+  localBundleUpdatedAt: string | null | undefined
+): boolean {
+  const remoteMs = parseTimestampMs(remoteBundleUpdatedAt);
+  if (remoteMs === null) return false;
+  const localMs = parseTimestampMs(localBundleUpdatedAt);
+  if (localMs === null) return true;
+  return remoteMs > localMs;
+}
+
 export async function readLocalArticleMeta(
   articleId: string,
   backend = getMagazineBackend()
@@ -724,6 +799,15 @@ export async function readLocalArticleMeta(
   }
 }
 
+export async function writeLocalArticleMeta(
+  articleId: string,
+  meta: MagazineArticleMeta,
+  backend = getMagazineBackend()
+): Promise<void> {
+  const dir = getArticleDirPrefix(articleId);
+  await backend.writeText(`${dir}/meta.json`, JSON.stringify(meta));
+}
+
 export async function readLocalBundle(
   articleId: string,
   backend = getMagazineBackend()
@@ -736,6 +820,35 @@ export async function readLocalBundle(
   } catch {
     return null;
   }
+}
+
+export async function writeLocalBundle(
+  articleId: string,
+  bundle: StudyBundle,
+  backend = getMagazineBackend()
+): Promise<void> {
+  const dir = getArticleDirPrefix(articleId);
+  await backend.writeText(`${dir}/bundle.v1.json`, JSON.stringify(bundle));
+}
+
+export async function listCachedArticleAssets(
+  backend = getMagazineBackend()
+): Promise<CachedArticleAssetsIndex> {
+  const files = await backend.listFiles("magazine/");
+  const cachedBundleIds: Record<string, boolean> = {};
+  const cachedAudioIds: Record<string, boolean> = {};
+  for (const file of files) {
+    const parts = file.split("/");
+    if (parts.length === 3 && parts[0] === "magazine" && parts[1]) {
+      const aid = parts[1];
+      if (parts[2] === "bundle.v1.json") {
+        cachedBundleIds[aid] = true;
+      } else if (parts[2] === "narration.opus") {
+        cachedAudioIds[aid] = true;
+      }
+    }
+  }
+  return { cachedBundleIds, cachedAudioIds };
 }
 
 export async function updateLocalArticleMeta(
@@ -794,6 +907,7 @@ export async function syncMagazine(
   const skippedIds: string[] = [];
   const failedIds: string[] = [];
   const remoteColdIds = new Set<string>();
+  const updatedBundles: Record<string, StudyBundle> = {};
 
   const pendingPatches = await listPendingStatusPatches(backend);
   const pendingArticlePatchByKey = new Map<string, PendingArticleStatusPatch>();
@@ -910,19 +1024,19 @@ export async function syncMagazine(
     }
 
     const dir = getArticleDirPrefix(safeId);
-    const meta: MagazineArticleMeta = {
-      ...art,
-      funnel_stage: effectiveFunnelStage,
-      read_status: effectiveReadStatus,
-      is_pinned: effectiveIsPinned,
-      expires_at: effectiveExpiresAt,
-      synced_at: existingMeta?.synced_at ?? nowIso,
-      completed_at: effectiveCompletedAt,
-    };
-    await backend.writeText(`${dir}/meta.json`, JSON.stringify(meta));
+    const localDiskBundle = await readLocalBundle(safeId, backend);
+    const needsRemoteRefresh =
+      Boolean(options.fetchBundle) &&
+      isRemoteBundleNewer(
+        art.bundle_updated_at,
+        existingMeta?.bundle_updated_at
+      );
 
     let articleFailed = false;
-    let bundle: StudyBundle | null = options.bundlesById?.[safeId] ?? null;
+    let bundle: StudyBundle | null = needsRemoteRefresh
+      ? null
+      : options.bundlesById?.[safeId] ?? localDiskBundle ?? null;
+
     if (!bundle && options.fetchBundle) {
       try {
         if (art.r2_bundle_key) {
@@ -939,13 +1053,35 @@ export async function syncMagazine(
       }
     }
 
+    const effectiveBundleUpdatedAt =
+      articleFailed && needsRemoteRefresh
+        ? existingMeta?.bundle_updated_at ?? null
+        : art.bundle_updated_at ?? existingMeta?.bundle_updated_at ?? null;
+
+    const meta: MagazineArticleMeta = {
+      ...art,
+      funnel_stage: effectiveFunnelStage,
+      read_status: effectiveReadStatus,
+      is_pinned: effectiveIsPinned,
+      expires_at: effectiveExpiresAt,
+      synced_at: existingMeta?.synced_at ?? nowIso,
+      completed_at: effectiveCompletedAt,
+      bundle_updated_at: effectiveBundleUpdatedAt,
+    };
+    await backend.writeText(`${dir}/meta.json`, JSON.stringify(meta));
+
     if (bundle) {
       await backend.writeText(`${dir}/bundle.v1.json`, JSON.stringify(bundle));
+      updatedBundles[safeId] = bundle;
 
       // Dual R2 key resolution: use exact r2_audio_key or bundle.audioTrack.r2Key
       const audioR2Key = art.r2_audio_key ?? bundle.audioTrack?.r2Key ?? null;
       const existingAudio = await backend.getFileSize(`${dir}/narration.opus`);
-      if (audioR2Key && existingAudio === 0) {
+      const audioKeyChanged =
+        Boolean(audioR2Key) &&
+        Boolean(existingMeta?.r2_audio_key) &&
+        existingMeta?.r2_audio_key !== audioR2Key;
+      if (audioR2Key && (existingAudio === 0 || audioKeyChanged)) {
         try {
           const validAudioKey = validateR2Key(audioR2Key, options.userId);
           if (options.fetchAssetBytes) {
@@ -1007,6 +1143,7 @@ export async function syncMagazine(
     failedIds,
     decayResult,
     telemetry,
+    updatedBundles,
   };
 }
 
@@ -1205,13 +1342,37 @@ export async function getStorageTelemetry(
   };
 }
 
-let outboxLockChain: Promise<void> = Promise.resolve();
+const outboxLockChains = new WeakMap<MagazineStorageBackend, Promise<void>>();
+const outboxFlushChains = new WeakMap<MagazineStorageBackend, Promise<void>>();
 
-function withOutboxLock<T>(fn: () => Promise<T>): Promise<T> {
-  const run = outboxLockChain.then(fn, fn);
-  outboxLockChain = run.then(
-    () => undefined,
-    () => undefined
+function withOutboxLock<T>(
+  backend: MagazineStorageBackend,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = outboxLockChains.get(backend) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  outboxLockChains.set(
+    backend,
+    run.then(
+      () => undefined,
+      () => undefined
+    )
+  );
+  return run;
+}
+
+function withOutboxFlushLock<T>(
+  backend: MagazineStorageBackend,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = outboxFlushChains.get(backend) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  outboxFlushChains.set(
+    backend,
+    run.then(
+      () => undefined,
+      () => undefined
+    )
   );
   return run;
 }
@@ -1260,7 +1421,7 @@ export async function enqueueOutboxEvent(
   event: OutboxEvent,
   backend = getMagazineBackend()
 ): Promise<{ queuedCount: number; added: boolean; events: OutboxEvent[] }> {
-  return withOutboxLock(async () => {
+  return withOutboxLock(backend, async () => {
     const existing = await listOutboxEvents(backend);
     const incomingKey = getOutboxEventId(event);
 
@@ -1291,13 +1452,43 @@ export function isPermanentClientError(err: unknown): boolean {
   return status === 400 || status === 404 || status === 422;
 }
 
-let statusPatchLockChain: Promise<void> = Promise.resolve();
+const statusPatchLockChains = new WeakMap<
+  MagazineStorageBackend,
+  Promise<void>
+>();
+const statusPatchFlushChains = new WeakMap<
+  MagazineStorageBackend,
+  Promise<void>
+>();
 
-function withStatusPatchLock<T>(fn: () => Promise<T>): Promise<T> {
-  const run = statusPatchLockChain.then(fn, fn);
-  statusPatchLockChain = run.then(
-    () => undefined,
-    () => undefined
+function withStatusPatchLock<T>(
+  backend: MagazineStorageBackend,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = statusPatchLockChains.get(backend) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  statusPatchLockChains.set(
+    backend,
+    run.then(
+      () => undefined,
+      () => undefined
+    )
+  );
+  return run;
+}
+
+function withStatusPatchFlushLock<T>(
+  backend: MagazineStorageBackend,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = statusPatchFlushChains.get(backend) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  statusPatchFlushChains.set(
+    backend,
+    run.then(
+      () => undefined,
+      () => undefined
+    )
   );
   return run;
 }
@@ -1363,7 +1554,7 @@ export async function enqueueStatusPatch(
       },
   backend = getMagazineBackend()
 ): Promise<PendingStatusPatch[]> {
-  return withStatusPatchLock(async () => {
+  return withStatusPatchLock(backend, async () => {
     const userId = (input.userId ?? USER_ID).trim() || USER_ID;
     const targetId = input.targetId.trim();
     const nowIso = input.timestamp ?? new Date().toISOString();
@@ -1426,7 +1617,7 @@ export async function removePendingStatusPatch(
   targetId: string,
   backend = getMagazineBackend()
 ): Promise<PendingStatusPatch[]> {
-  return withStatusPatchLock(async () => {
+  return withStatusPatchLock(backend, async () => {
     const existing = await listPendingStatusPatches(backend);
     const next = existing.filter(
       (p) => !(p.userId === userId && p.kind === kind && p.targetId === targetId)
@@ -1443,9 +1634,13 @@ export async function flushPendingStatusPatches(
   userId = USER_ID,
   backend = getMagazineBackend()
 ): Promise<FlushStatusPatchesResult> {
-  return withStatusPatchLock(async () => {
-    const allPatches = await listPendingStatusPatches(backend);
-    const userPatches = allPatches.filter((p) => p.userId === userId);
+  return withStatusPatchFlushLock(backend, async () => {
+    const snapshot = await withStatusPatchLock(backend, async () => {
+      const allPatches = await listPendingStatusPatches(backend);
+      const pendingOutboxEvents = await listOutboxEvents(backend);
+      return { allPatches, pendingOutboxEvents };
+    });
+    const userPatches = snapshot.allPatches.filter((p) => p.userId === userId);
     if (userPatches.length === 0) {
       return {
         flushedCount: 0,
@@ -1463,8 +1658,7 @@ export async function flushPendingStatusPatches(
       return ta - tb;
     });
 
-    const pendingOutboxEvents = await listOutboxEvents(backend);
-    const pendingOutboxFlagEvents = pendingOutboxEvents.filter(
+    const pendingOutboxFlagEvents = snapshot.pendingOutboxEvents.filter(
       (e): e is Extract<OutboxEvent, { type: "commute_flag" }> =>
         e.type === "commute_flag"
     );
@@ -1482,8 +1676,8 @@ export async function flushPendingStatusPatches(
       return ids;
     };
 
-    const succeededKeys = new Set<string>();
-    const quarantinedKeys = new Set<string>();
+    const succeededUpdatedAtByKey = new Map<string, string>();
+    const quarantinedUpdatedAtByKey = new Map<string, string>();
     const quarantinedPatches: PendingStatusPatch[] = [];
     const failedIds: string[] = [];
     const updatedFlagsById = new Map<string, CommuteFlagRow>();
@@ -1507,11 +1701,11 @@ export async function flushPendingStatusPatches(
             bodyPatch,
             patch.userId
           );
-          succeededKeys.add(key);
+          succeededUpdatedAtByKey.set(key, patch.updatedAt);
         } catch (err) {
           failedIds.push(patch.id);
           if (isPermanentClientError(err)) {
-            quarantinedKeys.add(key);
+            quarantinedUpdatedAtByKey.set(key, patch.updatedAt);
             quarantinedPatches.push(patch);
           }
         }
@@ -1531,45 +1725,54 @@ export async function flushPendingStatusPatches(
           if (res?.flag) {
             updatedFlagsById.set(res.flag.id, res.flag);
           }
-          succeededKeys.add(key);
+          succeededUpdatedAtByKey.set(key, patch.updatedAt);
         } catch (err) {
           failedIds.push(patch.id);
           if (isPermanentClientError(err)) {
-            quarantinedKeys.add(key);
+            quarantinedUpdatedAtByKey.set(key, patch.updatedAt);
             quarantinedPatches.push(patch);
           }
         }
       }
     }
 
-    if (quarantinedPatches.length > 0) {
-      let prevQuarantine: PendingStatusPatch[] = [];
-      const rawQ = await backend.readText(STATUS_PATCH_QUARANTINE_PATH);
-      if (rawQ) {
-        try {
-          const parsed = JSON.parse(rawQ);
-          if (Array.isArray(parsed)) {
-            prevQuarantine = parsed.filter(isValidPendingStatusPatch);
+    const remainingUser = await withStatusPatchLock(backend, async () => {
+      if (quarantinedPatches.length > 0) {
+        let prevQuarantine: PendingStatusPatch[] = [];
+        const rawQ = await backend.readText(STATUS_PATCH_QUARANTINE_PATH);
+        if (rawQ) {
+          try {
+            const parsed = JSON.parse(rawQ);
+            if (Array.isArray(parsed)) {
+              prevQuarantine = parsed.filter(isValidPendingStatusPatch);
+            }
+          } catch {
+            prevQuarantine = [];
           }
-        } catch {
-          prevQuarantine = [];
         }
+        await backend.writeText(
+          STATUS_PATCH_QUARANTINE_PATH,
+          JSON.stringify([...prevQuarantine, ...quarantinedPatches])
+        );
       }
+
+      // Re-read current pending patches so patches enqueued/updated during network I/O are never lost
+      const latestAll = await listPendingStatusPatches(backend);
+      const nextAll = latestAll.filter((patch) => {
+        const key = `${patch.kind}:${patch.userId}:${patch.targetId}`;
+        if (succeededUpdatedAtByKey.get(key) === patch.updatedAt) return false;
+        if (quarantinedUpdatedAtByKey.get(key) === patch.updatedAt) return false;
+        return true;
+      });
       await backend.writeText(
-        STATUS_PATCH_QUARANTINE_PATH,
-        JSON.stringify([...prevQuarantine, ...quarantinedPatches])
+        PENDING_STATUS_PATCHES_PATH,
+        JSON.stringify(nextAll)
       );
-    }
-
-    const nextAll = allPatches.filter((patch) => {
-      const key = `${patch.kind}:${patch.userId}:${patch.targetId}`;
-      return !succeededKeys.has(key) && !quarantinedKeys.has(key);
+      return nextAll.filter((p) => p.userId === userId);
     });
-    await backend.writeText(PENDING_STATUS_PATCHES_PATH, JSON.stringify(nextAll));
 
-    const remainingUser = nextAll.filter((p) => p.userId === userId);
     return {
-      flushedCount: succeededKeys.size,
+      flushedCount: succeededUpdatedAtByKey.size,
       remainingCount: remainingUser.length,
       failedIds,
       quarantinedIds: quarantinedPatches.map((p) => p.id),
@@ -1584,8 +1787,8 @@ export async function flushOutbox(
   userId = USER_ID,
   backend = getMagazineBackend()
 ): Promise<FlushOutboxResult> {
-  const outboxResult = await withOutboxLock(async () => {
-    const events = await listOutboxEvents(backend);
+  const outboxResult = await withOutboxFlushLock(backend, async () => {
+    const events = await withOutboxLock(backend, () => listOutboxEvents(backend));
     if (events.length === 0) {
       return {
         flushedCount: 0,
@@ -1675,28 +1878,35 @@ export async function flushOutbox(
       }
     }
 
-    if (quarantinedEvents.length > 0) {
-      let prevQuarantine: OutboxEvent[] = [];
-      const rawQ = await backend.readText(OUTBOX_QUARANTINE_PATH);
-      if (rawQ) {
-        try {
-          const parsed = JSON.parse(rawQ);
-          if (Array.isArray(parsed)) prevQuarantine = parsed.filter(isValidOutboxEvent);
-        } catch {
-          prevQuarantine = [];
+    const remainingEvents = await withOutboxLock(backend, async () => {
+      if (quarantinedEvents.length > 0) {
+        let prevQuarantine: OutboxEvent[] = [];
+        const rawQ = await backend.readText(OUTBOX_QUARANTINE_PATH);
+        if (rawQ) {
+          try {
+            const parsed = JSON.parse(rawQ);
+            if (Array.isArray(parsed)) {
+              prevQuarantine = parsed.filter(isValidOutboxEvent);
+            }
+          } catch {
+            prevQuarantine = [];
+          }
         }
+        await backend.writeText(
+          OUTBOX_QUARANTINE_PATH,
+          JSON.stringify([...prevQuarantine, ...quarantinedEvents])
+        );
       }
-      await backend.writeText(
-        OUTBOX_QUARANTINE_PATH,
-        JSON.stringify([...prevQuarantine, ...quarantinedEvents])
-      );
-    }
 
-    const remainingEvents = sorted.filter((e) => {
-      const key = getOutboxEventId(e);
-      return !succeededKeys.has(key) && !quarantinedKeys.has(key);
+      // Re-read latest outbox so events enqueued concurrently while network I/O was in flight are preserved
+      const latestEvents = await listOutboxEvents(backend);
+      const nextRemaining = latestEvents.filter((e) => {
+        const key = getOutboxEventId(e);
+        return !succeededKeys.has(key) && !quarantinedKeys.has(key);
+      });
+      await backend.writeText(OUTBOX_FILE_PATH, JSON.stringify(nextRemaining));
+      return nextRemaining;
     });
-    await backend.writeText(OUTBOX_FILE_PATH, JSON.stringify(remainingEvents));
 
     return {
       flushedCount: succeededKeys.size,

@@ -9,15 +9,17 @@ import {
 import {
   FALLBACK_OPUS_MEMO_BASE64,
   nativeAudioBridge,
+  type AudioSentenceCue,
 } from "@/lib/nativeAudioBridge";
 import { SEED_ARTICLES, SEED_BUNDLES_BY_ID } from "@/lib/seedData";
 import {
+  buildSentenceCues,
   buildTtsPlaybackPlan,
   clampRate,
   formatTtsLangLabel,
   isBuiltInSeedArticleId,
   makeUuid,
-  resolveParagraphIdAtSec,
+  resolveSentenceAndParagraphAtSec,
   type AudioSlice,
   type SliceContext,
   type StoreGet,
@@ -30,17 +32,22 @@ export function createAudioSlice(
   ctx: SliceContext
 ): AudioSlice {
   const initialArticleId = SEED_ARTICLES[0]?.id ?? null;
+  const initialBundle = initialArticleId
+    ? SEED_BUNDLES_BY_ID[initialArticleId]
+    : undefined;
 
   return {
     audioState: {
       articleId: initialArticleId,
       paragraphId: "p1",
+      currentSentenceId: initialBundle?.paragraphs[0]?.sentences[0]?.sid ?? null,
       positionSec: 0,
       isPlaying: false,
-      durationSec:
-        (initialArticleId &&
-          SEED_BUNDLES_BY_ID[initialArticleId]?.audioTrack?.durationSec) ||
-        0,
+      durationSec: initialBundle?.audioTrack?.durationSec || 0,
+      abLoopActive: false,
+      abLoopSentenceId: null,
+      abLoopStartSec: null,
+      abLoopEndSec: null,
     },
     playbackRate: 1.0,
     ttsNotice: null,
@@ -58,6 +65,20 @@ export function createAudioSlice(
       const bundle = state.bundlesById[articleId];
       const article = state.articles.find((a) => a.id === articleId);
       const plan = buildTtsPlaybackPlan(bundle, article, pid, startSec);
+      const sentenceCues: AudioSentenceCue[] = plan.forceDirectTts
+        ? plan.segments.map((seg) => ({
+            sid: seg.sentenceId ?? pid,
+            pid: seg.paragraphId,
+            startSec: seg.startSec,
+            endSec: seg.endSec,
+          }))
+        : buildSentenceCues(bundle);
+      const resolvedStart = plan.forceDirectTts
+        ? {
+            paragraphId: pid,
+            sentenceId: plan.segments[0]?.sentenceId ?? null,
+          }
+        : resolveSentenceAndParagraphAtSec(bundle, plan.startSec, pid);
 
       const r2Key = article?.r2_audio_key ?? bundle?.audioTrack?.r2Key ?? null;
       const isSeedArticle = isBuiltInSeedArticleId(articleId);
@@ -73,17 +94,33 @@ export function createAudioSlice(
           ? api.getMediaUrl(r2Key)
           : `seed://${articleId}/${plan.forceDirectTts ? pid : "narration.opus"}`;
 
+      const switchedArticle =
+        Boolean(state.audioState.articleId) &&
+        state.audioState.articleId !== articleId;
       ctx.runtime.loadedAudioArticleId = articleId;
 
-      set({
+      set((prev) => ({
         audioState: {
           articleId,
           paragraphId: pid,
+          currentSentenceId: resolvedStart.sentenceId,
           positionSec: plan.startSec,
           isPlaying: true,
           durationSec: plan.durationSec,
+          abLoopActive: switchedArticle
+            ? false
+            : prev.audioState.abLoopActive ?? false,
+          abLoopSentenceId: switchedArticle
+            ? null
+            : prev.audioState.abLoopSentenceId ?? null,
+          abLoopStartSec: switchedArticle
+            ? null
+            : prev.audioState.abLoopStartSec ?? null,
+          abLoopEndSec: switchedArticle
+            ? null
+            : prev.audioState.abLoopEndSec ?? null,
         },
-      });
+      }));
 
       await nativeAudioBridge.loadAndPlay({
         articleId,
@@ -94,6 +131,7 @@ export function createAudioSlice(
         lang: plan.lang,
         playbackRate: state.playbackRate,
         ttsSegments: plan.segments,
+        sentenceCues,
       });
     },
 
@@ -137,18 +175,98 @@ export function createAudioSlice(
         const bundle = prev.audioState.articleId
           ? prev.bundlesById[prev.audioState.articleId]
           : undefined;
+        const resolved = resolveSentenceAndParagraphAtSec(
+          bundle,
+          clamped,
+          prev.audioState.paragraphId ?? "p1"
+        );
         return {
           audioState: {
             ...prev.audioState,
             positionSec: clamped,
-            paragraphId: resolveParagraphIdAtSec(
-              bundle,
-              clamped,
-              prev.audioState.paragraphId ?? "p1"
-            ),
+            paragraphId: resolved.paragraphId,
+            currentSentenceId: resolved.sentenceId,
           },
         };
       });
+    },
+
+    toggleSentenceAbLoop: async (sentenceId: string) => {
+      const state = get();
+      if (
+        state.audioState.abLoopActive &&
+        state.audioState.abLoopSentenceId === sentenceId
+      ) {
+        await get().clearAbLoop();
+        return;
+      }
+
+      const candidateArticleIds = [
+        state.activeArticleId,
+        state.audioState.articleId,
+      ].filter((id): id is string => Boolean(id));
+
+      let foundArticleId: string | null = null;
+      let foundPid: string | null = null;
+      let startSec = 0;
+      let endSec = 0;
+
+      for (const aid of candidateArticleIds) {
+        const bundle = state.bundlesById[aid];
+        if (!bundle) continue;
+        for (const para of bundle.paragraphs) {
+          const sent = para.sentences.find((s) => s.sid === sentenceId);
+          if (sent) {
+            foundArticleId = aid;
+            foundPid = para.pid;
+            startSec = Number.isFinite(sent.audioStartSec)
+              ? Math.max(0, sent.audioStartSec)
+              : Math.max(0, para.audioStartSec ?? 0);
+            const rawEnd = Number.isFinite(sent.audioEndSec)
+              ? sent.audioEndSec
+              : para.audioEndSec ?? startSec + 1;
+            endSec = rawEnd > startSec + 0.06 ? rawEnd : startSec + 1.0;
+            break;
+          }
+        }
+        if (foundArticleId) break;
+      }
+
+      if (!foundArticleId || !foundPid) {
+        return;
+      }
+
+      await ctx.ensureBridgeListeners();
+      if (ctx.runtime.loadedAudioArticleId !== foundArticleId) {
+        await get().playArticleParagraph(foundArticleId, foundPid, startSec);
+      }
+
+      await nativeAudioBridge.setAbLoop({ startSec, endSec });
+      set((prev) => ({
+        audioState: {
+          ...prev.audioState,
+          articleId: foundArticleId,
+          paragraphId: foundPid,
+          currentSentenceId: sentenceId,
+          abLoopActive: true,
+          abLoopSentenceId: sentenceId,
+          abLoopStartSec: startSec,
+          abLoopEndSec: endSec,
+        },
+      }));
+    },
+
+    clearAbLoop: async () => {
+      await nativeAudioBridge.clearAbLoop();
+      set((prev) => ({
+        audioState: {
+          ...prev.audioState,
+          abLoopActive: false,
+          abLoopSentenceId: null,
+          abLoopStartSec: null,
+          abLoopEndSec: null,
+        },
+      }));
     },
 
     setPlaybackRate: async (rate: number) => {

@@ -48,6 +48,12 @@ export function getSupabaseClient(): SupabaseClient | null {
   return cachedClient;
 }
 
+export function setSupabaseClientForTesting(
+  client: SupabaseClient | null
+): void {
+  cachedClient = client;
+}
+
 export function resetSupabaseClientForTesting(): void {
   cachedClient = undefined;
 }
@@ -217,8 +223,10 @@ export async function upsertArticleToSupabase(
       read_status: article.read_status,
       published_at: article.published_at ?? new Date().toISOString(),
       expires_at: article.expires_at ?? null,
+      bundle_updated_at: article.bundle_updated_at ?? null,
+      deep_analysis_status: article.deep_analysis_status ?? "ready",
     };
-    // v3.0 (0003): anon holds INSERT + column-level UPDATE only; avoid full-row UPSERT
+    // v3.0 (0003) / v3.1 (0005): anon holds INSERT + column-level UPDATE only; avoid full-row UPSERT
     // (PostgreSQL checks UPDATE privileges on all columns in ON CONFLICT DO UPDATE).
     const { error } = await client.from("study_articles").insert(payload);
     if (!error) return true;
@@ -240,13 +248,101 @@ export async function upsertArticleToSupabase(
 }
 
 export async function upsertLexicalRowToSupabase(
-  _row: LexicalLedgerRow,
-  _userId = USER_ID
+  row: LexicalLedgerRow,
+  userId = USER_ID
 ): Promise<boolean> {
-  // v3.0 (0003): Direct anon writes to lexical_ledger are revoked by design.
-  // Mobile FSRS events flow strictly through append-only fsrs_event_inbox
-  // (enqueueFsrsEventsToSupabaseInbox) and are replayed authoritatively by Python FSRS6Engine.
-  return true;
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    await ensureUserProfileRow(client, userId);
+    const insertPayload = {
+      id: row.id,
+      user_id: userId,
+      lang: row.lang,
+      lemma: row.lemma,
+      surface_forms: Array.isArray(row.surface_forms)
+        ? row.surface_forms
+        : [row.lemma],
+      pos_or_kind: row.pos_or_kind ?? "vocab",
+      zh_core_gloss: row.zh_core_gloss,
+      spoken_counterpart: row.spoken_counterpart ?? null,
+      false_friend_note: row.false_friend_note ?? null,
+      scaffold_tier: row.scaffold_tier ?? 0,
+      fsrs_state: row.fsrs_state ?? 1,
+      fsrs_stability: row.fsrs_stability ?? 1.0,
+      fsrs_difficulty: row.fsrs_difficulty ?? 5.0,
+      reps: row.reps ?? 0,
+      lapses: row.lapses ?? 0,
+      last_review_at: row.last_review_at ?? null,
+      next_review_at: row.next_review_at ?? null,
+      fsrs_card_raw: row.fsrs_card_raw ?? {},
+      context_sentence: row.context_sentence ?? null,
+      context_translation_zh: row.context_translation_zh ?? null,
+      context_meaning_zh: row.context_meaning_zh ?? null,
+      base_meaning_zh: row.base_meaning_zh ?? null,
+      nuance_bridge_zh: row.nuance_bridge_zh ?? null,
+      source_article_id: row.source_article_id ?? null,
+      audio_r2_key: row.audio_r2_key ?? null,
+      audio_clip_start_sec: row.audio_clip_start_sec ?? null,
+      audio_clip_end_sec: row.audio_clip_end_sec ?? null,
+    };
+
+    // v3.1 (0005): anon holds INSERT + column-level UPDATE on descriptive & contextual columns
+    // (FSRS scheduling columns remain authoritative via fsrs_event_inbox replay).
+    const { error } = await client.from("lexical_ledger").insert(insertPayload);
+    if (!error) return true;
+
+    const code = (error as { code?: string }).code;
+    if (code === "23505") {
+      const contextualPatch: Record<string, unknown> = {
+        zh_core_gloss: row.zh_core_gloss,
+        spoken_counterpart: row.spoken_counterpart ?? null,
+        false_friend_note: row.false_friend_note ?? null,
+        surface_forms: Array.isArray(row.surface_forms)
+          ? row.surface_forms
+          : [row.lemma],
+      };
+      if (row.context_sentence !== undefined) {
+        contextualPatch.context_sentence = row.context_sentence;
+      }
+      if (row.context_translation_zh !== undefined) {
+        contextualPatch.context_translation_zh = row.context_translation_zh;
+      }
+      if (row.context_meaning_zh !== undefined) {
+        contextualPatch.context_meaning_zh = row.context_meaning_zh;
+      }
+      if (row.base_meaning_zh !== undefined) {
+        contextualPatch.base_meaning_zh = row.base_meaning_zh;
+      }
+      if (row.nuance_bridge_zh !== undefined) {
+        contextualPatch.nuance_bridge_zh = row.nuance_bridge_zh;
+      }
+      if (row.source_article_id !== undefined) {
+        contextualPatch.source_article_id = row.source_article_id;
+      }
+      if (row.audio_r2_key !== undefined) {
+        contextualPatch.audio_r2_key = row.audio_r2_key;
+      }
+      if (row.audio_clip_start_sec !== undefined) {
+        contextualPatch.audio_clip_start_sec = row.audio_clip_start_sec;
+      }
+      if (row.audio_clip_end_sec !== undefined) {
+        contextualPatch.audio_clip_end_sec = row.audio_clip_end_sec;
+      }
+
+      const { error: updateError } = await client
+        .from("lexical_ledger")
+        .update(contextualPatch)
+        .eq("user_id", userId)
+        .eq("lang", row.lang)
+        .eq("lemma", row.lemma);
+      return !updateError;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export async function upsertCommuteFlagToSupabase(

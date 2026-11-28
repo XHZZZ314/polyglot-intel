@@ -37,6 +37,8 @@ export function createSettingsSlice(
     resetStoreForTesting: () => {
       ctx.runtime.storeResetEpoch += 1;
       ctx.runtime.loadedAudioArticleId = null;
+      ctx.runtime.bundleSyncedAtById = {};
+      ctx.cancelScheduledBackgroundSync();
       ctx.runtime.pendingClearStatePromise = clearPersistedLocalState().catch(
         () => undefined
       );
@@ -45,18 +47,24 @@ export function createSettingsSlice(
       api.setApiOfflineSimulated(false);
       const bundles = cloneSeedBundles();
       const firstId = SEED_ARTICLES[0]?.id ?? null;
+      const firstBundle = firstId ? bundles[firstId] : undefined;
       set({
         articles: [...SEED_ARTICLES],
         activeArticleId: firstId,
         bundlesById: bundles,
-        activeBundle: firstId ? bundles[firstId] ?? null : null,
+        activeBundle: firstBundle ?? null,
         audioState: {
           articleId: firstId,
           paragraphId: "p1",
+          currentSentenceId:
+            firstBundle?.paragraphs[0]?.sentences[0]?.sid ?? null,
           positionSec: 0,
           isPlaying: false,
-          durationSec:
-            (firstId && bundles[firstId]?.audioTrack?.durationSec) || 0,
+          durationSec: firstBundle?.audioTrack?.durationSec || 0,
+          abLoopActive: false,
+          abLoopSentenceId: null,
+          abLoopStartSec: null,
+          abLoopEndSec: null,
         },
         playbackRate: 1.0,
         ttsNotice: null,
@@ -65,6 +73,8 @@ export function createSettingsSlice(
         lexicalLedger: [...SEED_LEXICAL_LEDGER],
         outbox: [],
         pendingOutboxCount: 0,
+        cachedBundleIds: {},
+        cachedAudioIds: {},
         lookedUpKeysInPass: {},
         commuteFlags: [...SEED_COMMUTE_FLAGS],
         trackAResults: {},

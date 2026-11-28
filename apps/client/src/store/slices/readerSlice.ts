@@ -9,6 +9,7 @@ import type {
 import * as api from "@/lib/api";
 import { isWorkerReachableConfigured } from "@/lib/appSettings";
 import {
+  buildQueuedCaptureArticleAndBundle,
   extractTextFromPdf,
   fetchAndExtractWebArticle,
   parseLocalArticleToBundle,
@@ -20,15 +21,22 @@ import {
   flushPendingStatusPatches,
   getStorageTelemetry,
   isPermanentClientError,
+  isRemoteBundleNewer,
   listPendingStatusPatches,
+  readLocalArticleMeta,
+  readLocalBundle,
   removePendingStatusPatch,
   updateLocalArticleMeta,
+  writeLocalArticleMeta,
+  writeLocalBundle,
 } from "@/lib/offlineMagazine";
 import { SEED_ARTICLES } from "@/lib/seedData";
 import {
+  downloadActiveBundleFromSupabaseSync,
   fetchActiveMagazineFromSupabase,
   isSupabaseConfigured,
   updateArticleStatusInSupabase,
+  uploadMobileBundleToSupabaseSync,
   upsertArticleToSupabase,
   USER_ID,
 } from "@/lib/supabase";
@@ -36,10 +44,13 @@ import {
   applyPendingArticlePatches,
   buildDynamicMetricsFromSlice,
   cloneSeedBundles,
+  isBuiltInSeedArticleId,
   isPlaceholderTranslation,
   mergeArticlesPreservingLocal,
   type IngestArticleResult,
   type IngestPdfOptions,
+  type QueueArticleForPcInput,
+  type QueueArticleForPcResult,
   type ReaderSlice,
   type SliceContext,
   type StoreGet,
@@ -62,17 +73,110 @@ export function createReaderSlice(
 
     selectArticle: async (id: string) => {
       const state = get();
+      const article = state.articles.find((a) => a.id === id);
+      const isSeed = isBuiltInSeedArticleId(id);
       let bundle: StudyBundle | null = state.bundlesById[id] ?? null;
 
-      if (
-        !bundle &&
-        !state.isOfflineSimulated &&
-        isWorkerReachableConfigured()
-      ) {
-        try {
-          bundle = await api.fetchArticleBundle(id, USER_ID);
-        } catch {
+      // Fast synchronous path: bundle is already in memory and not stale vs article.bundle_updated_at
+      const hasFreshInMemoryBundle =
+        Boolean(bundle) &&
+        (isSeed ||
+          !article?.bundle_updated_at ||
+          !isRemoteBundleNewer(
+            article.bundle_updated_at,
+            ctx.runtime.bundleSyncedAtById[id]
+          ));
+      if (hasFreshInMemoryBundle) {
+        set((prev) => ({
+          activeArticleId: id,
+          activeBundle: prev.bundlesById[id] ?? bundle,
+          lookedUpKeysInPass:
+            prev.activeArticleId !== id ? {} : prev.lookedUpKeysInPass,
+        }));
+        return;
+      }
+
+      const localMeta = await readLocalArticleMeta(id).catch(() => null);
+      const knownLocalTs =
+        ctx.runtime.bundleSyncedAtById[id] ??
+        localMeta?.bundle_updated_at ??
+        null;
+      const isInMemoryStale =
+        !isSeed &&
+        isRemoteBundleNewer(article?.bundle_updated_at, knownLocalTs);
+      const isDiskStale =
+        !isSeed &&
+        isRemoteBundleNewer(
+          article?.bundle_updated_at,
+          localMeta?.bundle_updated_at
+        );
+
+      let fallbackBundle: StudyBundle | null = bundle;
+      let cachedOnDisk = Boolean(state.cachedBundleIds[id]);
+      let resolvedRemote = false;
+
+      if (!bundle || isInMemoryStale) {
+        // 1. Offline magazine disk shard (`magazine/{id}/bundle.v1.json`)
+        const diskBundle = await readLocalBundle(id).catch(() => null);
+        if (diskBundle) {
+          cachedOnDisk = true;
+          fallbackBundle = fallbackBundle ?? diskBundle;
+          if (!isDiskStale || state.isOfflineSimulated) {
+            bundle = diskBundle;
+            if (localMeta?.bundle_updated_at) {
+              ctx.runtime.bundleSyncedAtById[id] = localMeta.bundle_updated_at;
+            }
+          } else {
+            bundle = null;
+          }
+        } else if (isInMemoryStale) {
           bundle = null;
+        }
+
+        // 2. Direct Worker API (if reachable & configured)
+        if (
+          !bundle &&
+          !state.isOfflineSimulated &&
+          isWorkerReachableConfigured()
+        ) {
+          try {
+            bundle = await api.fetchArticleBundle(id, USER_ID);
+            resolvedRemote = Boolean(bundle);
+          } catch {
+            bundle = null;
+          }
+        }
+
+        // 3. Supabase `polyglot-sync` active cache (when Supabase is configured)
+        if (!bundle && !state.isOfflineSimulated && isSupabaseConfigured()) {
+          try {
+            bundle = await downloadActiveBundleFromSupabaseSync(id, USER_ID);
+            resolvedRemote = Boolean(bundle);
+          } catch {
+            bundle = null;
+          }
+        }
+
+        if (bundle && resolvedRemote) {
+          const syncedAt =
+            article?.bundle_updated_at ?? new Date().toISOString();
+          await writeLocalBundle(id, bundle).catch(() => undefined);
+          cachedOnDisk = true;
+          ctx.runtime.bundleSyncedAtById[id] = syncedAt;
+          if (localMeta) {
+            await updateLocalArticleMeta(id, {
+              bundle_updated_at: syncedAt,
+            }).catch(() => undefined);
+          } else if (article) {
+            await writeLocalArticleMeta(id, {
+              ...article,
+              synced_at: new Date().toISOString(),
+              bundle_updated_at: syncedAt,
+            }).catch(() => undefined);
+          }
+        } else if (!bundle && fallbackBundle) {
+          // Retain stale local bundle rather than blanking the reader on transient network failure
+          bundle = fallbackBundle;
         }
       }
 
@@ -80,10 +184,14 @@ export function createReaderSlice(
         const nextBundles = bundle
           ? { ...prev.bundlesById, [id]: bundle }
           : prev.bundlesById;
+        const nextCachedBundleIds = cachedOnDisk
+          ? { ...prev.cachedBundleIds, [id]: true }
+          : prev.cachedBundleIds;
         return {
           activeArticleId: id,
           bundlesById: nextBundles,
           activeBundle: nextBundles[id] ?? null,
+          cachedBundleIds: nextCachedBundleIds,
           lookedUpKeysInPass:
             prev.activeArticleId !== id ? {} : prev.lookedUpKeysInPass,
         };
@@ -135,14 +243,26 @@ export function createReaderSlice(
         );
 
         const currentBundles = { ...get().bundlesById };
+        const updatedIds: string[] = [];
         if (isWorkerReachableConfigured()) {
           for (const art of mergedArticles) {
-            if (!currentBundles[art.id]) {
+            const isStale =
+              !isBuiltInSeedArticleId(art.id) &&
+              isRemoteBundleNewer(
+                art.bundle_updated_at,
+                ctx.runtime.bundleSyncedAtById[art.id]
+              );
+            if (!currentBundles[art.id] || isStale) {
               try {
                 currentBundles[art.id] = await api.fetchArticleBundle(
                   art.id,
                   USER_ID
                 );
+                updatedIds.push(art.id);
+                if (art.bundle_updated_at) {
+                  ctx.runtime.bundleSyncedAtById[art.id] =
+                    art.bundle_updated_at;
+                }
               } catch {
                 // Skip unreachable individual bundle
               }
@@ -161,7 +281,7 @@ export function createReaderSlice(
             articles: mergedArticles,
           }),
         }));
-        await ctx.persistCurrentState();
+        await ctx.persistCurrentState(updatedIds);
       }
 
       await get().syncOfflineMagazine();
@@ -192,7 +312,7 @@ export function createReaderSlice(
               }),
             };
           });
-          await ctx.persistCurrentState();
+          await ctx.persistCurrentState([res.article.id]);
           void upsertArticleToSupabase(res.article, USER_ID);
           return res;
         } catch {
@@ -236,7 +356,7 @@ export function createReaderSlice(
               }),
             };
           });
-          await ctx.persistCurrentState();
+          await ctx.persistCurrentState([parsed.article.id]);
           void upsertArticleToSupabase(parsed.article, USER_ID);
           return parsed;
         }
@@ -274,7 +394,7 @@ export function createReaderSlice(
             }),
           };
         });
-        await ctx.persistCurrentState();
+        await ctx.persistCurrentState([fallbackParsed.article.id]);
         void upsertArticleToSupabase(fallbackParsed.article, USER_ID);
         return { ...fallbackParsed, fetchWarning: warning };
       }
@@ -311,7 +431,7 @@ export function createReaderSlice(
           }),
         };
       });
-      await ctx.persistCurrentState();
+      await ctx.persistCurrentState([offlineParsed.article.id]);
       return { ...offlineParsed, fetchWarning: warning };
     },
 
@@ -342,7 +462,7 @@ export function createReaderSlice(
               }),
             };
           });
-          await ctx.persistCurrentState();
+          await ctx.persistCurrentState([res.article.id]);
           void upsertArticleToSupabase(res.article, USER_ID);
           return res;
         } catch {
@@ -384,7 +504,7 @@ export function createReaderSlice(
             }),
           };
         });
-        await ctx.persistCurrentState();
+        await ctx.persistCurrentState([parsed.article.id]);
         if (!state.isOfflineSimulated) {
           void upsertArticleToSupabase(parsed.article, USER_ID);
         }
@@ -429,7 +549,7 @@ export function createReaderSlice(
           }),
         };
       });
-      await ctx.persistCurrentState();
+      await ctx.persistCurrentState([emptyParsed.article.id]);
       return emptyParsed;
     },
 
@@ -461,7 +581,7 @@ export function createReaderSlice(
               }),
             };
           });
-          await ctx.persistCurrentState();
+          await ctx.persistCurrentState([res.article.id]);
           void upsertArticleToSupabase(res.article, USER_ID);
           return res;
         } catch {
@@ -523,7 +643,7 @@ export function createReaderSlice(
           }),
         };
       });
-      await ctx.persistCurrentState();
+      await ctx.persistCurrentState([parsed.article.id]);
       if (!state.isOfflineSimulated) {
         void upsertArticleToSupabase(parsed.article, USER_ID);
       }
@@ -532,6 +652,126 @@ export function createReaderSlice(
         ...parsed,
         pageCount: extracted.pageCount,
         fetchWarning: extracted.ok ? undefined : extracted.error,
+      };
+    },
+
+    queueArticleForPc: async (
+      input: QueueArticleForPcInput
+    ): Promise<QueueArticleForPcResult> => {
+      const state = get();
+      const cleanUrl = input.url?.trim() || "";
+      const cleanText = input.text?.trim() || "";
+      const cleanTitle = input.title?.trim() || undefined;
+
+      // 1. If PC Worker is directly connected, run full pipeline immediately
+      if (!state.isOfflineSimulated && isWorkerReachableConfigured()) {
+        try {
+          const res = cleanText
+            ? await api.ingestText({
+                user_id: USER_ID,
+                url: cleanUrl || undefined,
+                title: cleanTitle,
+                text: cleanText,
+                lang: input.lang,
+                domain: input.domain,
+              })
+            : await api.ingestUrl({
+                user_id: USER_ID,
+                url: cleanUrl,
+                title: cleanTitle,
+                lang: input.lang,
+                domain: input.domain,
+                is_pinned: true,
+              });
+          set((prev) => {
+            const nextArticles = [
+              res.article,
+              ...prev.articles.filter((a) => a.id !== res.article.id),
+            ];
+            const nextBundles = {
+              ...prev.bundlesById,
+              [res.article.id]: res.bundle,
+            };
+            return {
+              articles: nextArticles,
+              bundlesById: nextBundles,
+              activeArticleId: res.article.id,
+              activeBundle: res.bundle,
+              dashboardMetrics: buildDynamicMetricsFromSlice({
+                ...prev,
+                articles: nextArticles,
+              }),
+            };
+          });
+          if (res.article.bundle_updated_at) {
+            ctx.runtime.bundleSyncedAtById[res.article.id] =
+              res.article.bundle_updated_at;
+          }
+          await ctx.persistCurrentState([res.article.id]);
+          void upsertArticleToSupabase(res.article, USER_ID);
+          return {
+            article: res.article,
+            bundle: res.bundle,
+            queuedForPc: false,
+            uploadedToSync: false,
+          };
+        } catch {
+          // Fall through to lightweight mobile capture queue
+        }
+      }
+
+      // 2. Lightweight mobile capture queue (NO MyMemory fake translations, NO fake MCQ distractors)
+      const { article, bundle } = buildQueuedCaptureArticleAndBundle({
+        userId: USER_ID,
+        url: cleanUrl || undefined,
+        title: cleanTitle,
+        text: cleanText || undefined,
+        lang: input.lang,
+        domain: input.domain,
+      });
+
+      set((prev) => {
+        const nextArticles = [
+          article,
+          ...prev.articles.filter((a) => a.id !== article.id),
+        ];
+        const nextBundles = {
+          ...prev.bundlesById,
+          [article.id]: bundle,
+        };
+        return {
+          articles: nextArticles,
+          bundlesById: nextBundles,
+          activeArticleId: article.id,
+          activeBundle: bundle,
+          dashboardMetrics: buildDynamicMetricsFromSlice({
+            ...prev,
+            articles: nextArticles,
+          }),
+        };
+      });
+
+      await writeLocalArticleMeta(article.id, {
+        ...article,
+        synced_at: new Date().toISOString(),
+      }).catch(() => undefined);
+      await ctx.persistCurrentState([article.id]);
+
+      let uploadedToSync = false;
+      if (!state.isOfflineSimulated && isSupabaseConfigured()) {
+        uploadedToSync = await uploadMobileBundleToSupabaseSync(
+          article.id,
+          bundle,
+          USER_ID
+        );
+        await upsertArticleToSupabase(article, USER_ID);
+      }
+
+      return {
+        article,
+        bundle,
+        queuedForPc: true,
+        uploadedToSync,
       };
     },
 
@@ -592,7 +832,7 @@ export function createReaderSlice(
         };
       });
 
-      await ctx.persistCurrentState();
+      await ctx.persistCurrentState(freshItems.map((it) => it.article.id));
       for (const item of freshItems) {
         void upsertArticleToSupabase(item.article, USER_ID);
       }
@@ -645,9 +885,13 @@ export function createReaderSlice(
       }
 
       if (!translated) {
-        const lang: CoreLang =
-          bundle.lang === "ja" || bundle.lang === "de" ? bundle.lang : "en";
-        translated = await translateTextOnline(sent.rawText, lang);
+        const articleMeta = state.articles.find((a) => a.id === articleId);
+        // Never run deprecated MyMemory translation on PC-queued captures
+        if (articleMeta?.deep_analysis_status !== "queued") {
+          const lang: CoreLang =
+            bundle.lang === "ja" || bundle.lang === "de" ? bundle.lang : "en";
+          translated = await translateTextOnline(sent.rawText, lang);
+        }
       }
       if (!translated) return null;
 
@@ -683,7 +927,7 @@ export function createReaderSlice(
         };
       });
 
-      await ctx.persistCurrentState();
+      await ctx.persistCurrentState([articleId]);
       return translated;
     },
 

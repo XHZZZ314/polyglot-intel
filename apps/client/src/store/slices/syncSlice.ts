@@ -4,13 +4,20 @@ import {
   isWorkerReachableConfigured,
   probeBestWorkerNode,
 } from "@/lib/appSettings";
-import { loadPersistedLocalState } from "@/lib/localPersistence";
+import {
+  loadAllShardedBundles,
+  loadAllShardedVoiceMemos,
+  loadPersistedLocalState,
+} from "@/lib/localPersistence";
 import {
   flushOutbox as flushOutboxLib,
   flushPendingStatusPatches,
   getStorageTelemetry,
+  listCachedArticleAssets,
   listOutboxEvents,
   listPendingStatusPatches,
+  readLocalArticleMeta,
+  readLocalBundle,
   syncMagazine,
   type FlushOutboxSender,
 } from "@/lib/offlineMagazine";
@@ -105,6 +112,16 @@ export function createSyncSlice(
     pendingOutboxCount: 0,
     isOfflineSimulated: false,
     storageTelemetry: createDefaultTelemetry(),
+    cachedBundleIds: {},
+    cachedAudioIds: {},
+
+    refreshCachedAssetIndex: async () => {
+      const idx = await listCachedArticleAssets();
+      set({
+        cachedBundleIds: idx.cachedBundleIds,
+        cachedAudioIds: idx.cachedAudioIds,
+      });
+    },
 
     setOfflineSimulated: (offline: boolean) => {
       api.setApiOfflineSimulated(offline);
@@ -112,6 +129,11 @@ export function createSyncSlice(
     },
 
     flushOutbox: async () => {
+      const epoch = ctx.runtime.storeResetEpoch;
+      if (ctx.runtime.outboxFlushTimer !== null) {
+        clearTimeout(ctx.runtime.outboxFlushTimer);
+        ctx.runtime.outboxFlushTimer = null;
+      }
       if (get().isOfflineSimulated) {
         const current = await listOutboxEvents();
         const pendingPatches = await listPendingStatusPatches(
@@ -144,11 +166,17 @@ export function createSyncSlice(
             };
 
       const result = await flushOutboxLib(sender, USER_ID);
+      if (epoch !== ctx.runtime.storeResetEpoch) {
+        return result;
+      }
       const remainingPatches = await listPendingStatusPatches(
         undefined,
         USER_ID
       );
       const telemetry = await getStorageTelemetry();
+      if (epoch !== ctx.runtime.storeResetEpoch) {
+        return result;
+      }
       set((prev) => {
         const createdFlags = result.createdFlags ?? [];
         const updatedFlags = result.updatedFlags ?? [];
@@ -189,6 +217,10 @@ export function createSyncSlice(
     },
 
     syncOfflineMagazine: async () => {
+      if (ctx.runtime.startupSyncTimer !== null) {
+        clearTimeout(ctx.runtime.startupSyncTimer);
+        ctx.runtime.startupSyncTimer = null;
+      }
       if (!get().isOfflineSimulated) {
         if (isWorkerReachableConfigured()) {
           await flushPendingStatusPatches(
@@ -221,6 +253,8 @@ export function createSyncSlice(
           isSupabaseConfigured() ||
           Boolean(import.meta.env.VITE_R2_PUBLIC_OR_SIGNED_ENDPOINT?.trim()));
 
+      const fetchedBundlesById: Record<string, StudyBundle> = {};
+
       const result = await syncMagazine(articlesForSync, {
         bundlesById: state.bundlesById,
         fetchBundle: !state.isOfflineSimulated
@@ -228,17 +262,24 @@ export function createSyncSlice(
               if (isBuiltInSeedArticleId(art.id)) {
                 return state.bundlesById[art.id] ?? null;
               }
+              let fetched: StudyBundle | null = null;
               if (isWorkerReachableConfigured()) {
                 try {
-                  return await api.fetchArticleBundle(art.id, USER_ID);
+                  fetched = await api.fetchArticleBundle(art.id, USER_ID);
                 } catch {
                   // Fall through to polyglot-sync active cache if Worker is temporarily asleep
                 }
               }
-              if (isSupabaseConfigured()) {
-                return downloadActiveBundleFromSupabaseSync(art.id, USER_ID);
+              if (!fetched && isSupabaseConfigured()) {
+                fetched = await downloadActiveBundleFromSupabaseSync(
+                  art.id,
+                  USER_ID
+                );
               }
-              return null;
+              if (fetched) {
+                fetchedBundlesById[art.id] = fetched;
+              }
+              return fetched;
             }
           : undefined,
         fetchAssetBytes: canFetchRemoteMedia
@@ -257,18 +298,40 @@ export function createSyncSlice(
                 }
               }
               if (isSupabaseConfigured()) {
-                const matchedArt = articlesForSync.find(
-                  (a) =>
+                const matchedArt = articlesForSync.find((a) => {
+                  if (
                     a.r2_audio_key === r2Key ||
                     r2Key.includes(`/${a.id}.opus`) ||
-                    r2Key.includes(`/${a.id}_primer.opus`)
-                );
+                    r2Key.includes(`/${a.id}_primer.opus`) ||
+                    r2Key.includes(`/${a.id}/assets/`) ||
+                    r2Key.includes(`/${a.id}/narration.opus`) ||
+                    r2Key.includes(`/${a.id}/primer.opus`)
+                  ) {
+                    return true;
+                  }
+                  const knownBundle =
+                    fetchedBundlesById[a.id] ?? state.bundlesById[a.id];
+                  if (knownBundle) {
+                    for (const para of knownBundle.paragraphs) {
+                      if (
+                        para.inlineAssets.some(
+                          (asset) => asset.r2ImageKey === r2Key
+                        )
+                      ) {
+                        return true;
+                      }
+                    }
+                  }
+                  return false;
+                });
                 if (matchedArt) {
-                  const file = r2Key.endsWith("_primer.opus")
-                    ? "primer.opus"
-                    : r2Key.endsWith(".opus")
-                    ? "narration.opus"
-                    : `assets/${r2Key.split("/").pop() ?? ""}`;
+                  const file =
+                    r2Key.endsWith("_primer.opus") ||
+                    r2Key.endsWith("/primer.opus")
+                      ? "primer.opus"
+                      : r2Key.endsWith(".opus")
+                      ? "narration.opus"
+                      : `assets/${r2Key.split("/").pop() ?? ""}`;
                   return downloadActiveMediaFromSupabaseSync(
                     matchedArt.id,
                     file,
@@ -281,9 +344,49 @@ export function createSyncSlice(
           : undefined,
         userId: USER_ID,
       });
-      set({
-        articles: articlesForSync,
-        storageTelemetry: result.telemetry,
+
+      // Hot-merge any newly downloaded or updated v1.1 bundles into Zustand `bundlesById`
+      const mergedFromSync: Record<string, StudyBundle> = {
+        ...fetchedBundlesById,
+        ...(result.updatedBundles ?? {}),
+      };
+      for (const sid of result.syncedIds) {
+        if (!mergedFromSync[sid] && !get().bundlesById[sid]) {
+          const fromDisk = await readLocalBundle(sid).catch(() => null);
+          if (fromDisk) {
+            mergedFromSync[sid] = fromDisk;
+          }
+        }
+      }
+      for (const art of articlesForSync) {
+        if (
+          art.bundle_updated_at &&
+          result.syncedIds.includes(art.id) &&
+          !result.failedIds.includes(art.id)
+        ) {
+          ctx.runtime.bundleSyncedAtById[art.id] = art.bundle_updated_at;
+        }
+      }
+
+      const cachedAssets = await listCachedArticleAssets();
+
+      set((prev) => {
+        const hasUpdatedBundles = Object.keys(mergedFromSync).length > 0;
+        const nextBundles = hasUpdatedBundles
+          ? { ...prev.bundlesById, ...mergedFromSync }
+          : prev.bundlesById;
+        const nextActiveBundle =
+          prev.activeArticleId && nextBundles[prev.activeArticleId]
+            ? nextBundles[prev.activeArticleId]
+            : prev.activeBundle;
+        return {
+          articles: articlesForSync,
+          bundlesById: nextBundles,
+          activeBundle: nextActiveBundle,
+          storageTelemetry: result.telemetry,
+          cachedBundleIds: cachedAssets.cachedBundleIds,
+          cachedAudioIds: cachedAssets.cachedAudioIds,
+        };
       });
     },
 
@@ -293,24 +396,45 @@ export function createSyncSlice(
         ctx.runtime.pendingClearStatePromise = null;
       }
       await ctx.ensureBridgeListeners();
+      ctx.ensureNetworkListeners();
 
-      const [persisted, persistedOutbox, initialPendingPatches, telemetry] =
-        await Promise.all([
-          loadPersistedLocalState(),
-          listOutboxEvents(),
-          listPendingStatusPatches(undefined, USER_ID),
-          getStorageTelemetry(),
-        ]);
+      // Load lean persisted state FIRST so any legacy monolithic `bundlesById` / `localVoiceMemos`
+      // are migrated into sharded per-ID files before enumerating sharded storage.
+      const persisted = await loadPersistedLocalState();
+      const [
+        shardedBundles,
+        shardedMemos,
+        persistedOutbox,
+        initialPendingPatches,
+        telemetry,
+        cachedAssets,
+      ] = await Promise.all([
+        loadAllShardedBundles(),
+        loadAllShardedVoiceMemos(),
+        listOutboxEvents(),
+        listPendingStatusPatches(undefined, USER_ID),
+        getStorageTelemetry(),
+        listCachedArticleAssets(),
+      ]);
+
+      // Hydrate known bundle_updated_at timestamps from local disk meta.json shards
+      for (const aid of Object.keys(shardedBundles)) {
+        const meta = await readLocalArticleMeta(aid).catch(() => null);
+        if (meta?.bundle_updated_at) {
+          ctx.runtime.bundleSyncedAtById[aid] = meta.bundle_updated_at;
+        }
+      }
 
       set((prev) => {
         const baseArticles =
           persisted && persisted.articles.length > 0
             ? mergeArticlesPreservingLocal(persisted.articles, prev.articles)
             : prev.articles;
-        const baseBundles: Record<string, StudyBundle> =
-          persisted && Object.keys(persisted.bundlesById).length > 0
-            ? { ...prev.bundlesById, ...persisted.bundlesById }
-            : { ...prev.bundlesById };
+        const baseBundles: Record<string, StudyBundle> = {
+          ...prev.bundlesById,
+          ...(persisted?.bundlesById ?? {}),
+          ...shardedBundles,
+        };
         for (const [aid, freshBundle] of Object.entries(prev.bundlesById)) {
           if (isBuiltInSeedArticleId(aid) && baseBundles[aid]) {
             baseBundles[aid] = hydrateSeedBundleWithV3Fields(
@@ -357,10 +481,11 @@ export function createSyncSlice(
                 >),
               } as Record<string, TrackBThreadItem[]>)
             : prev.trackBThreads;
-        const baseMemos =
-          persisted && Object.keys(persisted.localVoiceMemos).length > 0
-            ? { ...prev.localVoiceMemos, ...persisted.localVoiceMemos }
-            : prev.localVoiceMemos;
+        const baseMemos = {
+          ...prev.localVoiceMemos,
+          ...(persisted?.localVoiceMemos ?? {}),
+          ...shardedMemos,
+        };
 
         const patchedArticles = applyPendingArticlePatches(
           baseArticles,
@@ -392,6 +517,8 @@ export function createSyncSlice(
           outbox: persistedOutbox,
           pendingOutboxCount: persistedOutbox.length,
           storageTelemetry: telemetry,
+          cachedBundleIds: cachedAssets.cachedBundleIds,
+          cachedAudioIds: cachedAssets.cachedAudioIds,
           dashboardMetrics: buildDynamicMetricsFromSlice({
             articles: patchedArticles,
             lexicalLedger: baseLedger,
@@ -441,7 +568,10 @@ export function createSyncSlice(
           undefined,
           USER_ID
         );
-        const updatedTelemetry = await getStorageTelemetry();
+        const [updatedTelemetry, updatedAssets] = await Promise.all([
+          getStorageTelemetry(),
+          listCachedArticleAssets(),
+        ]);
         set((prev) => {
           const nextLedger =
             sbLedger && sbLedger.length > 0
@@ -487,6 +617,8 @@ export function createSyncSlice(
             unlockedKana: nextKana,
             unlockedPhonemes: nextPhonemes,
             storageTelemetry: updatedTelemetry,
+            cachedBundleIds: updatedAssets.cachedBundleIds,
+            cachedAudioIds: updatedAssets.cachedAudioIds,
             dashboardMetrics: buildDynamicMetricsFromSlice({
               articles: nextArticles,
               lexicalLedger: nextLedger,
@@ -497,6 +629,30 @@ export function createSyncSlice(
             }),
           };
         });
+
+        // Non-blocking background startup sync + Outbox auto-flush when remote sync is configured
+        if (isWorkerReachableConfigured() || isSupabaseConfigured()) {
+          const epoch = ctx.runtime.storeResetEpoch;
+          if (ctx.runtime.startupSyncTimer !== null) {
+            clearTimeout(ctx.runtime.startupSyncTimer);
+          }
+          ctx.runtime.startupSyncTimer = setTimeout(() => {
+            ctx.runtime.startupSyncTimer = null;
+            if (epoch !== ctx.runtime.storeResetEpoch) return;
+            if (get().isOfflineSimulated) return;
+            if (!isWorkerReachableConfigured() && !isSupabaseConfigured()) return;
+            void get()
+              .syncOfflineMagazine()
+              .catch(() => undefined);
+          }, 50);
+
+          if (
+            get().pendingOutboxCount > 0 ||
+            remainingPatches.length > 0
+          ) {
+            ctx.scheduleBackgroundOutboxFlush(50);
+          }
+        }
       }
     },
   };
