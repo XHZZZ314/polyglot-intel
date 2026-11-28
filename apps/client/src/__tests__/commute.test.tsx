@@ -927,4 +927,175 @@ describe("Mobile Reading Shell, EditorialProseReader Wiring, Contextual FSRS & C
       screen.getByText(/Equation \(2\): Sparse Block Score/)
     ).toBeInTheDocument();
   });
+
+  it("activates single-sentence A-B loop from MiniAudioPill expanded sheet without self-cancelling", async () => {
+    await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    useAppStore.getState().setCommuteSubView("reader");
+    render(<CommuteView />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("layer-pill-audio-btn"));
+    });
+    expect(screen.getByTestId("mini-audio-pill")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("mini-audio-progress-trigger"));
+    expect(screen.getByTestId("mini-audio-expanded-sheet")).toBeInTheDocument();
+
+    // Clicking 单句循环 must turn abLoopActive ON (not double-toggle itself back OFF!)
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("mini-audio-mode-sentence_loop"));
+    });
+    expect(useAppStore.getState().audioState.abLoopActive).toBe(true);
+    expect(useAppStore.getState().audioState.abLoopSentenceId).toBeTruthy();
+
+    // Switching back to 连播 clears A-B loop cleanly
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("mini-audio-mode-continuous"));
+    });
+    expect(useAppStore.getState().audioState.abLoopActive).toBe(false);
+  });
+
+  it("pauses on sentence transitions in bright-screen shadow_pause mode, resumes after clamped [2s, 8s] gap, and skips when screen is hidden", async () => {
+    const baseBundle = SEED_BUNDLES_BY_ID[SEED_ARTICLE_FINANCE_ID];
+    const timedBundle = {
+      ...baseBundle,
+      paragraphs: [
+        {
+          ...baseBundle.paragraphs[0],
+          pid: "p1",
+          audioStartSec: 0,
+          audioEndSec: 25,
+          sentences: [
+            {
+              ...baseBundle.paragraphs[0].sentences[0],
+              sid: "s_norm",
+              audioStartSec: 0,
+              audioEndSec: 4, // 4s -> pauses 4000ms
+            },
+            {
+              ...baseBundle.paragraphs[0].sentences[0],
+              sid: "s_short",
+              audioStartSec: 4,
+              audioEndSec: 5, // 1s -> clamped to 2000ms
+            },
+            {
+              ...baseBundle.paragraphs[0].sentences[0],
+              sid: "s_long",
+              audioStartSec: 5,
+              audioEndSec: 20, // 15s -> clamped to 8000ms
+            },
+            {
+              ...baseBundle.paragraphs[0].sentences[0],
+              sid: "s_last",
+              audioStartSec: 20,
+              audioEndSec: 25,
+            },
+          ],
+        },
+      ],
+    };
+
+    const hiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden");
+    let hiddenFlag = false;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hiddenFlag,
+    });
+
+    try {
+      vi.useFakeTimers();
+      useAppStore.setState((s) => ({
+        commuteSubView: "reader",
+        activeArticleId: timedBundle.articleId,
+        activeBundle: timedBundle,
+        bundlesById: {
+          ...s.bundlesById,
+          [timedBundle.articleId]: timedBundle,
+        },
+        audioState: {
+          ...s.audioState,
+          articleId: timedBundle.articleId,
+          paragraphId: "p1",
+          currentSentenceId: "s_norm",
+          positionSec: 1,
+          durationSec: 25,
+          isPlaying: true,
+        },
+      }));
+
+      render(<CommuteView />);
+
+      // Open expanded audio sheet & enable bright-screen shadow_pause mode
+      fireEvent.click(screen.getByTestId("mini-audio-progress-trigger"));
+      fireEvent.click(screen.getByTestId("mini-audio-mode-shadow_pause"));
+      expect(useAppStore.getState().audioState.isPlaying).toBe(true);
+
+      // 1. Bright screen sentence transition s_norm (4s) -> s_short: pauses immediately, resumes at 4000ms
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          audioState: {
+            ...s.audioState,
+            currentSentenceId: "s_short",
+            positionSec: 4,
+            isPlaying: true,
+          },
+        }));
+        await Promise.resolve();
+      });
+      expect(useAppStore.getState().audioState.isPlaying).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3900);
+      });
+      expect(useAppStore.getState().audioState.isPlaying).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      expect(useAppStore.getState().audioState.isPlaying).toBe(true);
+
+      // 2. Hidden screen (document.hidden = true): s_short -> s_long MUST NOT pause!
+      hiddenFlag = true;
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          audioState: {
+            ...s.audioState,
+            currentSentenceId: "s_long",
+            positionSec: 5,
+            isPlaying: true,
+          },
+        }));
+        await Promise.resolve();
+      });
+      expect(useAppStore.getState().audioState.isPlaying).toBe(true);
+
+      // 3. Bright screen again: s_long (15s -> clamped to 8000ms) -> s_last pauses, then switching mode cancels auto-resume
+      hiddenFlag = false;
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          audioState: {
+            ...s.audioState,
+            currentSentenceId: "s_last",
+            positionSec: 20,
+            isPlaying: true,
+          },
+        }));
+        await Promise.resolve();
+      });
+      expect(useAppStore.getState().audioState.isPlaying).toBe(false);
+
+      fireEvent.click(screen.getByTestId("mini-audio-mode-continuous"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(useAppStore.getState().audioState.isPlaying).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      if (hiddenDesc) {
+        Object.defineProperty(document, "hidden", hiddenDesc);
+      } else {
+        Reflect.deleteProperty(document, "hidden");
+      }
+    }
+  });
 });

@@ -207,7 +207,10 @@ export function MiniAudioPill({
 
   const handleModeSelect = (mode: AudioListeningMode) => {
     setUncontrolledMode(mode);
-    onListeningModeChange?.(mode);
+    if (onListeningModeChange) {
+      onListeningModeChange(mode);
+      return;
+    }
     if (mode === "sentence_loop" && !isAbLoopActive) {
       onToggleAbLoop();
     } else if (mode !== "sentence_loop" && isAbLoopActive) {

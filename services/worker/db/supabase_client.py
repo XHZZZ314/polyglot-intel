@@ -593,7 +593,8 @@ CREATE TABLE IF NOT EXISTS study_articles (
     updated_at TEXT,
     user_edited_at TEXT,
     deleted_at TEXT,
-    bundle_updated_at TEXT
+    bundle_updated_at TEXT,
+    deep_analysis_status TEXT NOT NULL DEFAULT 'ready'
 );
 
 CREATE INDEX IF NOT EXISTS idx_articles_active_magazine
@@ -826,6 +827,7 @@ class OfflineSupabaseStore(DatabaseStore):
                 ("user_edited_at", "TEXT"),
                 ("deleted_at", "TEXT"),
                 ("bundle_updated_at", "TEXT"),
+                ("deep_analysis_status", "TEXT NOT NULL DEFAULT 'ready'"),
             ],
             "lexical_ledger": [
                 ("explicit_reps", "INTEGER NOT NULL DEFAULT 0"),
@@ -975,6 +977,11 @@ class OfflineSupabaseStore(DatabaseStore):
             user_edited_at=row["user_edited_at"] if "user_edited_at" in row.keys() else None,
             deleted_at=row["deleted_at"] if "deleted_at" in row.keys() else None,
             bundle_updated_at=row["bundle_updated_at"] if "bundle_updated_at" in row.keys() else None,
+            deep_analysis_status=(
+                row["deep_analysis_status"]
+                if "deep_analysis_status" in row.keys() and row["deep_analysis_status"]
+                else "ready"
+            ),
         )
 
     @staticmethod
@@ -1241,6 +1248,7 @@ class OfflineSupabaseStore(DatabaseStore):
         user_edited_at = normalize_utc_iso(row.user_edited_at)
         deleted_at = normalize_utc_iso(row.deleted_at)
         bundle_updated_at = normalize_utc_iso(row.bundle_updated_at)
+        deep_analysis_status = row.deep_analysis_status or "ready"
         published_at = normalize_utc_iso(row.published_at)
         expires_at = normalize_utc_iso(row.expires_at)
         pulse = row.pulse_summary_zh
@@ -1259,8 +1267,9 @@ class OfflineSupabaseStore(DatabaseStore):
                     ingest_origin, lang, domain, title, original_url, pulse_summary_zh,
                     r2_bundle_key, r2_audio_key, audio_duration_sec, is_pinned,
                     read_status, published_at, expires_at, created_at,
-                    updated_at, user_edited_at, deleted_at, bundle_updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    updated_at, user_edited_at, deleted_at, bundle_updated_at,
+                    deep_analysis_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     source_id = excluded.source_id,
                     same_event_cluster_id = excluded.same_event_cluster_id,
@@ -1281,7 +1290,8 @@ class OfflineSupabaseStore(DatabaseStore):
                     updated_at = excluded.updated_at,
                     user_edited_at = COALESCE(excluded.user_edited_at, study_articles.user_edited_at),
                     deleted_at = excluded.deleted_at,
-                    bundle_updated_at = COALESCE(excluded.bundle_updated_at, study_articles.bundle_updated_at)
+                    bundle_updated_at = COALESCE(excluded.bundle_updated_at, study_articles.bundle_updated_at),
+                    deep_analysis_status = excluded.deep_analysis_status
                 WHERE study_articles.user_id = excluded.user_id
                 """,
                 (
@@ -1308,6 +1318,7 @@ class OfflineSupabaseStore(DatabaseStore):
                     user_edited_at,
                     deleted_at,
                     bundle_updated_at,
+                    deep_analysis_status,
                 ),
             )
             saved = self.get_article(row.id, row.user_id, include_deleted=True)

@@ -371,6 +371,8 @@ export default function App() {
           <LazyWorkbenchView
             onOpenImport={() => setImportOpen(true)}
             onNavigateNotes={() => handleSelectTab("notes")}
+            onOpenSettings={() => setSyncPopoverOpen(true)}
+            onNavigateTab={(tab) => handleSelectTab(tab)}
           />
         </Suspense>
       );
@@ -642,6 +644,7 @@ export default function App() {
         open={importOpen}
         onClose={() => setImportOpen(false)}
         onImported={handleImported}
+        mode={effectiveMode}
       />
 
       {backExitHintVisible && (

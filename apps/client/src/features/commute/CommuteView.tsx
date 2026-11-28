@@ -127,9 +127,54 @@ export function CommuteView({
 
   const headerRef = useRef<HTMLElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const shadowPauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isShadowPausingRef = useRef(false);
+  const shadowPauseSawPausedRef = useRef(false);
+  const listeningModeRef = useRef<AudioListeningMode>(listeningMode);
+  const prevShadowSentenceRef = useRef<{
+    articleId: string | null;
+    sid: string | null;
+  }>({ articleId: null, sid: null });
+  const skipNextShadowTransitionRef = useRef(false);
   const [headerHeight, setHeaderHeight] = useState(
     embeddedMode === "read" ? 0 : 48
   );
+
+  listeningModeRef.current = listeningMode;
+
+  const cancelShadowPause = useCallback(() => {
+    if (shadowPauseTimerRef.current !== null) {
+      clearTimeout(shadowPauseTimerRef.current);
+      shadowPauseTimerRef.current = null;
+    }
+    isShadowPausingRef.current = false;
+    shadowPauseSawPausedRef.current = false;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelShadowPause();
+    };
+  }, [cancelShadowPause]);
+
+  useEffect(() => {
+    if (listeningMode !== "shadow_pause") {
+      cancelShadowPause();
+    }
+  }, [listeningMode, cancelShadowPause]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => {
+      if (document.hidden && isShadowPausingRef.current) {
+        cancelShadowPause();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [cancelShadowPause]);
 
   const effectiveView: CommuteSubView =
     embeddedMode === "read"
@@ -199,6 +244,7 @@ export function CommuteView({
   }, [onReaderModeChange]);
 
   const handleBackFromReader = useCallback(() => {
+    cancelShadowPause();
     setReaderMoreOpen(false);
     setIsPurifyOpen(false);
     if (!useAppStore.getState().audioState.isPlaying) {
@@ -206,7 +252,7 @@ export function CommuteView({
     }
     useAppStore.setState({ activeArticleId: null, activeBundle: null });
     setCommuteSubView("feed");
-  }, [setCommuteSubView]);
+  }, [cancelShadowPause, setCommuteSubView]);
 
   // Register reader exit on Android back stack (nested sheets mount later so LIFO closes them first!)
   useEffect(() => {
@@ -515,6 +561,100 @@ export function CommuteView({
   const isThisArticleAudio =
     Boolean(activeBundle) && audioState.articleId === activeBundle?.articleId;
 
+  // Bright-screen end-of-sentence shadowing pause ("亮屏跟读留白"):
+  // When playing in shadow_pause mode with screen awake (!document.hidden),
+  // pause briefly on sentence transitions for clamped [2s, 8s] shadowing gap, then resume.
+  useEffect(() => {
+    if (!isThisArticleAudio || !activeBundle) {
+      prevShadowSentenceRef.current = { articleId: null, sid: null };
+      skipNextShadowTransitionRef.current = false;
+      cancelShadowPause();
+      return;
+    }
+
+    if (isShadowPausingRef.current) {
+      if (!audioState.isPlaying) {
+        shadowPauseSawPausedRef.current = true;
+      } else if (shadowPauseSawPausedRef.current) {
+        cancelShadowPause();
+      }
+    }
+
+    const prev = prevShadowSentenceRef.current;
+    const curSid = audioState.currentSentenceId ?? null;
+    if (prev.articleId !== activeBundle.articleId) {
+      prevShadowSentenceRef.current = {
+        articleId: activeBundle.articleId,
+        sid: curSid,
+      };
+      skipNextShadowTransitionRef.current = false;
+      cancelShadowPause();
+      return;
+    }
+
+    if (curSid === prev.sid) {
+      return;
+    }
+
+    const prevSid = prev.sid;
+    prevShadowSentenceRef.current = {
+      articleId: activeBundle.articleId,
+      sid: curSid,
+    };
+
+    if (skipNextShadowTransitionRef.current) {
+      skipNextShadowTransitionRef.current = false;
+      return;
+    }
+
+    if (
+      listeningMode !== "shadow_pause" ||
+      !prevSid ||
+      !curSid ||
+      !audioState.isPlaying ||
+      (typeof document !== "undefined" && document.hidden)
+    ) {
+      return;
+    }
+
+    const prevSent = flatSentences.find((s) => s.sid === prevSid);
+    const prevSentenceDurationSec = prevSent
+      ? Math.max(0, prevSent.endSec - prevSent.startSec)
+      : 3;
+    const pauseMs = Math.round(
+      Math.min(Math.max(prevSentenceDurationSec, 2), 8) * 1000
+    );
+    const targetArticleId = activeBundle.articleId;
+
+    cancelShadowPause();
+    isShadowPausingRef.current = true;
+    shadowPauseSawPausedRef.current = false;
+    void pauseAudio();
+
+    shadowPauseTimerRef.current = setTimeout(() => {
+      shadowPauseTimerRef.current = null;
+      if (!isShadowPausingRef.current) return;
+      isShadowPausingRef.current = false;
+      shadowPauseSawPausedRef.current = false;
+      if (listeningModeRef.current !== "shadow_pause") return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (useAppStore.getState().audioState.articleId !== targetArticleId) {
+        return;
+      }
+      void resumeAudio();
+    }, pauseMs);
+  }, [
+    listeningMode,
+    isThisArticleAudio,
+    activeBundle,
+    audioState.isPlaying,
+    audioState.currentSentenceId,
+    flatSentences,
+    pauseAudio,
+    resumeAudio,
+    cancelShadowPause,
+  ]);
+
   const readerDurationSec = Math.max(
     1,
     (isThisArticleAudio ? audioState.durationSec : 0) ||
@@ -553,6 +693,8 @@ export function CommuteView({
       );
       const target = flatSentences[targetIdx];
       if (!target) return;
+      cancelShadowPause();
+      skipNextShadowTransitionRef.current = true;
       if (isThisArticleAudio) {
         void seekAudio(target.startSec);
       } else {
@@ -570,6 +712,7 @@ export function CommuteView({
       activeBundle,
       flatSentences,
       resolveCurrentSentenceIdx,
+      cancelShadowPause,
       isThisArticleAudio,
       seekAudio,
       playArticleParagraph,
@@ -643,6 +786,7 @@ export function CommuteView({
       listeningMode,
       isRecordingMemo,
       onTogglePlay: () => {
+        cancelShadowPause();
         if (isThisArticleAudio && audioState.isPlaying) {
           void pauseAudio();
         } else if (isThisArticleAudio) {
@@ -657,6 +801,8 @@ export function CommuteView({
         }
       },
       onSeek: (sec: number) => {
+        cancelShadowPause();
+        skipNextShadowTransitionRef.current = true;
         if (isThisArticleAudio) {
           void seekAudio(sec);
         } else {
@@ -672,35 +818,52 @@ export function CommuteView({
       },
       onPrevSentence: () => stepReaderSentence(-1),
       onNextSentence: () => stepReaderSentence(1),
-      onSkipBackward: (delta = 10) =>
-        void seekAudio(Math.max(0, readerPosSec - delta)),
-      onSkipForward: (delta = 10) =>
-        void seekAudio(Math.min(readerDurationSec, readerPosSec + delta)),
+      onSkipBackward: (delta = 10) => {
+        cancelShadowPause();
+        skipNextShadowTransitionRef.current = true;
+        void seekAudio(Math.max(0, readerPosSec - delta));
+      },
+      onSkipForward: (delta = 10) => {
+        cancelShadowPause();
+        skipNextShadowTransitionRef.current = true;
+        void seekAudio(Math.min(readerDurationSec, readerPosSec + delta));
+      },
       onPlaybackRateChange: (rate: number) => void setPlaybackRate(rate),
       onToggleAbLoop: () => {
+        cancelShadowPause();
         if (isThisArticleAudio && audioState.abLoopActive) {
           void clearAbLoop();
+          setListeningMode((prev) =>
+            prev === "sentence_loop" ? "continuous" : prev
+          );
           return;
         }
         const curIdx = resolveCurrentSentenceIdx();
         const target = curIdx >= 0 ? flatSentences[curIdx] : flatSentences[0];
         if (target) {
           void toggleSentenceAbLoop(target.sid);
+          setListeningMode("sentence_loop");
         }
       },
       onListeningModeChange: (mode: AudioListeningMode) => {
+        if (mode !== "shadow_pause") {
+          cancelShadowPause();
+        }
         setListeningMode(mode);
         if (mode === "sentence_loop") {
           const curIdx = resolveCurrentSentenceIdx();
           const target = curIdx >= 0 ? flatSentences[curIdx] : flatSentences[0];
-          if (target && !audioState.abLoopActive) {
+          if (target && !(isThisArticleAudio && audioState.abLoopActive)) {
             void toggleSentenceAbLoop(target.sid);
           }
         } else if (audioState.abLoopActive) {
           void clearAbLoop();
         }
       },
-      onOpenBlindMode: () => setBlindModeOpen(true),
+      onOpenBlindMode: () => {
+        cancelShadowPause();
+        setBlindModeOpen(true);
+      },
       onFlagSentence: flagCurrentCommutePoint,
       onToggleVoiceMemo: handleToggleVoiceMemo,
     };
@@ -716,6 +879,7 @@ export function CommuteView({
     playbackRate,
     listeningMode,
     isRecordingMemo,
+    cancelShadowPause,
     pauseAudio,
     resumeAudio,
     playArticleParagraph,

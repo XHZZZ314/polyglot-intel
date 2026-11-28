@@ -759,9 +759,11 @@ export function createReaderSlice(
 
       let uploadedToSync = false;
       if (!state.isOfflineSimulated && isSupabaseConfigured()) {
+        const uploadPayload =
+          cleanUrl && !cleanText ? { ...bundle, fetch_url: true } : bundle;
         uploadedToSync = await uploadMobileBundleToSupabaseSync(
           article.id,
-          bundle,
+          uploadPayload,
           USER_ID
         );
         await upsertArticleToSupabase(article, USER_ID);

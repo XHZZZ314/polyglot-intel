@@ -1357,3 +1357,269 @@ def test_scheduler_fsrs_inbox_isolates_poison_deleted_thesis_card_event(tmp_path
         assert db.list_unprocessed_fsrs_inbox(DEFAULT_USER_ID) == []
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Integration Seam Regressions: SQLite deep_analysis_status & Long URL Capture
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_offline_sqlite_deep_analysis_status_persistence_and_db_queue_scan(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    db_path = tmp_path / "deep_status_roundtrip.db"
+    r2 = LocalR2Store(tmp_path / "r2_status")
+    mirror = StorageSyncMirror(settings=cfg)
+    tts = TTSProvider(settings=cfg, backend="offline")
+
+    # 1. Verify legacy SQLite table without deep_analysis_status auto-migrates cleanly!
+    legacy_conn = sqlite3.connect(str(db_path))
+    legacy_conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS user_profiles (
+            user_id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL DEFAULT 'Owner',
+            lang_profile TEXT NOT NULL DEFAULT '{}',
+            commute_prefs TEXT NOT NULL DEFAULT '{}',
+            byok_settings TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS study_articles (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            source_id TEXT,
+            same_event_cluster_id TEXT,
+            funnel_stage TEXT NOT NULL,
+            ingest_origin TEXT NOT NULL,
+            lang TEXT NOT NULL,
+            domain TEXT NOT NULL,
+            title TEXT NOT NULL,
+            original_url TEXT,
+            pulse_summary_zh TEXT,
+            r2_bundle_key TEXT,
+            r2_audio_key TEXT,
+            audio_duration_sec REAL,
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            read_status TEXT NOT NULL DEFAULT 'unread',
+            published_at TEXT,
+            expires_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    legacy_id = str(uuid.uuid4())
+    legacy_conn.execute(
+        """
+        INSERT INTO study_articles (
+            id, user_id, funnel_stage, ingest_origin, lang, domain, title, created_at
+        ) VALUES (?, ?, 'L2_BUNDLE', 'manual_url', 'en', 'finance', 'Legacy Row', '2026-11-28T00:00:00Z')
+        """,
+        (legacy_id, DEFAULT_USER_ID),
+    )
+    legacy_conn.commit()
+    legacy_conn.close()
+
+    # Open via OfflineSupabaseStore -> migrates deep_analysis_status and persists all transitions!
+    art_ok_id = str(uuid.uuid4())
+    art_fail_id = str(uuid.uuid4())
+    db1 = OfflineSupabaseStore(db_path=db_path)
+    try:
+        legacy_loaded = db1.get_article(legacy_id, DEFAULT_USER_ID)
+        assert legacy_loaded is not None
+        assert legacy_loaded.deep_analysis_status == "ready"
+
+        queued_row = db1.upsert_article(
+            StudyArticleRow(
+                id=art_ok_id,
+                user_id=DEFAULT_USER_ID,
+                funnel_stage="L1_PULSE",
+                ingest_origin="manual_url",
+                lang="en",
+                domain="finance",
+                title="db-queued.example.com 待解析文章",
+                original_url="https://db-queued.example.com/articles/rate-policy-shift",
+                deep_analysis_status="queued",
+            )
+        )
+        assert queued_row.deep_analysis_status == "queued"
+
+        fail_row = db1.upsert_article(
+            StudyArticleRow(
+                id=art_fail_id,
+                user_id=DEFAULT_USER_ID,
+                funnel_stage="L1_PULSE",
+                ingest_origin="manual_url",
+                lang="en",
+                domain="finance",
+                title="Failure Lifecycle Article",
+                deep_analysis_status="queued",
+            )
+        )
+        assert fail_row.deep_analysis_status == "queued"
+        proc_row = db1.update_article(art_fail_id, DEFAULT_USER_ID, {"deep_analysis_status": "processing"})
+        assert proc_row.deep_analysis_status == "processing"
+    finally:
+        db1.close()
+
+    # Reopen from disk to prove SQLite actually persisted queued & processing (not Pydantic default!)
+    db2 = OfflineSupabaseStore(db_path=db_path)
+    try:
+        reloaded_ok = db2.get_article(art_ok_id, DEFAULT_USER_ID)
+        reloaded_fail = db2.get_article(art_fail_id, DEFAULT_USER_ID)
+        assert reloaded_ok is not None and reloaded_ok.deep_analysis_status == "queued"
+        assert reloaded_fail is not None and reloaded_fail.deep_analysis_status == "processing"
+
+        failed_row = db2.update_article(art_fail_id, DEFAULT_USER_ID, {"deep_analysis_status": "failed"})
+        assert failed_row.deep_analysis_status == "failed"
+
+        # 2. Verify process_mobile_upload_queue() DB scan picks up art_ok_id with NO staging file!
+        def html_handler(request: httpx.Request) -> httpx.Response:
+            if "rate-policy-shift" in str(request.url):
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><head><title>Real DB Queued Article Title</title></head><body>"
+                        "<p>Central bank liquidity operations stabilized overnight funding rates.</p>"
+                        "<p>Primary dealers gradually rebuilt term repo capacity into quarter-end.</p>"
+                        "</body></html>"
+                    ),
+                )
+            return httpx.Response(404, text="Not Found")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(html_handler)) as client:
+            res = await process_mobile_upload_queue(
+                db2,
+                r2,
+                user_id=DEFAULT_USER_ID,
+                tts=tts,
+                settings=cfg,
+                sync_mirror=mirror,
+                http_client=client,
+            )
+
+        assert res["processed_count"] == 1
+        assert res["article_ids"] == [art_ok_id]
+        assert res["failed_ids"] == []
+    finally:
+        db2.close()
+
+    # Final reload from fresh SQLite connection to prove ready & failed persisted cleanly
+    db3 = OfflineSupabaseStore(db_path=db_path)
+    try:
+        final_ok = db3.get_article(art_ok_id, DEFAULT_USER_ID)
+        final_fail = db3.get_article(art_fail_id, DEFAULT_USER_ID)
+        assert final_ok is not None
+        assert final_ok.deep_analysis_status == "ready"
+        assert final_ok.funnel_stage == "L2_BUNDLE"
+        assert final_ok.title == "Real DB Queued Article Title"
+        assert final_fail is not None
+        assert final_fail.deep_analysis_status == "failed"
+    finally:
+        db3.close()
+
+
+@pytest.mark.asyncio
+async def test_mobile_url_only_capture_long_url_triggers_pc_fetch_not_placeholder(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    db = OfflineSupabaseStore(db_path=tmp_path / "long_url_capture.db")
+    r2 = LocalR2Store(tmp_path / "r2_long_url")
+    mirror = StorageSyncMirror(settings=cfg)
+    tts = TTSProvider(settings=cfg, backend="offline")
+
+    long_url = (
+        "https://example.com/very/long/path/2026/11/28/"
+        "global-treasury-basis-trade-and-cross-currency-liquidity-report-1234567890"
+    )
+    placeholder_line = f"Queued URL for PC deep analysis: {long_url}"
+    assert len(long_url) > 100
+    assert len(placeholder_line) > 140
+
+    fetched_urls: list[str] = []
+
+    def long_url_handler(request: httpx.Request) -> httpx.Response:
+        fetched_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            text=(
+                "<html><head><title>Global Treasury Basis Trade Analysis</title></head><body>"
+                "<p>Leveraged funds adjusted Treasury futures basis positions as funding spreads shifted.</p>"
+                "<p>Cross-currency swap desks reported calmer dollar liquidity across Tokyo and Frankfurt.</p>"
+                "</body></html>"
+            ),
+        )
+
+    try:
+        # Case A: 120+ char URL-only draft bundle WITHOUT explicit fetch_url flag (placeholder stripped!)
+        art_no_flag_id = str(uuid.uuid4())
+        payload_without_flag = {
+            "bundleVersion": "1.1",
+            "articleId": art_no_flag_id,
+            "lang": "en",
+            "domain": "finance",
+            "title": "example.com 待解析文章",
+            "sourceMeta": {
+                "publisher": "example.com",
+                "originalUrl": long_url,
+            },
+            "paragraphs": [
+                {
+                    "pid": "p1",
+                    "sentences": [
+                        {
+                            "sid": "s1",
+                            "rawText": placeholder_line,
+                        }
+                    ],
+                }
+            ],
+        }
+
+        # Case B: 120+ char URL-only draft bundle WITH explicit fetch_url=True (matching readerSlice.ts)
+        art_with_flag_id = str(uuid.uuid4())
+        payload_with_flag = {
+            **payload_without_flag,
+            "articleId": art_with_flag_id,
+            "fetch_url": True,
+        }
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(long_url_handler)) as client:
+            res_a = await process_mobile_upload_to_l2(
+                db,
+                r2,
+                article_id=art_no_flag_id,
+                payload=payload_without_flag,
+                user_id=DEFAULT_USER_ID,
+                tts=tts,
+                settings=cfg,
+                sync_mirror=mirror,
+                http_client=client,
+            )
+            res_b = await process_mobile_upload_to_l2(
+                db,
+                r2,
+                article_id=art_with_flag_id,
+                payload=payload_with_flag,
+                user_id=DEFAULT_USER_ID,
+                tts=tts,
+                settings=cfg,
+                sync_mirror=mirror,
+                http_client=client,
+            )
+
+        assert len(fetched_urls) == 2
+        for res in (res_a, res_b):
+            assert res.article.deep_analysis_status == "ready"
+            assert res.article.title == "Global Treasury Basis Trade Analysis"
+            assert len(res.bundle.paragraphs) == 2
+            full_text = " ".join(
+                s.rawText for p in res.bundle.paragraphs for s in p.sentences
+            )
+            assert "Leveraged funds adjusted Treasury futures basis positions" in full_text
+            assert "Queued URL for PC deep analysis" not in full_text
+    finally:
+        db.close()

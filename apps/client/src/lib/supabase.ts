@@ -706,7 +706,7 @@ export async function uploadMobileMemoToSupabaseSync(
 
 export async function uploadMobileBundleToSupabaseSync(
   articleId: string,
-  bundle: StudyBundle,
+  bundle: StudyBundle & { fetch_url?: boolean },
   userId = USER_ID
 ): Promise<boolean> {
   const client = getSupabaseClient();

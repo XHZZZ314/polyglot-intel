@@ -1068,4 +1068,76 @@ describe("Editorial Design System CSS, WordLookupHelper, and Unified Reader Core
     expect(screen.getByTestId("word-sheet-context-meaning")).toHaveTextContent("政府产业补贴");
     expect(screen.getByTestId("word-sheet-base-block")).toHaveTextContent("补助金、财政补贴");
   });
+
+  it("does not double-toggle A-B loop when MiniAudioPill has controlled onListeningModeChange", () => {
+    const onListeningModeChange = vi.fn();
+    const onToggleAbLoop = vi.fn();
+
+    const { rerender, unmount } = render(
+      <MiniAudioPill
+        visible={true}
+        isPlaying={true}
+        positionSec={10}
+        durationSec={120}
+        playbackRate={1.0}
+        isAbLoopActive={false}
+        listeningMode="continuous"
+        onTogglePlay={vi.fn()}
+        onSeek={vi.fn()}
+        onPlaybackRateChange={vi.fn()}
+        onToggleAbLoop={onToggleAbLoop}
+        onListeningModeChange={onListeningModeChange}
+      />
+    );
+
+    // Controlled mode: clicking 单句循环 calls onListeningModeChange ONCE and NEVER also calls onToggleAbLoop
+    fireEvent.click(screen.getByTestId("mini-audio-progress-trigger"));
+    fireEvent.click(screen.getByTestId("mini-audio-mode-sentence_loop"));
+    expect(onListeningModeChange).toHaveBeenCalledTimes(1);
+    expect(onListeningModeChange).toHaveBeenCalledWith("sentence_loop");
+    expect(onToggleAbLoop).not.toHaveBeenCalled();
+
+    // Switching back to 连播 also delegates solely to onListeningModeChange
+    rerender(
+      <MiniAudioPill
+        visible={true}
+        isPlaying={true}
+        positionSec={10}
+        durationSec={120}
+        playbackRate={1.0}
+        isAbLoopActive={true}
+        listeningMode="sentence_loop"
+        onTogglePlay={vi.fn()}
+        onSeek={vi.fn()}
+        onPlaybackRateChange={vi.fn()}
+        onToggleAbLoop={onToggleAbLoop}
+        onListeningModeChange={onListeningModeChange}
+      />
+    );
+    fireEvent.click(screen.getByTestId("mini-audio-mode-continuous"));
+    expect(onListeningModeChange).toHaveBeenCalledTimes(2);
+    expect(onListeningModeChange).toHaveBeenLastCalledWith("continuous");
+    expect(onToggleAbLoop).not.toHaveBeenCalled();
+    unmount();
+
+    // Uncontrolled mode (no onListeningModeChange): still bridges onToggleAbLoop once
+    const uncontrolledToggle = vi.fn();
+    render(
+      <MiniAudioPill
+        visible={true}
+        isPlaying={true}
+        positionSec={10}
+        durationSec={120}
+        playbackRate={1.0}
+        isAbLoopActive={false}
+        onTogglePlay={vi.fn()}
+        onSeek={vi.fn()}
+        onPlaybackRateChange={vi.fn()}
+        onToggleAbLoop={uncontrolledToggle}
+      />
+    );
+    fireEvent.click(screen.getByTestId("mini-audio-progress-trigger"));
+    fireEvent.click(screen.getByTestId("mini-audio-mode-sentence_loop"));
+    expect(uncontrolledToggle).toHaveBeenCalledTimes(1);
+  });
 });

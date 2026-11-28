@@ -1582,14 +1582,33 @@ async def ingest_pdf_bytes(
     )
 
 
+_MOBILE_PLACEHOLDER_PREFIXES = (
+    "queued url for pc deep analysis:",
+    "queued capture for pc deep analysis.",
+)
+
+
+def _is_mobile_placeholder_paragraph(text: str) -> bool:
+    normalized = re.sub(r"\s+", " ", text or "").strip().lower()
+    if not normalized:
+        return True
+    return any(normalized.startswith(prefix) for prefix in _MOBILE_PLACEHOLDER_PREFIXES)
+
+
+def _is_mobile_placeholder_title(title: str) -> bool:
+    clean = (title or "").strip()
+    return not clean or clean == "待深度解析文章" or clean.endswith(" 待解析文章")
+
+
 def _extract_paragraphs_from_mobile_payload(payload: dict[str, Any]) -> list[str]:
     """Extract raw paragraph strings from either a lightweight mobile capture or a draft bundle JSON."""
     raw_paras = payload.get("paragraphs")
     if isinstance(raw_paras, list) and raw_paras:
         extracted: list[str] = []
         for item in raw_paras:
+            candidate = ""
             if isinstance(item, str) and item.strip():
-                extracted.append(re.sub(r"\s+", " ", item).strip())
+                candidate = re.sub(r"\s+", " ", item).strip()
             elif isinstance(item, dict):
                 sents = item.get("sentences")
                 if isinstance(sents, list):
@@ -1599,9 +1618,11 @@ def _extract_paragraphs_from_mobile_payload(payload: dict[str, Any]) -> list[str
                         if isinstance(s, dict)
                     ).strip()
                     if joined:
-                        extracted.append(joined)
+                        candidate = re.sub(r"\s+", " ", joined).strip()
                 elif isinstance(item.get("text"), str) and item["text"].strip():
-                    extracted.append(re.sub(r"\s+", " ", item["text"]).strip())
+                    candidate = re.sub(r"\s+", " ", item["text"]).strip()
+            if candidate and not _is_mobile_placeholder_paragraph(candidate):
+                extracted.append(candidate)
         if extracted:
             return extracted
 
@@ -1611,7 +1632,7 @@ def _extract_paragraphs_from_mobile_payload(payload: dict[str, Any]) -> list[str
             blocks = [
                 re.sub(r"\s+", " ", blk).strip()
                 for blk in re.split(r"\r?\n\s*\r?\n|\r?\n", raw_val.strip())
-                if blk.strip()
+                if blk.strip() and not _is_mobile_placeholder_paragraph(blk)
             ]
             if blocks:
                 return blocks
@@ -1711,6 +1732,7 @@ async def process_mobile_upload_to_l2(
             url
             and (
                 not paragraphs
+                or data.get("fetch_url") is True
                 or bool(data.get("fetch_url"))
                 or (len(paragraphs) == 1 and len(paragraphs[0]) < 80)
             )
@@ -1722,7 +1744,7 @@ async def process_mobile_upload_to_l2(
                 try:
                     cleaned, inline_assets = await clean_pdf_document(
                         url=url,
-                        title=resolved_title or None,
+                        title=None if _is_mobile_placeholder_title(resolved_title) else resolved_title,
                         r2=r2,
                         user_id=user_id,
                         llm=llm,
@@ -1732,7 +1754,10 @@ async def process_mobile_upload_to_l2(
                     )
                     if cleaned.paragraphs:
                         paragraphs = cleaned.paragraphs
-                        resolved_title = resolved_title or cleaned.title
+                        if cleaned.title and _is_mobile_placeholder_title(resolved_title):
+                            resolved_title = cleaned.title
+                        else:
+                            resolved_title = resolved_title or cleaned.title
                         has_pdf = cleaned.has_local_pdf
                         publisher = cleaned.publisher
                 except Exception as exc:
@@ -1750,7 +1775,10 @@ async def process_mobile_upload_to_l2(
                     fetched_title, fetched_paras = await _fetch_url_article_paragraphs(
                         url, http_client=http_client
                     )
-                    resolved_title = resolved_title or fetched_title
+                    if fetched_title and _is_mobile_placeholder_title(resolved_title):
+                        resolved_title = fetched_title
+                    else:
+                        resolved_title = resolved_title or fetched_title
                     paragraphs = fetched_paras
                 except IngestFetchError:
                     if not paragraphs:
