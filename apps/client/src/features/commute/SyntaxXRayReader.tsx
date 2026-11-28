@@ -590,10 +590,11 @@ export function SyntaxXRayReader({
               {/* Theme */}
               <div className="space-y-1.5">
                 <div className="text-xs text-[var(--text-tertiary)]">主题</div>
-                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
+                <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[var(--bg-subtle)]">
                   {(
                     [
                       { id: "paper", label: "宣纸" },
+                      { id: "sepia", label: "暖羊皮" },
                       { id: "ink", label: "纯白" },
                       { id: "night", label: "暗夜" },
                     ] as const

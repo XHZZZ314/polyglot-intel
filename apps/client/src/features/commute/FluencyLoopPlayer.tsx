@@ -28,13 +28,14 @@ function nextPlaybackSpeed(current: number): number {
 }
 
 function formatSpeedLabel(rate: number): string {
-  return Number.isInteger(rate) ? `${rate}x` : `${rate}x`;
+  return `${rate}x`;
 }
 
 export function FluencyLoopPlayer({
   onOpenArticle,
 }: FluencyLoopPlayerProps = {}) {
   const articles = useAppStore((s) => s.articles);
+  const cachedAudioIds = useAppStore((s) => s.cachedAudioIds);
   const audioState = useAppStore((s) => s.audioState);
   const playbackRate = useAppStore((s) => s.playbackRate);
   const ttsNotice = useAppStore((s) => s.ttsNotice);
@@ -65,6 +66,10 @@ export function FluencyLoopPlayer({
     Boolean(activeTrack) &&
     audioState.articleId === activeTrack?.id &&
     audioState.isPlaying;
+
+  const activeTrackOfflineAudio = Boolean(
+    activeTrack && cachedAudioIds[activeTrack.id]
+  );
 
   const durationSec = Math.max(
     1,
@@ -137,7 +142,7 @@ export function FluencyLoopPlayer({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)]">
             <Headphones className="w-4 h-4 text-[var(--accent)]" />
-            <span>听读播放列表</span>
+            <span>精听播放列表</span>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -149,9 +154,18 @@ export function FluencyLoopPlayer({
             >
               {formatSpeedLabel(playbackRate)}
             </button>
-            <span className="px-2.5 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success)] text-[11px] font-medium">
-              已保留音频
-            </span>
+            {activeTrack && (
+              <span
+                data-testid="fluency-active-audio-badge"
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium ${
+                  activeTrackOfflineAudio
+                    ? "bg-[var(--success-soft)] text-[var(--success)]"
+                    : "bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                }`}
+              >
+                {activeTrackOfflineAudio ? "已离线原声" : "在线/语音合成"}
+              </span>
+            )}
           </div>
         </div>
 
@@ -242,6 +256,7 @@ export function FluencyLoopPlayer({
         <div className="divide-y divide-[var(--border-subtle)] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
           {loopArticles.map((art) => {
             const isCurrent = audioState.articleId === art.id;
+            const hasOfflineAudio = Boolean(cachedAudioIds[art.id]);
             return (
               <div
                 key={art.id}
@@ -257,7 +272,14 @@ export function FluencyLoopPlayer({
                   <div className="flex items-center gap-1.5 text-xs text-[var(--text-tertiary)] tabular-nums">
                     <span>{formatLangZh(art.lang)}</span>
                     <span>·</span>
-                    <span>已保留音频</span>
+                    <span
+                      data-testid={`fluency-audio-badge-${art.id}`}
+                      className={
+                        hasOfflineAudio ? "text-[var(--success)] font-medium" : ""
+                      }
+                    >
+                      {hasOfflineAudio ? "已离线原声" : "在线/语音合成"}
+                    </span>
                     {art.audio_duration_sec && (
                       <span>· {formatTimeSec(art.audio_duration_sec)}</span>
                     )}

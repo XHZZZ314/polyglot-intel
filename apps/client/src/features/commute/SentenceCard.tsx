@@ -14,7 +14,6 @@ import {
   AlertTriangle,
   Bookmark,
   Check,
-  CheckCircle2,
   Languages,
   Loader2,
   Plus,
@@ -34,7 +33,6 @@ import { formatTierLabelZh } from "./commuteLabels";
 import {
   codePointLength,
   deduplicateSyntaxArcs,
-  getDeterministicMcqOptions,
   segmentSentenceText,
   sliceByCodePoints,
 } from "./sentenceSegmentation";
@@ -128,9 +126,6 @@ export function SentenceCard({
   onRequestAudio,
   onOpenStudy,
 }: SentenceCardProps) {
-  const recordLookup = useAppStore((s) => s.recordLookup);
-  const answerMcq = useAppStore((s) => s.answerMcq);
-  const recordSelfInfer = useAppStore((s) => s.recordSelfInfer);
   const slashMastered = useAppStore((s) => s.slashMastered);
   const flagMoment = useAppStore((s) => s.flagMoment);
   const playArticleParagraph = useAppStore((s) => s.playArticleParagraph);
@@ -157,11 +152,8 @@ export function SentenceCard({
     result: WordLookupResult | null;
     addedToLedger: boolean;
   } | null>(null);
-  const [mcqFeedbackByLemma, setMcqFeedbackByLemma] = useState<
-    Record<string, { choice: string; isCorrect: boolean }>
-  >({});
-  const [selfInferRevealedByLemma, setSelfInferRevealedByLemma] = useState<
-    Record<string, "correct" | "wrong">
+  const [targetAddedByLemma, setTargetAddedByLemma] = useState<
+    Record<string, boolean>
   >({});
   const [activeDiglotIdx, setActiveDiglotIdx] = useState<number | null>(null);
   const [flaggedHere, setFlaggedHere] = useState(false);
@@ -233,23 +225,10 @@ export function SentenceCard({
     ]
   );
 
-  // Trigger silent lookup for Tier 1/2 targets when single-sentence translation is opened
+  // Reveal single-sentence translation cleanly WITHOUT penalizing FSRS cards (zero rating:1 lapse penalty!)
   const triggerRevealTranslation = useCallback(() => {
     if (!isTranslationRevealed) {
       onStruggleSignal?.();
-      for (const target of sentence.targets) {
-        if (target.scaffoldTier === 1 || target.scaffoldTier === 2) {
-          const surface = sliceByCodePoints(
-            sentence.rawText,
-            target.charRange[0],
-            target.charRange[1]
-          );
-          void recordLookup(effectiveCoreLang, target.lemma, surface, {
-            articleId,
-            pid,
-          });
-        }
-      }
       onSetTranslationRevealed(sentence.sid, true);
       ensureSentenceTranslatedIfEmpty();
     } else {
@@ -257,44 +236,20 @@ export function SentenceCard({
     }
   }, [
     isTranslationRevealed,
-    sentence.targets,
-    sentence.rawText,
+    onStruggleSignal,
     sentence.sid,
-    recordLookup,
-    effectiveCoreLang,
-    articleId,
-    pid,
     onSetTranslationRevealed,
     ensureSentenceTranslatedIfEmpty,
   ]);
 
   const openTranslationOnly = useCallback(() => {
     if (!isTranslationRevealed) {
-      for (const target of sentence.targets) {
-        if (target.scaffoldTier === 1 || target.scaffoldTier === 2) {
-          const surface = sliceByCodePoints(
-            sentence.rawText,
-            target.charRange[0],
-            target.charRange[1]
-          );
-          void recordLookup(effectiveCoreLang, target.lemma, surface, {
-            articleId,
-            pid,
-          });
-        }
-      }
       onSetTranslationRevealed(sentence.sid, true);
       ensureSentenceTranslatedIfEmpty();
     }
   }, [
     isTranslationRevealed,
-    sentence.targets,
-    sentence.rawText,
     sentence.sid,
-    recordLookup,
-    effectiveCoreLang,
-    articleId,
-    pid,
     onSetTranslationRevealed,
     ensureSentenceTranslatedIfEmpty,
   ]);
@@ -481,34 +436,31 @@ export function SentenceCard({
     target: StudyTarget
   ) => {
     e.stopPropagation();
+    const gloss = (
+      target.contextMeaningZh ||
+      target.inlineGloss ||
+      ""
+    ).trim();
+    const isPlaceholderGloss = !gloss || gloss.startsWith("点击查词：");
+
+    // If local parser left a "点击查词：..." placeholder, run real dictionary lookup instead!
+    if (isPlaceholderGloss) {
+      const surface =
+        sliceByCodePoints(
+          sentence.rawText,
+          target.charRange[0],
+          target.charRange[1]
+        ).trim() || target.lemma;
+      handleAnyWordActivate(e, surface);
+      return;
+    }
+
     setActiveWordLookup(null);
     const isOpening = activeTargetLemma !== target.lemma;
     setActiveTargetLemma(isOpening ? target.lemma : null);
 
     if (isOpening) {
       onStruggleSignal?.();
-      setMcqFeedbackByLemma((prev) => {
-        if (!prev[target.lemma]) return prev;
-        const next = { ...prev };
-        delete next[target.lemma];
-        return next;
-      });
-    }
-
-    if (
-      isOpening &&
-      target.triageRole !== "SELF_INFER" &&
-      (target.scaffoldTier === 2 || target.scaffoldTier === 3)
-    ) {
-      const surface = sliceByCodePoints(
-        sentence.rawText,
-        target.charRange[0],
-        target.charRange[1]
-      );
-      void recordLookup(effectiveCoreLang, target.lemma, surface, {
-        articleId,
-        pid,
-      });
     }
   };
 
@@ -572,10 +524,6 @@ export function SentenceCard({
     setActiveDiglotIdx((prev) => (prev === idx ? null : idx));
     if (tok.lang !== "zh") {
       void speakText(tok.surface, tok.lang);
-      void recordLookup(tok.lang, tok.surface, tok.surface, {
-        articleId,
-        pid,
-      });
     }
   };
 
@@ -591,14 +539,6 @@ export function SentenceCard({
     });
     setFlaggedHere(true);
   };
-
-  const mcqOptions = useMemo(
-    () =>
-      activeTarget
-        ? getDeterministicMcqOptions(activeTarget, sentence.sid)
-        : [],
-    [activeTarget, sentence.sid]
-  );
 
   const morph = sentence.jaDeMorphology;
   const showTranslation = isTranslationRevealed || showGlobalTranslation;
@@ -951,147 +891,72 @@ export function SentenceCard({
             </div>
           </div>
 
-          {/* SELF_INFER guess-first card OR Tier 1 MCQ OR direct gloss */}
-          {activeTarget.triageRole === "SELF_INFER" &&
-          activeTarget.inferHint &&
-          !selfInferRevealedByLemma[activeTarget.lemma] ? (
+          {/* Direct Contextual Gloss — zero forced MCQ / SELF_INFER quiz blocking */}
+          <div className="space-y-2">
             <div
-              data-testid={`self-infer-box-${activeTarget.lemma}`}
-              className="rounded-xl bg-[var(--accent-soft)]/55 border border-[var(--accent-border)] p-3 space-y-2.5"
+              data-testid={`target-gloss-${activeTarget.lemma}`}
+              className="text-[15px] font-medium text-[var(--text-primary)]"
             >
-              <div className="text-[11px] font-semibold text-[var(--accent)]">
-                先结合语境猜一猜（猜对记忆更牢固）
-              </div>
-              <p className="text-xs text-[var(--text-primary)] leading-relaxed">
-                {activeTarget.inferHint}
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  data-testid={`self-infer-correct-${activeTarget.lemma}`}
-                  onClick={() => {
-                    setSelfInferRevealedByLemma((prev) => ({
-                      ...prev,
-                      [activeTarget.lemma]: "correct",
-                    }));
-                    void recordSelfInfer(
-                      effectiveCoreLang,
-                      activeTarget.lemma,
-                      true
-                    );
-                  }}
-                  className="px-3 py-1.5 rounded-full bg-[var(--success-soft)] border border-[var(--success-border)] text-[var(--success)] text-xs font-medium cursor-pointer"
-                >
-                  我想到了 · 核对释义
-                </button>
-                <button
-                  type="button"
-                  data-testid={`self-infer-reveal-${activeTarget.lemma}`}
-                  onClick={() => {
-                    setSelfInferRevealedByLemma((prev) => ({
-                      ...prev,
-                      [activeTarget.lemma]: "wrong",
-                    }));
-                    void recordSelfInfer(
-                      effectiveCoreLang,
-                      activeTarget.lemma,
-                      false
-                    );
-                  }}
-                  className="px-3 py-1.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs font-medium cursor-pointer"
-                >
-                  直接看释义
-                </button>
-              </div>
+              {activeTarget.contextMeaningZh || activeTarget.inlineGloss}
             </div>
-          ) : (activeTarget.scaffoldTier === 1 ||
-            Boolean(mcqFeedbackByLemma[activeTarget.lemma])) &&
-          mcqOptions.length === 2 ? (
-            <div className="space-y-2.5">
-              <div className="text-xs text-[var(--text-tertiary)]">
-                选出正确含义
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                {mcqOptions.map((opt) => {
-                  const feedback = mcqFeedbackByLemma[activeTarget.lemma];
-                  const isPicked = feedback?.choice === opt.choice;
-                  const isDisabled = Boolean(feedback);
-                  return (
-                    <button
-                      key={opt.choice}
-                      type="button"
-                      disabled={isDisabled}
-                      onClick={() => {
-                        if (mcqFeedbackByLemma[activeTarget.lemma]) return;
-                        setMcqFeedbackByLemma((prev) => ({
-                          ...prev,
-                          [activeTarget.lemma]: {
-                            choice: opt.choice,
-                            isCorrect: opt.isCorrect,
-                          },
-                        }));
-                        void answerMcq(
-                          effectiveCoreLang,
-                          activeTarget.lemma,
-                          opt.isCorrect
-                        );
-                      }}
-                      className={`min-h-[40px] px-3 py-2 rounded-xl border text-[13px] font-medium text-left transition-colors cursor-pointer disabled:cursor-not-allowed ${
-                        isPicked
-                          ? opt.isCorrect
-                            ? "bg-[var(--success-soft)] border-[var(--success-border)] text-[var(--success)]"
-                            : "bg-[var(--danger-soft)] border-[var(--danger-border)] text-[var(--danger)]"
-                          : isDisabled
-                          ? "bg-[var(--bg-subtle)] border-[var(--border-subtle)] text-[var(--text-tertiary)] opacity-60"
-                          : "bg-[var(--bg-subtle)]/70 border-[var(--border-subtle)] hover:border-[var(--accent)] text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {opt.choice}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {mcqFeedbackByLemma[activeTarget.lemma] && (
-                <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2.5 space-y-1 text-xs">
-                  <div className="flex items-center gap-1.5 font-medium">
-                    <CheckCircle2
-                      className={`w-4 h-4 shrink-0 ${
-                        mcqFeedbackByLemma[activeTarget.lemma].isCorrect
-                          ? "text-[var(--success)]"
-                          : "text-[var(--danger)]"
-                      }`}
-                    />
-                    <span
-                      className={
-                        mcqFeedbackByLemma[activeTarget.lemma].isCorrect
-                          ? "text-[var(--success)]"
-                          : "text-[var(--danger)]"
-                      }
-                    >
-                      {mcqFeedbackByLemma[activeTarget.lemma].isCorrect
-                        ? "答对了，已记录"
-                        : "答错了，稍后会再复习"}
-                    </span>
-                  </div>
-                  <div className="text-[var(--text-primary)] text-[13px]">
-                    释义：{activeTarget.inlineGloss}
-                  </div>
+            {activeTarget.baseMeaningZh &&
+              activeTarget.baseMeaningZh !==
+                (activeTarget.contextMeaningZh || activeTarget.inlineGloss) && (
+                <div className="text-xs text-[var(--text-secondary)]">
+                  基础词典义：{activeTarget.baseMeaningZh}
                 </div>
               )}
-            </div>
-          ) : (
-            <div className="space-y-1">
-              <div className="text-[15px] font-medium text-[var(--text-primary)]">
-                {activeTarget.inlineGloss}
-              </div>
-              {activeTarget.scaffoldTier >= 2 && (
-                <div className="text-xs text-[var(--text-tertiary)]">
-                  已加入生词复习
-                </div>
+            <div className="flex items-center gap-2 pt-0.5">
+              {targetAddedByLemma[activeTarget.lemma] ? (
+                <span className="text-xs text-[var(--success)]">
+                  已加入语境复习
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  data-testid={`add-target-review-${activeTarget.lemma}`}
+                  onClick={() => {
+                    const surface =
+                      sliceByCodePoints(
+                        sentence.rawText,
+                        activeTarget.charRange[0],
+                        activeTarget.charRange[1]
+                      ).trim() || activeTarget.lemma;
+                    void addWordToLexicalLedger({
+                      lang: effectiveCoreLang,
+                      lemma: activeTarget.lemma,
+                      surfaceForm: surface,
+                      meaningZh:
+                        activeTarget.contextMeaningZh ||
+                        activeTarget.inlineGloss,
+                      contextSentence: sentence.rawText,
+                      contextTranslationZh: isPlaceholderTranslation(
+                        sentence.zhTranslation
+                      )
+                        ? null
+                        : sentence.zhTranslation,
+                      contextMeaningZh:
+                        activeTarget.contextMeaningZh ||
+                        activeTarget.inlineGloss,
+                      baseMeaningZh: activeTarget.baseMeaningZh ?? null,
+                      nuanceBridgeZh: activeTarget.nuanceBridgeZh ?? null,
+                      sourceArticleId: articleId,
+                      audioClipStartSec: sentence.audioStartSec,
+                      audioClipEndSec: sentence.audioEndSec,
+                    });
+                    setTargetAddedByLemma((prev) => ({
+                      ...prev,
+                      [activeTarget.lemma]: true,
+                    }));
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)] text-xs font-medium hover:opacity-90 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  加入复习
+                </button>
               )}
             </div>
-          )}
+          </div>
 
           {activeTarget.etymologyOrTransfer && (
             <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)] leading-relaxed">

@@ -88,21 +88,18 @@ describe("M5 Cognitive Scaffolding, TodayHub, Blind Commute & Desktop Studio", (
     });
     expect(screen.getByTestId("pre-teach-ack-tail")).toHaveTextContent("已记下");
 
-    // 3. SELF_INFER guess-first on "basis point" (s4) shows inferHint BEFORE gloss
+    // 3. Direct non-blocking gloss on "basis point" (zero forced SELF_INFER/MCQ quiz gate!)
     const basisSpan = document.querySelector(
       '[data-target-lemma="basis point"]'
     ) as HTMLElement;
     expect(basisSpan).not.toBeNull();
     fireEvent.click(basisSpan);
     expect(
-      screen.getByTestId("self-infer-box-basis point")
-    ).toBeInTheDocument();
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("self-infer-correct-basis point"));
-    });
-    expect(
       screen.queryByTestId("self-infer-box-basis point")
     ).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId("target-gloss-basis point")
+    ).toBeInTheDocument();
 
     // 4. Second struggle signal triggers StruggleLifelinePill -> toggle Plain L2 paraphrase
     const tailSpan = document.querySelector(
@@ -122,13 +119,24 @@ describe("M5 Cognitive Scaffolding, TodayHub, Blind Commute & Desktop Studio", (
     expect(screen.getByTestId("ephemeral-glossary-card")).toBeInTheDocument();
   });
 
-  it("renders CommuteBlindMode oversized controls, chapter switcher, and flag action", async () => {
+  it("renders CommuteBlindMode oversized controls, press-and-hold peek sentence, chapter switcher without TTS hijack, and flag action", async () => {
     const onClose = vi.fn();
+    await act(async () => {
+      await useAppStore.getState().selectArticle(SEED_ARTICLE_FINANCE_ID);
+    });
     render(<CommuteBlindMode open={true} onClose={onClose} />);
 
     expect(screen.getByTestId("commute-blind-mode")).toBeInTheDocument();
     expect(screen.getByTestId("blind-play-pause-btn")).toBeInTheDocument();
     expect(screen.getByTestId("blind-chapter-primer")).toBeInTheDocument();
+
+    // Press-and-hold "按住偷看本句" peeks active sentence and hides again on release
+    const peekZone = screen.getByTestId("blind-peek-hold-zone");
+    expect(screen.queryByTestId("blind-peek-sentence")).not.toBeInTheDocument();
+    fireEvent.pointerDown(peekZone);
+    expect(screen.getByTestId("blind-peek-sentence")).toBeInTheDocument();
+    fireEvent.pointerUp(peekZone);
+    expect(screen.queryByTestId("blind-peek-sentence")).not.toBeInTheDocument();
 
     const prevFlagCount = useAppStore.getState().commuteFlags.length;
     await act(async () => {
@@ -180,12 +188,26 @@ describe("M5 Cognitive Scaffolding, TodayHub, Blind Commute & Desktop Studio", (
     expect(screen.getByTestId("command-palette")).toBeInTheDocument();
   });
 
-  it("shows 3-chip lapse diagnosis banner after rating 1 (忘记) in FsrsFastDeck and records error_category_tag", async () => {
+  it("shows 3-chip lapse diagnosis banner after rating 1 (忘记) in FsrsFastDeck and records error_category_tag with ZERO double-lapse penalty", async () => {
+    const pastIso = new Date(Date.now() - 3600_000).toISOString();
+    useAppStore.setState((prev) => ({
+      lexicalLedger: prev.lexicalLedger.map((r, idx) =>
+        idx === 0 ? { ...r, next_review_at: pastIso, lapses: 0, reps: 1 } : r
+      ),
+    }));
+
     render(<FsrsFastDeck />);
 
+    const targetLemma = useAppStore.getState().lexicalLedger[0].lemma;
     await act(async () => {
       fireEvent.click(screen.getByTestId("lex-rate-1"));
     });
+
+    const afterLapse = useAppStore
+      .getState()
+      .lexicalLedger.find((r) => r.lemma === targetLemma)!;
+    expect(afterLapse.lapses).toBe(1);
+    const stabilityAfterFirstLapse = afterLapse.fsrs_stability;
 
     expect(screen.getByTestId("lapse-diag-chips")).toBeInTheDocument();
     expect(screen.getByTestId("lapse-chip-morphology")).toBeInTheDocument();
@@ -196,13 +218,23 @@ describe("M5 Cognitive Scaffolding, TodayHub, Blind Commute & Desktop Studio", (
       fireEvent.click(screen.getByTestId("lapse-chip-morphology"));
     });
 
+    // ZERO double-penalty: lapses and stability remain unchanged after tagging diagnostic metadata!
+    const afterDiag = useAppStore
+      .getState()
+      .lexicalLedger.find((r) => r.lemma === targetLemma)!;
+    expect(afterDiag.lapses).toBe(1);
+    expect(afterDiag.fsrs_stability).toBe(stabilityAfterFirstLapse);
+    expect(afterDiag.error_category_tag).toBe("morphology");
+
     const outbox = useAppStore.getState().outbox;
-    const taggedEvt = outbox.find(
-      (e) =>
+    const cardReviewEvents = outbox.filter(
+      (e): e is Extract<typeof e, { type: "fsrs_event" }> =>
         e.type === "fsrs_event" &&
-        e.payload.error_category_tag === "morphology"
+        e.payload.kind === "card_review" &&
+        e.payload.lemma === targetLemma
     );
-    expect(taggedEvt).toBeDefined();
+    expect(cardReviewEvents).toHaveLength(1);
+    expect(cardReviewEvents[0].payload.error_category_tag).toBe("morphology");
   });
 
   it("displays honest 估算基线 badge in DashboardView when coverage_is_estimated is true", async () => {
