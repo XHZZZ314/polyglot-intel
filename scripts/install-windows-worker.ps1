@@ -101,9 +101,13 @@ if (Test-Path $EnvFile) {
 $WatchdogScript = Join-Path $LocalYuduDir "run-worker-watchdog.ps1"
 $watchdogContent = @"
 `$ErrorActionPreference = 'Stop'
+# Guard 1: Never spawn a duplicate uvicorn if port $WorkerPort is already bound
+`$existingListener = Get-NetTCPConnection -LocalPort $WorkerPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+if (`$existingListener) { exit 0 }
+# Guard 2: Fast health check
 `$healthUrl = 'http://127.0.0.1:$WorkerPort/health'
 try {
-    `$resp = Invoke-WebRequest -Uri `$healthUrl -UseBasicParsing -TimeoutSec 2
+    `$resp = Invoke-WebRequest -Uri `$healthUrl -UseBasicParsing -TimeoutSec 3
     if (`$resp.StatusCode -eq 200) { exit 0 }
 } catch {
     # Worker not responding -> start fresh instance
