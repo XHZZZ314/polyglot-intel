@@ -259,7 +259,7 @@ VITE_USER_ID=00000000-0000-0000-0000-000000000001
 
 REFERENCE_STUDY_BUNDLE_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "title": "StudyBundle v1.0",
+    "title": "StudyBundle v1.1",
     "type": "object",
     "required": [
         "bundleVersion",
@@ -273,7 +273,7 @@ REFERENCE_STUDY_BUNDLE_SCHEMA: dict[str, Any] = {
         "paragraphs",
     ],
     "properties": {
-        "bundleVersion": {"type": "string", "const": "1.0"},
+        "bundleVersion": {"type": "string", "enum": ["1.0", "1.1"]},
         "articleId": {"type": "string", "minLength": 1},
         "lang": {"type": "string", "enum": list(VALID_LANGS)},
         "renderMode": {"type": "string", "enum": list(VALID_RENDER_MODES)},
@@ -333,7 +333,7 @@ REFERENCE_STUDY_BUNDLE_SCHEMA: dict[str, Any] = {
     },
 }
 
-REFERENCE_TYPES_TS = """export type BundleVersion = "1.0";
+REFERENCE_TYPES_TS = """export type BundleVersion = "1.0" | "1.1";
 export type ArticleLang = "en" | "ja" | "de" | "tri_relay";
 export type RenderMode = "FULL_ARTICLE" | "PULSE_CARD" | "DIGLOT_WEAVE" | "ATOMIC_HEADLINE";
 export type Domain = "finance" | "politics" | "ai";
@@ -524,8 +524,41 @@ def validate_study_bundle_payload(
         if field_name not in payload:
             errors.append(f"Missing required top-level field: {field_name}")
 
-    if payload.get("bundleVersion") != "1.0":
-        errors.append(f"bundleVersion must equal '1.0', got {payload.get('bundleVersion')!r}")
+    if payload.get("bundleVersion") not in {"1.0", "1.1"}:
+        errors.append(
+            f"bundleVersion must be '1.0' or '1.1', got {payload.get('bundleVersion')!r}"
+        )
+
+    for opt_str_key in ("titleZh", "fullTranslationZh"):
+        if opt_str_key in payload and payload[opt_str_key] is not None and not isinstance(payload[opt_str_key], str):
+            errors.append(f"{opt_str_key} must be string or null")
+
+    overview = payload.get("articleOverview")
+    if overview is not None:
+        if not isinstance(overview, dict):
+            errors.append("articleOverview must be an object or null")
+        else:
+            if not isinstance(overview.get("summaryZh"), str) or not overview.get("summaryZh", "").strip():
+                errors.append("articleOverview.summaryZh must be a non-empty string")
+            if not isinstance(overview.get("outline"), list):
+                errors.append("articleOverview.outline must be a list")
+            if not isinstance(overview.get("glossary"), list):
+                errors.append("articleOverview.glossary must be a list")
+
+    lexicon = payload.get("articleLexicon")
+    if lexicon is not None:
+        if not isinstance(lexicon, dict):
+            errors.append("articleLexicon must be an object or null")
+        else:
+            for lk, lv in lexicon.items():
+                if not isinstance(lv, dict):
+                    errors.append(f"articleLexicon[{lk!r}] must be an object")
+                    continue
+                if not isinstance(lv.get("lemma"), str) or not lv.get("lemma", "").strip():
+                    errors.append(f"articleLexicon[{lk!r}].lemma must be a non-empty string")
+                bm = lv.get("baseMeanings")
+                if not isinstance(bm, list) or not all(isinstance(x, str) for x in bm):
+                    errors.append(f"articleLexicon[{lk!r}].baseMeanings must be a list of strings")
 
     article_id = payload.get("articleId")
     if not isinstance(article_id, str) or not article_id.strip():
@@ -693,6 +726,42 @@ def validate_study_bundle_payload(
                                 mcq = tgt["mcqChoices"]
                                 if not isinstance(mcq, list) or len(mcq) not in (0, 2):
                                     errors.append(f"{tp}.mcqChoices must be a list of 0 or 2 items")
+                            for opt_t_key in (
+                                "baseMeaningZh",
+                                "contextMeaningZh",
+                                "nuanceBridgeZh",
+                                "pos",
+                                "ipaOrReading",
+                                "collocation",
+                            ):
+                                if (
+                                    opt_t_key in tgt
+                                    and tgt[opt_t_key] is not None
+                                    and not isinstance(tgt[opt_t_key], str)
+                                ):
+                                    errors.append(f"{tp}.{opt_t_key} must be string or null")
+                    c_notes = sent.get("contextualNotes")
+                    if c_notes is not None:
+                        if not isinstance(c_notes, list):
+                            errors.append(f"{sp}.contextualNotes must be a list or null")
+                        else:
+                            for n_idx, note in enumerate(c_notes):
+                                np = f"{sp}.contextualNotes[{n_idx}]"
+                                if not isinstance(note, dict):
+                                    errors.append(f"{np} must be an object")
+                                    continue
+                                for nk in ("id", "surface", "lemma"):
+                                    if not isinstance(note.get(nk), str) or not note.get(nk, "").strip():
+                                        errors.append(f"{np}.{nk} must be a non-empty string")
+                                if not isinstance(note.get("contextMeaningZh"), str):
+                                    errors.append(f"{np}.contextMeaningZh must be a string")
+
+            if (
+                "zhTranslation" in para
+                and para["zhTranslation"] is not None
+                and not isinstance(para["zhTranslation"], str)
+            ):
+                errors.append(f"{prefix}.zhTranslation must be string or null")
 
             assets = para.get("inlineAssets")
             if not isinstance(assets, list):
@@ -1128,7 +1197,11 @@ class SpecDoubleSupabase:
                 voice_memo_transcript TEXT,
                 prewarmed_blue_card TEXT,
                 prewarmed_gold_card TEXT,
-                inbox_status TEXT NOT NULL DEFAULT 'pending' CHECK (inbox_status IN ('pending', 'prewarmed', 'resolved')),
+                inbox_status TEXT NOT NULL DEFAULT 'pending' CHECK (inbox_status IN ('pending', 'processing', 'prewarmed', 'resolved', 'failed')),
+                claimed_by TEXT,
+                claim_expires_at TEXT,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
                 created_at TEXT NOT NULL
             );
 
@@ -1255,6 +1328,10 @@ class SpecDoubleSupabase:
                 json.loads(row["prewarmed_gold_card"]) if row["prewarmed_gold_card"] else None
             ),
             "inbox_status": row["inbox_status"],
+            "claimed_by": row["claimed_by"],
+            "claim_expires_at": row["claim_expires_at"],
+            "attempt_count": int(row["attempt_count"] or 0),
+            "last_error": row["last_error"],
             "created_at": row["created_at"],
         }
 
@@ -1740,7 +1817,11 @@ class SpecDoubleSupabase:
                 voice_memo_transcript = ?,
                 prewarmed_blue_card = ?,
                 prewarmed_gold_card = ?,
-                inbox_status = ?
+                inbox_status = ?,
+                claimed_by = ?,
+                claim_expires_at = ?,
+                attempt_count = ?,
+                last_error = ?
             WHERE id = ? AND user_id = ?
             """,
             (
@@ -1749,6 +1830,10 @@ class SpecDoubleSupabase:
                 json.dumps(blue, ensure_ascii=False) if blue is not None else None,
                 json.dumps(gold, ensure_ascii=False) if gold is not None else None,
                 merged["inbox_status"],
+                merged.get("claimed_by"),
+                merged.get("claim_expires_at"),
+                int(merged.get("attempt_count") or 0),
+                merged.get("last_error"),
                 flag_id,
                 user_id,
             ),
@@ -2790,7 +2875,7 @@ class SpecDoubleSLAAnnotator:
         budget_per_1k: tuple[int, int] = (8, 12),
         max_per_para: int = 3,
     ) -> dict[str, Any]:
-        del domain
+        del domain, concepts
         total_words = sum(max(1, len(p.split())) for p in paragraphs)
         max_total = max(1, math.ceil((total_words / 1000.0) * budget_per_1k[1]))
         assigned = 0
@@ -2817,7 +2902,7 @@ class SpecDoubleSLAAnnotator:
                         "lemma": lw,
                         "charRange": [pos, pos + len(w)],
                         "scaffoldTier": tier,
-                        "inlineGloss": "" if tier >= 1 else f"{lw} 释义",
+                        "inlineGloss": f"{lw} 释义",
                         "mcqChoices": [f"{lw} 语境正解", "干扰释义"] if tier == 1 else [],
                         "etymologyOrTransfer": f"{lw} 词根迁移",
                         "falseFriendNote": None,
@@ -2825,12 +2910,13 @@ class SpecDoubleSLAAnnotator:
                 )
                 assigned += 1
 
-            folded = any(ck in text.lower() for ck in concepts)
+            # v3.1: never auto-fold paragraphs (isFoldedL1Concept is always False) and
+            # non-LLM offline path emits empty xray spans rather than mechanical guessing.
             out_paras.append(
                 {
                     "pid": f"p{p_idx + 1}",
-                    "isFoldedL1Concept": folded,
-                    "foldedSummaryZh": "已知概念折叠摘要" if folded else None,
+                    "isFoldedL1Concept": False,
+                    "foldedSummaryZh": None,
                     "audioStartSec": float(p_idx * 10),
                     "audioEndSec": float((p_idx + 1) * 10),
                     "sentences": [
@@ -2839,9 +2925,9 @@ class SpecDoubleSLAAnnotator:
                             "audioStartSec": float(p_idx * 10),
                             "audioEndSec": float((p_idx + 1) * 10),
                             "rawText": text,
-                            "zhTranslation": f"[ZH] {text}",
+                            "zhTranslation": "",
                             "xray": {
-                                "subjectRanges": [[0, min(10, len(text))]],
+                                "subjectRanges": [],
                                 "verbRanges": [],
                                 "objectRanges": [],
                                 "dimClauseRanges": [],
@@ -3014,36 +3100,68 @@ class SpecDoubleMorningDigest:
         self.tts = SpecDoubleTTSProvider()
 
     def generate_morning_digest(self, user_id: str, now_iso: str | None = None) -> dict[str, Any]:
+        from harness.fixtures import count_digest_words
+
         self.supabase.ensure_default_profile(user_id)
         due = self.supabase.list_due_lexical(user_id, within_hours=12, now_iso=now_iso)[:15]
         terms = [d["lemma"] for d in due] or ["entrench", "carry_trade"]
         body = (
             "Good morning. Global markets reassess sovereign yields as "
-            + ", ".join(terms[:12])
+            + ", ".join(terms[:15])
             + " shape capital flows across technology and central bank policy."
         )
-        # Keep within 220..280 characters
-        while len(body) < 225:
-            body += " Policy vigilance remains elevated."
-        body = body[:275]
+        fillers = [
+            "Institutional investors compare sovereign bond yields, funding spreads, and growth forecasts before adjusting risk exposure.",
+            "Central bank communications remain the main anchor for currency markets, credit curves, and cross-border capital flows.",
+            "Portfolio managers review overnight liquidity conditions alongside fresh inflation readings from major economies.",
+            "Technology teams watch inference costs, chip supply schedules, and enterprise adoption metrics for durable demand signals.",
+            "Policy makers weigh gradual rate adjustments against labor market resilience and household spending momentum.",
+            "Equity strategists focus on earnings revisions, margin guidance, and capital expenditure discipline across leading sectors.",
+            "Regional bond dealers monitor auction demand, balance sheet capacity, and short-term funding rates before market open.",
+            "Long-term readers benefit from revisiting key vocabulary inside familiar macroeconomic contexts without unnecessary noise.",
+            "Clear daily summaries connect monetary policy shifts with practical industry developments across global regions.",
+            "Calm review keeps essential signals sharp while filtering out speculative headlines during the morning commute.",
+            "Steady attention to core data builds lasting intuition for complex policy, market, and technology trends.",
+        ]
+        idx = 0
+        while count_digest_words(body, "en") < 185 and idx < len(fillers):
+            cand = f"{body} {fillers[idx]}"
+            if count_digest_words(cand, "en") <= 245:
+                body = cand
+            idx += 1
+        words = body.split()
+        if count_digest_words(body, "en") > 250:
+            body = " ".join(words[:240]).rstrip(",;:") + "."
 
         aid = str(uuid.uuid4())
         today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
         radio_key = self.r2.build_briefing_key(user_id, today)
         bundle_key = self.r2.build_bundle_key(user_id, aid)
+        mid = len(body) // 2
         tts_res = self.tts.synthesize_multi_speaker(
             [
-                {"speaker": "AnchorA", "text": body[:120], "voice": "Kore"},
-                {"speaker": "AnchorB", "text": body[120:], "voice": "Puck"},
+                {"speaker": "AnchorA", "text": body[:mid].strip(), "voice": "Kore"},
+                {"speaker": "AnchorB", "text": body[mid:].strip(), "voice": "Puck"},
             ]
         )
         self.r2.upload_bytes(radio_key, tts_res.opus_bytes, "audio/ogg")
 
         bundle = get_canonical_study_bundle()
+        bundle["bundleVersion"] = "1.1"
         bundle["articleId"] = aid
         bundle["renderMode"] = "PULSE_CARD"
         bundle["title"] = f"Morning Intelligence Digest ({today})"
         bundle["audioTrack"] = {"r2Key": radio_key, "durationSec": tts_res.duration_sec}
+        bundle["paragraphs"][0]["sentences"][0]["rawText"] = body
+        bundle["paragraphs"][0]["sentences"][0]["zhTranslation"] = ""
+        bundle["paragraphs"][0]["sentences"][0]["xray"] = {
+            "subjectRanges": [],
+            "verbRanges": [],
+            "objectRanges": [],
+            "dimClauseRanges": [],
+            "syntaxArcs": [],
+        }
+        bundle["paragraphs"][0]["sentences"][0]["targets"] = []
         self.r2.upload_json(bundle_key, bundle)
 
         article = self.supabase.upsert_article(
@@ -3084,33 +3202,47 @@ class SpecDoubleFlagPrewarmer:
         pending = self.supabase.list_flags(user_id, inbox_status="pending")
         processed_ids: list[str] = []
         for flag in pending:
-            transcript = flag.get("voice_memo_transcript")
-            memo_key = flag.get("voice_memo_r2_key")
-            if memo_key and self.r2.exists(memo_key):
-                memo_bytes = self.r2.download_bytes(memo_key)
-                transcript = self.transcribe.transcribe_memo(memo_bytes).text
-                self.r2.delete_key(memo_key)
-            sel = flag.get("selected_text") or "policy normalization"
-            self.supabase.update_flag(
-                flag["id"],
-                user_id,
-                {
-                    "voice_memo_transcript": transcript,
-                    "inbox_status": "prewarmed",
-                    "prewarmed_blue_card": {
-                        "written_text": sel,
-                        "spoken_text": f"Basically, {sel.lower()}",
-                        "syntax_notes": ["Main clause SVO with preposed adverbial."],
-                        "false_friends": [],
+            try:
+                transcript = flag.get("voice_memo_transcript")
+                memo_key = flag.get("voice_memo_r2_key")
+                if memo_key and self.r2.exists(memo_key):
+                    memo_bytes = self.r2.download_bytes(memo_key)
+                    transcript = self.transcribe.transcribe_memo(memo_bytes).text
+                    self.r2.delete_key(memo_key)
+                sel = flag.get("selected_text") or "policy normalization"
+                self.supabase.update_flag(
+                    flag["id"],
+                    user_id,
+                    {
+                        "voice_memo_transcript": transcript,
+                        "inbox_status": "prewarmed",
+                        "last_error": None,
+                        "prewarmed_blue_card": {
+                            "written_text": sel,
+                            "spoken_text": f"Basically, {sel.lower()}",
+                            "syntax_notes": ["Main clause SVO with preposed adverbial."],
+                            "false_friends": [],
+                        },
+                        "prewarmed_gold_card": {
+                            "causal_points": ["Wage inflation", "Rate hike", "Carry unwind"],
+                            "steelman_counter": "FX intervention or growth slowdown could cap yields.",
+                            "assumptions": ["No acute banking liquidity shock"],
+                        },
                     },
-                    "prewarmed_gold_card": {
-                        "causal_points": ["Wage inflation", "Rate hike", "Carry unwind"],
-                        "steelman_counter": "FX intervention or growth slowdown could cap yields.",
-                        "assumptions": ["No acute banking liquidity shock"],
+                )
+                processed_ids.append(flag["id"])
+            except PermissionError:
+                raise
+            except Exception as exc:
+                self.supabase.update_flag(
+                    flag["id"],
+                    user_id,
+                    {
+                        "inbox_status": "failed",
+                        "attempt_count": int(flag.get("attempt_count") or 0) + 1,
+                        "last_error": str(exc)[:240],
                     },
-                },
-            )
-            processed_ids.append(flag["id"])
+                )
         return {"processed_count": len(processed_ids), "flag_ids": processed_ids}
 
 
@@ -3284,9 +3416,14 @@ class SpecDoubleDashboard:
         concepts = self.supabase.list_concepts(user_id)
         tier3 = sum(1 for x in lexical if x["scaffold_tier"] == 3)
         total = max(1, len(lexical))
-        coverage_pct = round((0.85 + 0.14 * (tier3 / total)) * 100.0, 2)
-        stabilities = sorted(float(x["fsrs_stability"]) for x in lexical) or [3.0]
-        median_hl = stabilities[len(stabilities) // 2]
+        if articles:
+            coverage_pct = round((0.85 + 0.14 * (tier3 / total)) * 100.0, 2)
+            scaffolds_per_1k = round(max(2.0, 12.0 - 8.0 * (tier3 / total)), 2)
+        else:
+            coverage_pct = 0.0
+            scaffolds_per_1k = 0.0
+        stabilities = sorted(float(x["fsrs_stability"]) for x in lexical)
+        median_hl = stabilities[len(stabilities) // 2] if stabilities else 0.0
         today_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
 
         counts: dict[tuple[str, str, int], int] = {}
@@ -3325,8 +3462,8 @@ class SpecDoubleDashboard:
             "scissors_metrics": [
                 {
                     "date": today_str,
-                    "scaffolds_per_1k": round(max(2.0, 12.0 - 8.0 * (tier3 / total)), 2),
-                    "reading_wpm": float(195 + int(45 * (tier3 / total))),
+                    "scaffolds_per_1k": scaffolds_per_1k,
+                    "reading_wpm": 0.0,
                 }
             ],
             "concept_heatmap": heatmap,
@@ -3507,8 +3644,20 @@ class SpecDoubleState:
         self.dashboard = SpecDoubleDashboard(self.supabase)
         self.tts = SpecDoubleTTSProvider()
         self.seen_event_ids: dict[tuple[str, str], dict[str, Any]] = {}
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.reading_wpm: dict[str, float] = {}
+        self._closers: list[Any] = []
+
+    def register_closer(self, fn: Any) -> None:
+        self._closers.append(fn)
 
     def cleanup(self) -> None:
+        while self._closers:
+            closer = self._closers.pop()
+            try:
+                closer()
+            except Exception:
+                pass
         self.supabase.close()
 
 
@@ -3617,8 +3766,19 @@ class SpecDoubleClient:
                 },
             )
 
+        job_match = re.fullmatch(r"/api/jobs/([^/]+)", route)
+        if job_match:
+            jid = job_match.group(1)
+            job = self.state.jobs.get(jid)
+            if job is None or job.get("user_id") != uid:
+                return self._json_response(404, {"detail": f"Job {jid} not found"})
+            return self._json_response(200, job)
+
         if route == "/api/dashboard/metrics":
-            return self._json_response(200, self.state.dashboard.compute_metrics(uid))
+            metrics = self.state.dashboard.compute_metrics(uid)
+            if uid in self.state.reading_wpm and metrics.get("scissors_metrics"):
+                metrics["scissors_metrics"][0]["reading_wpm"] = self.state.reading_wpm[uid]
+            return self._json_response(200, metrics)
 
         if route.startswith("/api/media/"):
             r2_key = route[len("/api/media/") :]
@@ -3735,6 +3895,39 @@ class SpecDoubleClient:
             )
             return self._json_response(200, {"article": art, "bundle": bundle, "pdf_clean": cleaned})
 
+        def _record_pipeline_job(job_type: str, result_payload: dict[str, Any]) -> SpecDoubleResponse:
+            if str(qs.get("sync", "")).lower() in {"1", "true", "yes"}:
+                return self._json_response(200, result_payload)
+            jid = str(uuid.uuid4())
+            now_ts = _now_iso()
+            jkey = f"{job_type}:{uid}:{jid[:8]}"
+            owner_run = f"spec-double:{jid[:8]}"
+            self.state.jobs[jid] = {
+                "job_id": jid,
+                "user_id": uid,
+                "job_key": jkey,
+                "job_type": job_type,
+                "owner_run_id": owner_run,
+                "status": "succeeded",
+                "lease_expires_at": now_ts,
+                "checkpoint_json": {"stage": "done"},
+                "result_json": result_payload,
+                "started_at": now_ts,
+                "finished_at": now_ts,
+                "error_text": None,
+            }
+            return self._json_response(
+                202,
+                {
+                    "job_id": jid,
+                    "job_key": jkey,
+                    "job_type": job_type,
+                    "status": "running",
+                    "owner_run_id": owner_run,
+                    "already_running": False,
+                },
+            )
+
         if route == "/api/pipelines/run-ingest":
             max_l2 = body.get("max_l2", 3)
             if not _is_int(max_l2) or max_l2 <= 0:
@@ -3744,23 +3937,90 @@ class SpecDoubleClient:
             res = self.state.ingest.run_funnel(
                 get_sample_trilingual_articles(), user_id=uid, max_l2=max_l2
             )
-            return self._json_response(200, res)
+            return _record_pipeline_job("run_ingest", res)
 
         if route == "/api/pipelines/run-morning-digest":
-            return self._json_response(200, self.state.digest.generate_morning_digest(uid))
+            return _record_pipeline_job(
+                "run_morning_digest", self.state.digest.generate_morning_digest(uid)
+            )
 
         if route == "/api/pipelines/run-flag-prewarmer":
-            return self._json_response(200, self.state.prewarmer.process_pending_flags(uid))
+            return _record_pipeline_job(
+                "run_flag_prewarmer", self.state.prewarmer.process_pending_flags(uid)
+            )
 
         if route == "/api/pipelines/metabolize":
             rows = self.state.supabase.metabolize_expired_articles(uid)
             purged = [r["audio_key_to_purge"] for r in rows if r["audio_key_to_purge"]]
             self.state.r2.batch_delete(purged)
-            return self._json_response(
-                200,
+            return _record_pipeline_job(
+                "metabolize",
                 {
                     "archived_ids": [r["archived_id"] for r in rows],
                     "purged_audio_keys": purged,
+                },
+            )
+
+        if route == "/api/telemetry/reading-session":
+            words_read = float(body.get("words_read", 0))
+            active_sec = float(body.get("active_reading_sec", 0))
+            audio_playing = bool(body.get("audio_playing", False))
+            wpm = None
+            if not audio_playing and active_sec >= 5.0 and words_read > 0:
+                wpm = round(max(30.0, min(650.0, (words_read / active_sec) * 60.0)), 1)
+                self.state.reading_wpm[uid] = wpm
+            return self._json_response(
+                200,
+                {
+                    "user_id": uid,
+                    "snapshot_date": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"),
+                    "reading_wpm": wpm,
+                    "focus_minutes": round(active_sec / 60.0, 2),
+                    "articles_completed": 1 if body.get("completed") else 0,
+                },
+            )
+
+        lookup_match = re.fullmatch(r"/api/articles/([^/]+)/lookup-word", route)
+        if lookup_match:
+            aid = lookup_match.group(1)
+            art = self.state.supabase.get_article(aid, uid)
+            if art is None or not art.get("r2_bundle_key") or not self.state.r2.exists(art["r2_bundle_key"]):
+                return self._json_response(404, {"detail": f"Bundle not found for article {aid}"})
+            surface = str(body.get("surface", "")).strip()
+            if not surface:
+                return self._json_response(422, {"detail": "surface is required"})
+            lemma = str(body.get("lemma") or surface.lower()).strip()
+            bundle = self.state.r2.download_json(art["r2_bundle_key"])
+            lex = bundle.get("articleLexicon") or {}
+            base_meanings = list((lex.get(lemma.lower()) or {}).get("baseMeanings") or [f"{lemma} 基础释义"])
+            ctx_meaning = f"{surface} 在本文语境中的含义"
+            source = "dict"
+            for p in bundle.get("paragraphs", []):
+                for s in p.get("sentences", []):
+                    for n in s.get("contextualNotes") or []:
+                        if str(n.get("lemma", "")).lower() == lemma.lower() or str(n.get("surface", "")).lower() == surface.lower():
+                            ctx_meaning = n["contextMeaningZh"]
+                            source = "bundle"
+                            break
+                    for t in s.get("targets") or []:
+                        if str(t.get("lemma", "")).lower() == lemma.lower():
+                            ctx_meaning = t.get("contextMeaningZh") or t.get("inlineGloss") or ctx_meaning
+                            source = "bundle"
+                            break
+            return self._json_response(
+                200,
+                {
+                    "surface": surface,
+                    "lemma": lemma,
+                    "pos": "n",
+                    "ipaOrReading": None,
+                    "contextMeaningZh": ctx_meaning,
+                    "baseMeanings": base_meanings,
+                    "baseMeaningContrastZh": f"基础义：{base_meanings[0]}",
+                    "nuanceBridgeZh": None,
+                    "grammarRoleZh": None,
+                    "collocation": None,
+                    "source": source,
                 },
             )
 

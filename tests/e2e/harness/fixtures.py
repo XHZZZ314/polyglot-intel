@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import io
 import math
+import re
 import struct
 import wave
 from typing import Any
@@ -125,7 +126,7 @@ CANONICAL_USER_PROFILE_DEFAULTS: dict[str, Any] = {
     "user_id": DEFAULT_USER_ID,
     "display_name": "Owner",
     "lang_profile": {
-        "en": {"stage": "L2_FULL", "target_budget_per_1k": 10},
+        "en": {"stage": "L1_SKELETON", "target_budget_per_1k": 10},
         "ja": {"stage": "L0_ICEBREAK", "unlocked_kana": [], "vocab_mastered": 0},
         "de": {"stage": "L0_ICEBREAK", "unlocked_phonemes": [], "vocab_mastered": 0},
     },
@@ -342,9 +343,129 @@ SAMPLE_DOMAIN_SEEDS: dict[str, Any] = {
 }
 
 
+_JA_WORD_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_EN_WORD_RE = re.compile(r"[A-Za-z0-9'-]+")
+_DE_WORD_RE = re.compile(r"[A-Za-zÄÖÜäöüß0-9'-]+")
+
+
+def count_digest_words(text: str, lang: str = "en") -> int:
+    """Count controlled-vocabulary digest words consistently across EN, JA, and DE (v3.1)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return 0
+    if lang == "ja":
+        cjk_chars = len(_JA_WORD_CHAR_RE.findall(cleaned))
+        latin_words = len(_EN_WORD_RE.findall(cleaned))
+        return (cjk_chars // 2) + latin_words
+    if lang == "de":
+        return len(_DE_WORD_RE.findall(cleaned))
+    return len(_EN_WORD_RE.findall(cleaned))
+
+
 def get_canonical_study_bundle() -> dict[str, Any]:
     """Return a deep copy of the canonical StudyBundle v1.0 JSON payload."""
     return copy.deepcopy(CANONICAL_STUDY_BUNDLE_V1)
+
+
+def get_canonical_study_bundle_v1_1() -> dict[str, Any]:
+    """Return a deep copy of a canonical v3.1 StudyBundle v1.1 payload with rich contextual fields."""
+    bundle = copy.deepcopy(CANONICAL_STUDY_BUNDLE_V1)
+    bundle["bundleVersion"] = "1.1"
+    bundle["titleZh"] = "为何日本收益率曲线转向波及全球科技估值"
+    bundle["fullTranslationZh"] = (
+        "随着国内薪资压力使服务业通胀根深蒂固，日本央行正面临越来越大的政策利率正常化压力。"
+    )
+    bundle["articleOverview"] = {
+        "summaryZh": "本文解析日本国内薪资驱动的服务业通胀如何推升日债收益率，并通过套息平仓传导至全球科技估值。",
+        "registerAndToneZh": "央行季度研报体，措辞克制但指向明确。",
+        "outline": [
+            {
+                "titleZh": "薪资粘性与日银政策正常化压力",
+                "pids": ["p1"],
+                "roleZh": "核心论点提出",
+            }
+        ],
+        "glossary": [
+            {
+                "term": "entrench",
+                "baseMeaningZh": "挖壕沟；使稳固确立",
+                "articleTranslationZh": "使（通胀）根深蒂固",
+                "noteZh": "金融报道中常用于形容通胀预期固化难以回落。",
+            }
+        ],
+    }
+    bundle["articleLexicon"] = {
+        "entrench": {
+            "lemma": "entrench",
+            "pos": "v",
+            "ipaOrReading": "/ɪnˈtrentʃ/",
+            "genderOrPlural": None,
+            "baseMeanings": ["挖壕沟", "使根深蒂固", "确立"],
+            "freqBand": "C1",
+        },
+        "normalize": {
+            "lemma": "normalize",
+            "pos": "v",
+            "ipaOrReading": "/ˈnɔːrməlaɪz/",
+            "genderOrPlural": None,
+            "baseMeanings": ["使正常化", "恢复常态"],
+            "freqBand": "B2",
+        },
+    }
+    para = bundle["paragraphs"][0]
+    para["zhTranslation"] = (
+        "随着国内薪资压力使服务业通胀根深蒂固，日本央行正面临越来越大的政策利率正常化压力。"
+    )
+    para["discourseRoleZh"] = "开篇立论：给出宏观触发源与央行约束。"
+    para["discourseConnectors"] = ["As"]
+
+    sent = para["sentences"][0]
+    sent["tokens"] = [
+        {"surface": "As", "lemma": "as", "pos": "SCONJ", "reading": None, "start": 0, "end": 2, "isPunct": False},
+        {"surface": "entrench", "lemma": "entrench", "pos": "VERB", "reading": None, "start": 27, "end": 35, "isPunct": False},
+    ]
+    sent["clauseChunks"] = [
+        {
+            "text": "As domestic wage pressures entrench services inflation,",
+            "roleZh": "背景/原因从句",
+            "glossZh": "随着国内薪资压力令服务业通胀固化",
+        },
+        {
+            "text": "the Bank of Japan faces mounting pressure to normalize policy rates.",
+            "roleZh": "主句",
+            "glossZh": "日本央行面临越来越大的利率正常化压力",
+        },
+    ]
+    sent["literalGlossZh"] = "随着国内薪资压力固化服务业通胀，日本央行面对不断上升的压力去正常化政策利率。"
+    sent["discourseNoteZh"] = "用 As 引导因果背景，强调薪资通胀先于政策转向。"
+    sent["contextualNotes"] = [
+        {
+            "id": "note_entrench_p1_s1",
+            "surface": "entrench",
+            "lemma": "entrench",
+            "isPhrase": False,
+            "spanStart": 27,
+            "spanEnd": 35,
+            "pos": "v",
+            "ipaOrReading": "/ɪnˈtrentʃ/",
+            "contextMeaningZh": "使（服务业通胀）根深蒂固、难以逆转",
+            "baseMeaningContrastZh": "基础义为“挖壕沟构筑阵地”，此处引申为价格粘性固化",
+            "nuanceBridgeZh": "比 sustain 更强调结构性锁定与政策纠偏难度",
+            "grammarRoleZh": "从句谓语动词",
+            "collocation": "entrench services inflation",
+            "occurrencePids": ["p1"],
+            "isHighlightTarget": True,
+            "isEphemeral": False,
+        }
+    ]
+    tgt = sent["targets"][0]
+    tgt["baseMeaningZh"] = "挖壕沟；确立"
+    tgt["contextMeaningZh"] = "使服务业通胀根深蒂固"
+    tgt["nuanceBridgeZh"] = "从军事筑壕引申为通胀粘性难以逆转"
+    tgt["pos"] = "v"
+    tgt["ipaOrReading"] = "/ɪnˈtrentʃ/"
+    tgt["collocation"] = "entrench services inflation"
+    return bundle
 
 
 def get_sample_trilingual_articles() -> list[dict[str, Any]]:

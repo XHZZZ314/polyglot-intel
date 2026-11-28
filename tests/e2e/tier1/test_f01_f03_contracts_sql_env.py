@@ -18,6 +18,7 @@ from harness.fixtures import (
     REQUIRED_TABLES,
     VALID_DOMAINS,
     VALID_LANGS,
+    get_canonical_study_bundle_v1_1,
 )
 from harness.target_adapter import (
     get_config_adapter,
@@ -135,6 +136,33 @@ def test_f01_tier1_all_supported_languages_and_domains(
             bundle["lang"] = lang
             bundle["domain"] = domain
             assert validate_study_bundle(bundle) == [], f"Failed for ({lang}, {domain})"
+
+
+@pytest.mark.tier1
+@pytest.mark.feature("F01")
+def test_f01_tier1_v31_study_bundle_v1_1_parity() -> None:
+    schema = load_study_bundle_schema()
+    version_prop = schema.get("properties", {}).get("bundleVersion", {})
+    allowed_versions = set(version_prop.get("enum", []))
+    assert {"1.0", "1.1"}.issubset(allowed_versions)
+
+    bundle_v1_1 = get_canonical_study_bundle_v1_1()
+    assert bundle_v1_1["bundleVersion"] == "1.1"
+    errors = validate_study_bundle(bundle_v1_1)
+    assert errors == [], f"StudyBundle v1.1 failed validation: {errors}"
+
+    assert bundle_v1_1["titleZh"]
+    assert bundle_v1_1["fullTranslationZh"]
+    assert bundle_v1_1["articleOverview"]["summaryZh"]
+    assert len(bundle_v1_1["articleOverview"]["glossary"]) >= 1
+    assert "entrench" in bundle_v1_1["articleLexicon"]
+    para = bundle_v1_1["paragraphs"][0]
+    assert para["zhTranslation"]
+    sent = para["sentences"][0]
+    assert len(sent["contextualNotes"]) >= 1
+    assert sent["contextualNotes"][0]["contextMeaningZh"]
+    tgt = sent["targets"][0]
+    assert tgt["baseMeaningZh"] and tgt["contextMeaningZh"] and tgt["nuanceBridgeZh"]
 
 
 # ---------------------------------------------------------------------------

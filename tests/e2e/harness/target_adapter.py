@@ -11,8 +11,10 @@ import importlib
 import inspect
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1460,11 +1462,17 @@ def _make_spec_double_db_bridge(double: Any) -> Any:
             saved = self._double.upsert_article(row.model_dump(mode="json"))
             return schemas_mod.StudyArticleRow(**saved)
 
-        def get_article(self, article_id: str, user_id: str) -> Any:
+        def get_article(
+            self, article_id: str, user_id: str, *, include_deleted: bool = False
+        ) -> Any:
+            del include_deleted
             res = self._double.get_article(article_id, user_id)
             return schemas_mod.StudyArticleRow(**res) if res is not None else None
 
-        def find_article_by_url(self, user_id: str, original_url: str) -> Any:
+        def find_article_by_url(
+            self, user_id: str, original_url: str, *, include_deleted: bool = False
+        ) -> Any:
+            del include_deleted
             for r in self._double.list_articles(user_id, limit=500):
                 if r.get("original_url") == original_url:
                     return schemas_mod.StudyArticleRow(**r)
@@ -1478,8 +1486,10 @@ def _make_spec_double_db_bridge(double: Any) -> Any:
             funnel_stages: Any = None,
             read_status: str | None = None,
             cluster_id: str | None = None,
+            include_deleted: bool = False,
             limit: int = 50,
         ) -> list[Any]:
+            del include_deleted
             rows = self._double.list_articles(
                 user_id, funnel_stage=funnel_stage, limit=max(limit, 500)
             )
@@ -1612,11 +1622,17 @@ def _make_spec_double_db_bridge(double: Any) -> Any:
                 raise KeyError(flag_id)
             return schemas_mod.CommuteFlagRow(**res)
 
-        def get_dossier(self, dossier_id: str, user_id: str) -> Any:
+        def get_dossier(
+            self, dossier_id: str, user_id: str, *, include_deleted: bool = False
+        ) -> Any:
+            del include_deleted
             res = self._double.get_dossier(dossier_id, user_id)
             return schemas_mod.DossierRow(**res) if res is not None else None
 
-        def get_dossier_by_slug(self, user_id: str, slug: str) -> Any:
+        def get_dossier_by_slug(
+            self, user_id: str, slug: str, *, include_deleted: bool = False
+        ) -> Any:
+            del include_deleted
             for r in self._double.list_dossiers(user_id):
                 if r.get("slug") == slug:
                     return schemas_mod.DossierRow(**r)
@@ -1627,8 +1643,13 @@ def _make_spec_double_db_bridge(double: Any) -> Any:
             return schemas_mod.DossierRow(**saved)
 
         def list_dossiers(
-            self, user_id: str, *, domain: str | None = None
+            self,
+            user_id: str,
+            *,
+            domain: str | None = None,
+            include_deleted: bool = False,
         ) -> list[Any]:
+            del include_deleted
             rows = self._double.list_dossiers(user_id)
             return [
                 schemas_mod.DossierRow(**r)
@@ -2523,10 +2544,115 @@ def get_api_client(
             app = server_mod.create_app(settings=cfg)
         else:
             app = server_mod.create_app() if hasattr(server_mod, "create_app") else server_mod.app
-        return testclient_mod.TestClient(app)
+        client = testclient_mod.TestClient(app)
+        client.__enter__()
+
+        def _close_client() -> None:
+            try:
+                client.__exit__(None, None, None)
+            except Exception:
+                pass
+
+        if state is not None and hasattr(state, "register_closer"):
+            state.register_closer(_close_client)
+        else:
+            atexit.register(_close_client)
+        return client
 
     active_state = state or SpecDoubleState()
     return SpecDoubleClient(active_state, default_user_id=user_id)
+
+
+def trigger_pipeline_and_wait(
+    client: Any,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    expected_status: int = 202,
+    timeout_sec: float = 15.0,
+) -> tuple[Any, dict[str, Any]]:
+    """Invoke an async v3.1 pipeline endpoint (202 Accepted) and poll GET /api/jobs/{job_id} until succeeded."""
+    req_body = dict(payload or {})
+    resp = client.post(path, json=req_body)
+    assert resp.status_code == expected_status, (
+        f"Expected HTTP {expected_status} from {path}, got {resp.status_code}: {resp.text}"
+    )
+    accepted = resp.json()
+    if resp.status_code == 200:
+        return resp, accepted
+
+    for required_key in ("job_id", "job_key", "job_type", "status", "owner_run_id"):
+        assert required_key in accepted, f"Missing {required_key!r} in 202 response from {path}: {accepted}"
+
+    job_id = accepted["job_id"]
+    params: dict[str, Any] = {}
+    if req_body.get("user_id"):
+        params["user_id"] = req_body["user_id"]
+
+    deadline = time.monotonic() + timeout_sec
+    last_job: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        job_resp = client.get(f"/api/jobs/{job_id}", params=params)
+        assert job_resp.status_code == 200, (
+            f"GET /api/jobs/{job_id} returned {job_resp.status_code}: {job_resp.text}"
+        )
+        last_job = job_resp.json()
+        status = last_job.get("status")
+        if status == "succeeded":
+            result_json = last_job.get("result_json")
+            assert isinstance(result_json, dict), f"Job {job_id} succeeded without dict result_json: {last_job}"
+            return resp, result_json
+        if status == "failed":
+            raise AssertionError(
+                f"Async pipeline job {job_id} ({path}) failed: {last_job.get('last_error') or last_job}"
+            )
+        time.sleep(0.05)
+
+    raise AssertionError(f"Timed out waiting for async pipeline job {job_id} ({path}): {last_job}")
+
+
+def resolve_client_node_modules(target_ts: Path) -> tuple[Path, list[str]]:
+    """Resolve apps/client/node_modules (including main-repo fallback for git worktrees) for TS probes."""
+    candidates: list[Path] = []
+    if len(target_ts.parents) > 2:
+        candidates.append(target_ts.parents[2] / "node_modules")
+    candidates.append(repo_root() / "apps" / "client" / "node_modules")
+
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(repo_root()),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            common_git = Path(proc.stdout.strip())
+            if not common_git.is_absolute():
+                common_git = (repo_root() / common_git).resolve()
+            main_root = common_git.parent
+            candidates.append(main_root / "apps" / "client" / "node_modules")
+    except OSError:
+        pass
+
+    node_paths: list[str] = []
+    esbuild_dir: Path | None = None
+    seen: set[str] = set()
+    for nm in candidates:
+        key = str(nm)
+        if key in seen:
+            continue
+        seen.add(key)
+        if nm.is_dir():
+            node_paths.append(key)
+            if esbuild_dir is None and (nm / "esbuild").is_dir():
+                esbuild_dir = nm / "esbuild"
+
+    assert esbuild_dir is not None and esbuild_dir.is_dir(), (
+        f"esbuild package directory not found in candidates: {[str(c) for c in candidates]}"
+    )
+    return esbuild_dir, node_paths
 
 
 __all__ = [
@@ -2558,6 +2684,8 @@ __all__ = [
     "load_study_bundle_schema",
     "parse_env_file",
     "repo_root",
+    "resolve_client_node_modules",
     "resolve_subsystem",
+    "trigger_pipeline_and_wait",
     "validate_study_bundle",
 ]

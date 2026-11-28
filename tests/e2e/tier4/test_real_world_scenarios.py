@@ -21,6 +21,7 @@ from harness.fixtures import (
     DEFAULT_USER_ID,
     DEPRECATED_GEMINI_MODELS,
     REQUIRED_TABLES,
+    count_digest_words,
     get_canonical_study_bundle,
     get_sample_trilingual_articles,
 )
@@ -45,7 +46,9 @@ from harness.target_adapter import (
     inspect_sql_ddl,
     parse_env_file,
     repo_root,
+    resolve_client_node_modules,
     resolve_subsystem,
+    trigger_pipeline_and_wait,
     validate_study_bundle,
 )
 
@@ -59,14 +62,7 @@ def _run_ts_probe(
     node_bin = shutil.which("node")
     assert node_bin is not None, "node executable is required to run TypeScript E2E probes"
 
-    repo_client_dir = Path(__file__).resolve().parents[3] / "apps" / "client"
-    target_esbuild = (
-        target_ts.parents[2] / "node_modules" / "esbuild"
-        if len(target_ts.parents) > 2
-        else Path("__nonexistent__")
-    )
-    esbuild_dir = target_esbuild if target_esbuild.is_dir() else (repo_client_dir / "node_modules" / "esbuild")
-    assert esbuild_dir.is_dir(), f"esbuild package directory not found: {esbuild_dir}"
+    esbuild_dir, node_paths = resolve_client_node_modules(target_ts)
 
     target_contracts = (
         target_ts.parents[4] / "packages" / "contracts" / "types.ts"
@@ -76,15 +72,6 @@ def _run_ts_probe(
     fallback_contracts = Path(__file__).resolve().parents[3] / "packages" / "contracts" / "types.ts"
     contracts_ts = target_contracts if target_contracts.is_file() else fallback_contracts
     assert contracts_ts.is_file(), f"contracts types.ts not found: {contracts_ts}"
-
-    node_paths = [
-        str(p)
-        for p in (
-            target_ts.parents[2] / "node_modules" if len(target_ts.parents) > 2 else Path("__nonexistent__"),
-            repo_client_dir / "node_modules",
-        )
-        if p.is_dir()
-    ]
 
     probe_dir = tmp_path / f"ts_probe_{uuid.uuid4().hex[:8]}"
     probe_dir.mkdir(parents=True, exist_ok=True)
@@ -261,8 +248,7 @@ def test_tier4_s01_en_finance_yield_curve_full_l0_to_vault_loop(
     uid = str(uuid.uuid4())
     client = get_api_client(user_id=uid, state=isolated_state)
 
-    ingest = client.post("/api/pipelines/run-ingest", json={"user_id": uid, "max_l2": 2})
-    assert ingest.status_code == 200, ingest.text
+    trigger_pipeline_and_wait(client, "/api/pipelines/run-ingest", {"user_id": uid, "max_l2": 2})
     articles = client.get("/api/articles", params={"user_id": uid, "funnel_stage": "L2_BUNDLE"}).json()["articles"]
     en_art = next((a for a in articles if a["lang"] == "en"), articles[0])
 
@@ -288,7 +274,8 @@ def test_tier4_s01_en_finance_yield_curve_full_l0_to_vault_loop(
         {},
     )
     assert annotated["target_count"] >= 1
-    assert annotated["paragraphs"][0]["sentences"][0]["xray"]["subjectRanges"]
+    # v3.1 intentionally removed mechanical X-Ray spans in offline non-LLM mode; schema lists remain present.
+    assert isinstance(annotated["paragraphs"][0]["sentences"][0]["xray"]["subjectRanges"], list)
 
     first_pid = bundle["paragraphs"][0]["pid"]
 
@@ -361,8 +348,7 @@ export default async function main() {
     flag = flag_res.json()["flag"]
     memo_key = flag["voice_memo_r2_key"]
 
-    prewarm = client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": uid})
-    assert prewarm.status_code == 200, prewarm.text
+    trigger_pipeline_and_wait(client, "/api/pipelines/run-flag-prewarmer", {"user_id": uid})
     assert client.get(f"/api/media/{memo_key}", params={"user_id": uid}).status_code == 404
 
     inbox = client.get("/api/commute/inbox", params={"user_id": uid, "inbox_status": "prewarmed"}).json()["flags"]
@@ -472,8 +458,7 @@ def test_tier4_s02_ja_finance_boj_rate_hike_relay_false_friend_and_kana_unlock(
     uid = str(uuid.uuid4())
     client = get_api_client(user_id=uid, state=isolated_state)
 
-    ingest = client.post("/api/pipelines/run-ingest", json={"user_id": uid, "max_l2": 3})
-    assert ingest.status_code == 200, ingest.text
+    trigger_pipeline_and_wait(client, "/api/pipelines/run-ingest", {"user_id": uid, "max_l2": 3})
     all_articles = client.get("/api/articles", params={"user_id": uid}).json()["articles"]
     langs = {a["lang"] for a in all_articles}
     assert {"en", "ja", "de"}.issubset(langs)
@@ -594,8 +579,7 @@ def test_tier4_s03_de_finance_zinswende_billion_false_friend_satzklammer_phonics
     uid = str(uuid.uuid4())
     client = get_api_client(user_id=uid, state=isolated_state)
 
-    ingest = client.post("/api/pipelines/run-ingest", json={"user_id": uid, "max_l2": 3})
-    assert ingest.status_code == 200, ingest.text
+    trigger_pipeline_and_wait(client, "/api/pipelines/run-ingest", {"user_id": uid, "max_l2": 3})
     all_articles = client.get("/api/articles", params={"user_id": uid}).json()["articles"]
     l2_articles = [a for a in all_articles if a["funnel_stage"] == "L2_BUNDLE"]
     assert l2_articles
@@ -800,7 +784,7 @@ def test_tier4_s05_en_geopolitics_bookmarklet_track_b_steelman_and_dossier(
         },
     )
     assert flag_res.status_code == 200
-    assert client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": uid}).status_code == 200
+    trigger_pipeline_and_wait(client, "/api/pipelines/run-flag-prewarmer", {"user_id": uid})
 
     tb = client.post(
         "/api/workbench/track-b",
@@ -1061,8 +1045,7 @@ export default async function main() {
     memo_key = g1.json()["flag"]["voice_memo_r2_key"]
     assert client.get(f"/api/media/{memo_key}", params={"user_id": uid}).status_code == 200
 
-    pw = client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": uid})
-    assert pw.status_code == 200
+    trigger_pipeline_and_wait(client, "/api/pipelines/run-flag-prewarmer", {"user_id": uid})
     assert client.get(f"/api/media/{memo_key}", params={"user_id": uid}).status_code == 404
 
     inbox = client.get("/api/commute/inbox", params={"user_id": uid, "inbox_status": "prewarmed"}).json()["flags"]
@@ -1136,7 +1119,7 @@ def test_tier4_s07_morning_digest_controlled_vocab_radio_and_fsrs_settlement(
             for s in p["sentences"]
             if s.get("rawText")
         ).strip()
-    assert 220 <= len(digest_script) <= 280
+    assert 180 <= count_digest_words(digest_script, "en") <= 250
     assert digest_res["bundle"]["renderMode"] == "PULSE_CARD"
     assert digest_res["article"]["funnel_stage"] == "MORNING_DIGEST"
 
@@ -1160,9 +1143,9 @@ def test_tier4_s07_morning_digest_controlled_vocab_radio_and_fsrs_settlement(
     assert seed.status_code == 200
     before = {u["lemma"]: u["fsrs_stability"] for u in seed.json()["updated_items"]}
 
-    digest_http = client.post("/api/pipelines/run-morning-digest", json={"user_id": uid})
-    assert digest_http.status_code == 200, digest_http.text
-    payload = digest_http.json()
+    _, payload = trigger_pipeline_and_wait(
+        client, "/api/pipelines/run-morning-digest", {"user_id": uid}
+    )
     art = payload.get("article") or {}
     assert art.get("funnel_stage") == "MORNING_DIGEST" or payload.get("target_lemmas") is not None
     audio_key = art.get("r2_audio_key") or payload.get("audio_r2_key")
@@ -1369,9 +1352,9 @@ export default async function main() {
     )
 
     client = get_api_client(user_id=uid, state=isolated_state)
-    met_res = client.post("/api/pipelines/metabolize", json={"user_id": uid})
-    assert met_res.status_code == 200, met_res.text
-    met_body = met_res.json()
+    _, met_body = trigger_pipeline_and_wait(
+        client, "/api/pipelines/metabolize", {"user_id": uid}
+    )
     assert exp_api_id in met_body["archived_ids"]
     assert exp_api_audio in met_body["purged_audio_keys"]
     assert rows[1]["id"] not in met_body["archived_ids"]
@@ -1435,10 +1418,12 @@ def test_tier4_s09_cross_lingual_concept_promotion_l1_to_l3_folding_and_transfer
         {},
         folded_concepts,
     )
+    # v3.1 intentionally removed paragraph auto-folding; concept depth feeds heatmap & transfer leverage.
     assert before["paragraphs"][0]["isFoldedL1Concept"] is False
-    assert after_en["paragraphs"][0]["isFoldedL1Concept"] is True
-    assert after_en["paragraphs"][0]["foldedSummaryZh"]
-    assert after_ja["paragraphs"][0]["isFoldedL1Concept"] is True
+    assert after_en["paragraphs"][0]["isFoldedL1Concept"] is False
+    assert after_en["paragraphs"][0]["foldedSummaryZh"] is None
+    assert after_ja["paragraphs"][0]["isFoldedL1Concept"] is False
+    assert after_ja["paragraphs"][0]["foldedSummaryZh"] is None
     b = copy.deepcopy(sample_study_bundle)
     b["paragraphs"] = after_en["paragraphs"]
     assert validate_study_bundle(b) == []
@@ -1521,6 +1506,10 @@ def test_tier4_s10_bloomberg_four_dashboards_compounding_audit(
 ) -> None:
     uid = str(uuid.uuid4())
     client = get_api_client(user_id=uid, state=isolated_state)
+    prose = (
+        "Sovereign disinflation, convexity hedging, deleveraging dynamics, "
+        "and cross-border rehypothecation reshape global duration spreads."
+    )
     art = _seed_article_via_api(
         client,
         uid,
@@ -1528,7 +1517,7 @@ def test_tier4_s10_bloomberg_four_dashboards_compounding_audit(
         lang="en",
         domain="finance",
         title="Bloomberg Audit Baseline Article",
-        content_text="Baseline sovereign spread dynamics.",
+        content_text=prose,
     )
 
     seed = client.post(
@@ -1565,8 +1554,10 @@ def test_tier4_s10_bloomberg_four_dashboards_compounding_audit(
         }
         for idx, (lang, lemma) in enumerate(
             [
-                ("en", "term premium"),
-                ("en", "convexity hedging"),
+                ("en", "disinflation"),
+                ("en", "convexity"),
+                ("en", "deleveraging"),
+                ("en", "rehypothecation"),
                 ("ja", "利上げ"),
                 ("ja", "長期金利"),
                 ("de", "Zinswende"),
@@ -1594,6 +1585,29 @@ def test_tier4_s10_bloomberg_four_dashboards_compounding_audit(
     )
     upd = client.post("/api/fsrs/events", json={"user_id": uid, "events": master_events})
     assert upd.status_code == 200, upd.text
+
+    # Ingest a follow-up article after mastery and record a silent reading session (v3.1 honest metrics)
+    art_after = _seed_article_via_api(
+        client,
+        uid,
+        url="https://www.bis.org/publ/bloomberg-audit-s10-followup.htm",
+        lang="en",
+        domain="finance",
+        title="Bloomberg Audit Follow-Up Article",
+        content_text=prose,
+    )
+    tel = client.post(
+        "/api/telemetry/reading-session",
+        json={
+            "user_id": uid,
+            "article_id": art_after["id"],
+            "lang": "en",
+            "words_read": 250,
+            "active_reading_sec": 60.0,
+            "audio_playing": False,
+        },
+    )
+    assert tel.status_code == 200, tel.text
 
     pur = client.post(
         "/api/dossiers/purify",

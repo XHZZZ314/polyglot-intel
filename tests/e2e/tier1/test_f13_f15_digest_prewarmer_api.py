@@ -10,9 +10,11 @@ from typing import Any
 
 import pytest
 
+from harness.fixtures import count_digest_words
 from harness.target_adapter import (
     get_digest_adapter,
     get_prewarmer_adapter,
+    trigger_pipeline_and_wait,
     validate_study_bundle,
 )
 
@@ -132,9 +134,13 @@ def test_f13_tier1_digest_length_220_to_280_chars_with_targets_embedded(
     digest = get_digest_adapter(supabase=isolated_state.supabase, r2=isolated_state.r2)
     res = digest.generate_morning_digest(default_user_id, now_iso=now_iso)
     spoken = _extract_digest_spoken_text(digest, res)
-    assert 220 <= len(spoken) <= 280
+    assert 180 <= count_digest_words(spoken, "en") <= 250
     for lem in short_due:
         assert lem in spoken
+    # v3.1 honest zhTranslation: never emit fake 【晨间受控复习】 placeholder prefixes.
+    for para in res["bundle"]["paragraphs"]:
+        for sent in para["sentences"]:
+            assert "【晨间受控复习】" not in (sent.get("zhTranslation") or "")
 
 
 @pytest.mark.tier1
@@ -167,9 +173,9 @@ def test_f13_tier1_dual_speaker_radio_opus_uploaded_to_r2(
 def test_f13_tier1_persists_morning_digest_article_and_valid_pulse_bundle(
     api_client: Any, default_user_id: str
 ) -> None:
-    resp = api_client.post("/api/pipelines/run-morning-digest", json={"user_id": default_user_id})
-    assert resp.status_code == 200
-    body = resp.json()
+    _, body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-morning-digest", {"user_id": default_user_id}
+    )
     art = body["article"]
     bundle = body["bundle"]
 
@@ -275,10 +281,11 @@ def test_f14_tier1_prewarms_pending_flag_with_blue_and_gold_cards(
     assert flagged.status_code == 200
     flag_id = flagged.json()["flag"]["id"]
 
-    pw = api_client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": default_user_id})
-    assert pw.status_code == 200
-    assert pw.json()["processed_count"] == 1
-    assert flag_id in pw.json()["flag_ids"]
+    _, pw_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-flag-prewarmer", {"user_id": default_user_id}
+    )
+    assert pw_body["processed_count"] == 1
+    assert flag_id in pw_body["flag_ids"]
 
     inbox = api_client.get(
         "/api/commute/inbox", params={"user_id": default_user_id, "inbox_status": "prewarmed"}
@@ -328,9 +335,10 @@ def test_f14_tier1_transcribes_10s_voice_memo_and_deletes_r2_opus(
     assert before_media.status_code == 200
     assert before_media.content == memo_opus
 
-    pw = api_client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": default_user_id})
-    assert pw.status_code == 200
-    assert pw.json()["processed_count"] == 1
+    _, pw_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-flag-prewarmer", {"user_id": default_user_id}
+    )
+    assert pw_body["processed_count"] == 1
 
     inbox = api_client.get(
         "/api/commute/inbox", params={"user_id": default_user_id, "inbox_status": "prewarmed"}
@@ -375,9 +383,10 @@ def test_f14_tier1_flag_creation_pins_parent_article_against_metabolism(
     assert target["is_pinned"] is True
     assert target["expires_at"] is None
 
-    met = api_client.post("/api/pipelines/metabolize", json={"user_id": default_user_id})
-    assert met.status_code == 200
-    assert aid not in met.json()["archived_ids"]
+    _, met_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/metabolize", {"user_id": default_user_id}
+    )
+    assert aid not in met_body["archived_ids"]
 
 
 @pytest.mark.tier1
@@ -554,29 +563,26 @@ def test_f15_tier1_ingest_url_bookmarklet_and_pdf_endpoints(
 def test_f15_tier1_pipeline_triggers_ingest_digest_prewarmer_metabolize(
     api_client: Any, default_user_id: str
 ) -> None:
-    r_ing = api_client.post(
-        "/api/pipelines/run-ingest", json={"user_id": default_user_id, "max_l2": 2}
+    _, ib = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-ingest", {"user_id": default_user_id, "max_l2": 2}
     )
-    assert r_ing.status_code == 200
-    ib = r_ing.json()
     assert ib["l2_count"] == 2
     assert len(ib["article_ids"]) >= 2
 
-    r_dig = api_client.post(
-        "/api/pipelines/run-morning-digest", json={"user_id": default_user_id}
+    _, dig_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-morning-digest", {"user_id": default_user_id}
     )
-    assert r_dig.status_code == 200
-    assert r_dig.json()["article"]["funnel_stage"] == "MORNING_DIGEST"
+    assert dig_body["article"]["funnel_stage"] == "MORNING_DIGEST"
 
-    r_pw = api_client.post(
-        "/api/pipelines/run-flag-prewarmer", json={"user_id": default_user_id}
+    _, pw_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-flag-prewarmer", {"user_id": default_user_id}
     )
-    assert r_pw.status_code == 200
-    assert "processed_count" in r_pw.json() and "flag_ids" in r_pw.json()
+    assert "processed_count" in pw_body and "flag_ids" in pw_body
 
-    r_met = api_client.post("/api/pipelines/metabolize", json={"user_id": default_user_id})
-    assert r_met.status_code == 200
-    assert set(r_met.json().keys()) >= {"archived_ids", "purged_audio_keys"}
+    _, met_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/metabolize", {"user_id": default_user_id}
+    )
+    assert set(met_body.keys()) >= {"archived_ids", "purged_audio_keys"}
 
 
 @pytest.mark.tier1
@@ -764,3 +770,69 @@ def test_f15_tier1_dashboard_metrics_and_media_serving(
     media = api_client.get(f"/api/media/{audio_key}", params={"user_id": default_user_id})
     assert media.status_code == 200
     assert media.content.startswith(b"OggS")
+
+
+@pytest.mark.tier1
+@pytest.mark.feature("F15")
+def test_f15_tier1_v31_lookup_word_endpoint_and_tenant_isolation(
+    api_client: Any, default_user_id: str, alt_user_id: str
+) -> None:
+    bm = api_client.post(
+        "/api/ingest/bookmarklet",
+        json={
+            "user_id": default_user_id,
+            "url": "https://www.bis.org/v31-lookup-word.htm",
+            "title": "Wage Pressures & Policy Rates",
+            "content_text": "Domestic wage pressures entrench services inflation across urban regions.",
+            "domain": "finance",
+            "lang": "en",
+        },
+    )
+    assert bm.status_code == 200
+    bm_body = bm.json()
+    aid = bm_body["article"]["id"]
+    bundle = bm_body["bundle"]
+    targets = [
+        t
+        for p in bundle["paragraphs"]
+        for s in p["sentences"]
+        for t in s["targets"]
+    ]
+    assert targets, "Expected at least one annotated target in ingested bundle"
+    first_lemma = targets[0]["lemma"]
+
+    res = api_client.post(
+        f"/api/articles/{aid}/lookup-word",
+        json={
+            "user_id": default_user_id,
+            "surface": first_lemma,
+            "lemma": first_lemma,
+            "sentenceText": "Domestic wage pressures entrench services inflation across urban regions.",
+        },
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["surface"] == first_lemma
+    assert body["lemma"]
+    assert isinstance(body["contextMeaningZh"], str) and body["contextMeaningZh"].strip()
+    assert isinstance(body["baseMeanings"], list)
+    assert body["source"] == "bundle"
+
+    fallback = api_client.post(
+        f"/api/articles/{aid}/lookup-word",
+        json={"user_id": default_user_id, "surface": "unannotatedterm"},
+    )
+    assert fallback.status_code == 200, fallback.text
+    assert fallback.json()["source"] in {"dict", "llm"}
+
+    bad = api_client.post(
+        f"/api/articles/{aid}/lookup-word",
+        json={"user_id": default_user_id, "surface": "   "},
+    )
+    assert bad.status_code == 422
+
+    cross_user = api_client.post(
+        f"/api/articles/{aid}/lookup-word",
+        json={"user_id": alt_user_id, "surface": "entrench"},
+    )
+    assert cross_user.status_code == 404
