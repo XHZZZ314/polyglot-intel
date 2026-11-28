@@ -6,21 +6,58 @@ Never exceeds Supabase Free 1 GB quota thanks to synchronized 72h purge in `meta
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import quote
 
 import httpx
+from pydantic import BaseModel
 
 from config import DEFAULT_USER_ID, WorkerSettings, get_settings
 from db.supabase_client import DatabaseStore
+from providers._genai_helpers import _needs_socks_workaround, resolve_http_proxy_url
 from providers.storage_r2 import R2StorageBackend, build_bundle_json_key
 
 logger = logging.getLogger(__name__)
 
 SYNC_BUCKET = "polyglot-sync"
 SYNC_SCHEME_PREFIX = "sync://"
+
+MobileUploadCallback = Callable[
+    [str, dict[str, Any], bytes],
+    Awaitable[bool | dict[str, Any] | None],
+]
+
+
+def _make_socks_safe_async_client(timeout: float = 30.0) -> httpx.AsyncClient:
+    kwargs: dict[str, Any] = {"timeout": timeout}
+    if _needs_socks_workaround():
+        kwargs["proxy"] = resolve_http_proxy_url()
+        kwargs["trust_env"] = False
+    return httpx.AsyncClient(**kwargs)
+
+
+def _serialize_bundle_payload(
+    bundle: dict[str, Any] | bytes | BaseModel,
+) -> tuple[dict[str, Any] | None, bytes]:
+    if isinstance(bundle, bytes):
+        parsed: dict[str, Any] | None = None
+        try:
+            loaded = json.loads(bundle.decode("utf-8"))
+            if isinstance(loaded, dict):
+                parsed = loaded
+        except Exception:
+            parsed = None
+        return parsed, bundle
+    if isinstance(bundle, BaseModel):
+        bundle_dict = bundle.model_dump(mode="json", by_alias=True)
+    else:
+        bundle_dict = dict(bundle)
+    raw_bytes = json.dumps(bundle_dict, ensure_ascii=False).encode("utf-8")
+    return bundle_dict, raw_bytes
 
 
 def validate_sync_path(object_path: str, *, expected_user_id: str | None = None) -> str:
@@ -58,6 +95,7 @@ class StorageSyncMirror:
             else (self._settings.resolved_local_data_dir / SYNC_BUCKET)
         )
         self._local_root.mkdir(parents=True, exist_ok=True)
+        self.last_consumed_mobile_uploads: list[dict[str, Any]] = []
 
     @property
     def is_live_enabled(self) -> bool:
@@ -102,7 +140,7 @@ class StorageSyncMirror:
             encoded = "/".join(quote(seg, safe="") for seg in valid.split("/"))
             url = f"{self._settings.supabase_url.rstrip('/')}/storage/v1/object/{SYNC_BUCKET}/{encoded}"
             owns = self._http_client is None
-            client = self._http_client or httpx.AsyncClient(timeout=30.0)
+            client = self._http_client or _make_socks_safe_async_client(timeout=30.0)
             try:
                 resp = await client.post(
                     url, content=data, headers=self._headers(content_type)
@@ -122,7 +160,7 @@ class StorageSyncMirror:
             encoded = "/".join(quote(seg, safe="") for seg in valid.split("/"))
             url = f"{self._settings.supabase_url.rstrip('/')}/storage/v1/object/{SYNC_BUCKET}/{encoded}"
             owns = self._http_client is None
-            client = self._http_client or httpx.AsyncClient(timeout=30.0)
+            client = self._http_client or _make_socks_safe_async_client(timeout=30.0)
             try:
                 resp = await client.get(url, headers=self._headers())
                 if resp.status_code == 200:
@@ -151,7 +189,7 @@ class StorageSyncMirror:
             assert self._settings.supabase_url
             url = f"{self._settings.supabase_url.rstrip('/')}/storage/v1/object/{SYNC_BUCKET}"
             owns = self._http_client is None
-            client = self._http_client or httpx.AsyncClient(timeout=30.0)
+            client = self._http_client or _make_socks_safe_async_client(timeout=30.0)
             try:
                 await client.request(
                     "DELETE",
@@ -172,7 +210,7 @@ class StorageSyncMirror:
             assert self._settings.supabase_url
             url = f"{self._settings.supabase_url.rstrip('/')}/storage/v1/object/list/{SYNC_BUCKET}"
             owns = self._http_client is None
-            client = self._http_client or httpx.AsyncClient(timeout=20.0)
+            client = self._http_client or _make_socks_safe_async_client(timeout=20.0)
             try:
                 resp = await client.post(
                     url,
@@ -183,9 +221,24 @@ class StorageSyncMirror:
                     items = resp.json() or []
                     out: list[str] = []
                     for item in items:
+                        if not isinstance(item, dict):
+                            continue
                         name = str(item.get("name") or "").strip()
-                        if name and not name.endswith("/"):
-                            out.append(f"{clean}/{name}")
+                        if (
+                            not name
+                            or name.endswith("/")
+                            or name in (".", "..", ".emptyFolderPlaceholder")
+                        ):
+                            continue
+                        # Supabase Storage virtual folder entries have id=None and/or metadata=None
+                        if "id" in item and item.get("id") is None:
+                            continue
+                        if "metadata" in item and item.get("metadata") is None:
+                            continue
+                        # Defensive fallback if a minimal payload omits both id & metadata
+                        if "id" not in item and "metadata" not in item and "." not in name:
+                            continue
+                        out.append(f"{clean}/{name}")
                     return sorted(out)
             except Exception as exc:
                 logger.warning("polyglot-sync list failed for %s: %s", clean, exc)
@@ -252,6 +305,76 @@ class StorageSyncMirror:
                 )
         return uploaded
 
+    async def mirror_bundle_only(
+        self,
+        article_id: str,
+        bundle_dict: dict[str, Any] | bytes | BaseModel,
+        *,
+        user_id: str = DEFAULT_USER_ID,
+    ) -> str:
+        """Mirror only `bundle.json` into `polyglot-sync/users/{uid}/active/{article_id}/bundle.json`."""
+        _, bundle_bytes = _serialize_bundle_payload(bundle_dict)
+        return await self.put_bytes(
+            f"users/{user_id}/active/{article_id}/bundle.json",
+            bundle_bytes,
+            content_type="application/json",
+        )
+
+    async def write_bundle_and_mirror(
+        self,
+        *,
+        r2: R2StorageBackend,
+        article_id: str,
+        bundle: dict[str, Any] | bytes | BaseModel,
+        user_id: str = DEFAULT_USER_ID,
+        r2_bundle_key: str | None = None,
+        narration_opus_bytes: bytes | None = None,
+        primer_opus_bytes: bytes | None = None,
+        webp_assets: dict[str, bytes] | None = None,
+        db: DatabaseStore | None = None,
+        date_str: str | None = None,
+    ) -> tuple[str, list[str]]:
+        """Persist StudyBundle to R2 first and mirror to `polyglot-sync` in lockstep."""
+        bundle_dict, bundle_bytes = _serialize_bundle_payload(bundle)
+        target_r2_key = r2_bundle_key or build_bundle_json_key(
+            user_id, article_id, date_str=date_str
+        )
+        # Strict write order: R2 cold/permanent vault FIRST
+        if bundle_dict is not None:
+            r2.put_json(target_r2_key, bundle_dict)
+        else:
+            r2.put_bytes(target_r2_key, bundle_bytes, content_type="application/json")
+
+        # Then mirror into `polyglot-sync` active cache
+        if narration_opus_bytes or primer_opus_bytes or webp_assets:
+            mirrored = await self.mirror_article_active_cache(
+                user_id=user_id,
+                article_id=article_id,
+                bundle_json_bytes=bundle_bytes,
+                narration_opus_bytes=narration_opus_bytes,
+                primer_opus_bytes=primer_opus_bytes,
+                webp_assets=webp_assets,
+            )
+        else:
+            mirrored = [
+                await self.mirror_bundle_only(
+                    article_id, bundle_bytes, user_id=user_id
+                )
+            ]
+
+        if db is not None:
+            art = db.get_article(article_id, user_id)
+            if art is not None:
+                db.update_article(
+                    article_id,
+                    user_id,
+                    {
+                        "r2_bundle_key": target_r2_key,
+                        "bundle_updated_at": datetime.now(timezone.utc),
+                    },
+                )
+        return target_r2_key, mirrored
+
     async def purge_article_active_cache(
         self, user_id: str, article_id: str
     ) -> list[str]:
@@ -282,11 +405,22 @@ class StorageSyncMirror:
         r2: R2StorageBackend,
         *,
         user_id: str = DEFAULT_USER_ID,
-    ) -> list[str]:
-        """Promote mobile-staged bundles (`mobile_uploads/bundles/{article_id}.json`) to R2 + active cache."""
+        on_mobile_upload: MobileUploadCallback | None = None,
+        return_payloads: bool = False,
+    ) -> list[str] | list[dict[str, Any]]:
+        """Consume mobile-staged bundles (`mobile_uploads/bundles/{article_id}.json`).
+
+        When `on_mobile_upload(article_id, payload_dict, raw_bytes)` is supplied, Phase B
+        can trigger real PC L2 deep computation instead of blind-copying mobile drafts.
+        If the callback returns:
+        - `False`: keep the staged object for later retry.
+        - `dict`: write the returned upgraded bundle via `write_bundle_and_mirror()` and delete staging.
+        - `True` or `None`: assume the callback persisted R2/mirror/DB itself and delete staging.
+        """
         prefix = f"users/{user_id}/mobile_uploads/bundles"
         keys = await self.list_prefix(prefix)
         promoted_ids: list[str] = []
+        consumed_records: list[dict[str, Any]] = []
         for obj_key in keys:
             if not obj_key.endswith(".json"):
                 continue
@@ -295,21 +429,56 @@ class StorageSyncMirror:
                 continue
             article_id = Path(obj_key).stem
             try:
-                r2_key = build_bundle_json_key(user_id, article_id)
-                r2.put_bytes(r2_key, raw, content_type="application/json")
-                await self.put_bytes(
-                    f"users/{user_id}/active/{article_id}/bundle.json",
-                    raw,
-                    content_type="application/json",
-                )
-                art = db.get_article(article_id, user_id)
-                if art is not None:
-                    db.update_article(article_id, user_id, {"r2_bundle_key": r2_key})
+                parsed_payload = json.loads(raw.decode("utf-8"))
+                if not isinstance(parsed_payload, dict):
+                    logger.warning(
+                        "Skipping non-object mobile bundle payload at %s", obj_key
+                    )
+                    continue
+            except Exception as exc:
+                logger.warning("Invalid JSON in mobile bundle %s: %s", obj_key, exc)
+                continue
+
+            try:
+                if on_mobile_upload is not None:
+                    cb_result = await on_mobile_upload(article_id, parsed_payload, raw)
+                    if cb_result is False:
+                        continue
+                    if isinstance(cb_result, dict):
+                        await self.write_bundle_and_mirror(
+                            r2=r2,
+                            user_id=user_id,
+                            article_id=article_id,
+                            bundle=cb_result,
+                            db=db,
+                        )
+                        final_payload = cb_result
+                    else:
+                        final_payload = parsed_payload
+                else:
+                    await self.write_bundle_and_mirror(
+                        r2=r2,
+                        user_id=user_id,
+                        article_id=article_id,
+                        bundle=parsed_payload,
+                        db=db,
+                    )
+                    final_payload = parsed_payload
+
                 await self.delete_paths([obj_key])
                 promoted_ids.append(article_id)
+                consumed_records.append(
+                    {
+                        "article_id": article_id,
+                        "staging_key": obj_key,
+                        "payload": final_payload,
+                    }
+                )
             except Exception as exc:
                 logger.warning("Failed promoting mobile bundle %s: %s", obj_key, exc)
-        return promoted_ids
+
+        self.last_consumed_mobile_uploads = consumed_records
+        return consumed_records if return_payloads else promoted_ids
 
     async def mirror_vault_markdown(
         self, user_id: str, slug: str, markdown: str
@@ -325,9 +494,42 @@ class StorageSyncMirror:
         )
 
 
+async def write_bundle_and_mirror(
+    r2: R2StorageBackend,
+    *,
+    article_id: str,
+    bundle: dict[str, Any] | bytes | BaseModel,
+    user_id: str = DEFAULT_USER_ID,
+    sync_mirror: StorageSyncMirror | None = None,
+    settings: WorkerSettings | None = None,
+    r2_bundle_key: str | None = None,
+    narration_opus_bytes: bytes | None = None,
+    primer_opus_bytes: bytes | None = None,
+    webp_assets: dict[str, bytes] | None = None,
+    db: DatabaseStore | None = None,
+    date_str: str | None = None,
+) -> tuple[str, list[str]]:
+    """Module-level convenience helper guaranteeing R2 -> `polyglot-sync` bundle consistency."""
+    mirror = sync_mirror or StorageSyncMirror(settings=settings)
+    return await mirror.write_bundle_and_mirror(
+        r2=r2,
+        user_id=user_id,
+        article_id=article_id,
+        bundle=bundle,
+        r2_bundle_key=r2_bundle_key,
+        narration_opus_bytes=narration_opus_bytes,
+        primer_opus_bytes=primer_opus_bytes,
+        webp_assets=webp_assets,
+        db=db,
+        date_str=date_str,
+    )
+
+
 __all__ = [
+    "MobileUploadCallback",
     "SYNC_BUCKET",
     "SYNC_SCHEME_PREFIX",
     "StorageSyncMirror",
     "validate_sync_path",
+    "write_bundle_and_mirror",
 ]

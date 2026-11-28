@@ -29,11 +29,14 @@ from pipelines.ingest_funnel import (
 )
 from pipelines.morning_digest import (
     DIGEST_MAX_CHARS,
+    DIGEST_MAX_WORDS,
     DIGEST_MIN_CHARS,
+    DIGEST_MIN_WORDS,
     _DialogueTurnDraft,
     _DigestTargetDraft,
     _MorningDigestDraft,
     _normalize_brief_length,
+    count_digest_words,
     run_morning_digest,
 )
 from pipelines.pdf_cleaner import (
@@ -838,7 +841,10 @@ async def test_f13_morning_digest_controlled_vocab_length_and_dual_speaker_opus(
         brief_text = " ".join(
             s.rawText for p in res.bundle.paragraphs for s in p.sentences
         )
-        assert DIGEST_MIN_CHARS <= len(brief_text) <= DIGEST_MAX_CHARS
+        assert DIGEST_MIN_WORDS <= count_digest_words(brief_text, "en") <= DIGEST_MAX_WORDS
+        for p in res.bundle.paragraphs:
+            for s in p.sentences:
+                assert "【晨间受控复习】" not in s.zhTranslation
 
         embedded_targets = [
             t
@@ -874,7 +880,10 @@ async def test_f13_morning_digest_cold_start_empty_db(tmp_path: Path) -> None:
         brief_text = " ".join(
             s.rawText for p in res.bundle.paragraphs for s in p.sentences
         )
-        assert DIGEST_MIN_CHARS <= len(brief_text) <= DIGEST_MAX_CHARS
+        assert DIGEST_MIN_WORDS <= count_digest_words(brief_text, "en") <= DIGEST_MAX_WORDS
+        for p in res.bundle.paragraphs:
+            for s in p.sentences:
+                assert "【晨间受控复习】" not in s.zhTranslation
     finally:
         db.close()
 
@@ -1048,20 +1057,23 @@ def test_f12_compress_tall_high_entropy_rgba_image_under_120kb() -> None:
     assert out[:4] == b"RIFF" and out[8:12] == b"WEBP"
 
 
-def test_f13_normalize_brief_length_strict_220_to_280_on_adversarial_inputs() -> None:
+def test_f13_normalize_brief_length_strict_180_to_250_words_on_adversarial_inputs() -> None:
     adversarial_inputs = [
         ("A" * 48 + ". ") + ("B" * 160 + " " + "C" * 80 + "."),
         ("A" * 48 + ". ") + ("B" * 155 + ",,,,, " + "C" * 80 + "."),
-        "word " * 42 + "x" * 90,
+        "word " * 320 + "ending.",
         "," * 290,
         "Short sentence.",
         "",
         "Z" * 350,
     ]
+    assert DIGEST_MIN_CHARS == DIGEST_MIN_WORDS == 180
+    assert DIGEST_MAX_CHARS == DIGEST_MAX_WORDS == 250
     for raw in adversarial_inputs:
-        normalized = _normalize_brief_length(raw, anchor_words=["market", "policy"])
-        assert DIGEST_MIN_CHARS <= len(normalized) <= DIGEST_MAX_CHARS, (
-            f"Length {len(normalized)} out of bounds for input {raw[:40]!r}: {normalized!r}"
+        normalized = _normalize_brief_length(raw, anchor_words=["market", "policy"], lang="en")
+        wc = count_digest_words(normalized, "en")
+        assert DIGEST_MIN_WORDS <= wc <= DIGEST_MAX_WORDS, (
+            f"Word count {wc} out of bounds for input {raw[:40]!r}: {normalized!r}"
         )
 
 
@@ -1177,7 +1189,8 @@ async def test_f13_morning_digest_whitespace_title_thesis_chain_and_turns(
         assert res.bundle.title == "Morning Commute Digest"
         assert res.bundle.executivePulse.coreThesis == "Morning Commute Digest"
         assert res.bundle.executivePulse.causalChain == ["Morning Commute Digest"]
-        assert DIGEST_MIN_CHARS <= len(res.bundle.paragraphs[0].sentences[0].rawText) <= DIGEST_MAX_CHARS
+        full_brief = " ".join(s.rawText for s in res.bundle.paragraphs[0].sentences)
+        assert DIGEST_MIN_WORDS <= count_digest_words(full_brief, "en") <= DIGEST_MAX_WORDS
         assert all(
             t.lemma.strip() and t.inlineGloss.strip()
             for s in res.bundle.paragraphs[0].sentences

@@ -9,12 +9,20 @@ from typing import Any, TypeVar
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from providers._genai_helpers import ProviderConfigError, ProviderError, StructuredOutputError
+from providers._genai_helpers import (
+    ProviderConfigError,
+    ProviderError,
+    StructuredOutputError,
+    _needs_socks_workaround,
+    resolve_http_proxy_url,
+)
 from providers.antigravity_provider import parse_and_validate_json
 from providers.llm_base import LLMProvider
 from providers.secret_store import TrustedEndpointStore
 
 TModel = TypeVar("TModel", bound=BaseModel)
+
+DEFAULT_STRUCTURED_MAX_TOKENS = 8192
 
 
 class OpenAICompatProvider(LLMProvider):
@@ -30,6 +38,7 @@ class OpenAICompatProvider(LLMProvider):
         supports_vision: bool = True,
         supports_json_object: bool = True,
         timeout_sec: float = 60.0,
+        structured_max_tokens: int = DEFAULT_STRUCTURED_MAX_TOKENS,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         cleaned_url = (base_url or "").strip().rstrip("/")
@@ -46,6 +55,7 @@ class OpenAICompatProvider(LLMProvider):
         self.supports_vision = supports_vision
         self.supports_json_object = supports_json_object
         self.timeout_sec = max(5.0, float(timeout_sec))
+        self.structured_max_tokens = max(256, int(structured_max_tokens))
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
 
@@ -70,10 +80,14 @@ class OpenAICompatProvider(LLMProvider):
         if self._external_client is not None:
             return self._external_client
         if self._owned_client is None or self._owned_client.is_closed:
-            self._owned_client = httpx.AsyncClient(
-                timeout=self.timeout_sec,
-                follow_redirects=False,
-            )
+            client_kwargs: dict[str, Any] = {
+                "timeout": self.timeout_sec,
+                "follow_redirects": False,
+            }
+            if _needs_socks_workaround():
+                client_kwargs["proxy"] = resolve_http_proxy_url()
+                client_kwargs["trust_env"] = False
+            self._owned_client = httpx.AsyncClient(**client_kwargs)
         return self._owned_client
 
     async def aclose(self) -> None:
@@ -163,6 +177,8 @@ class OpenAICompatProvider(LLMProvider):
         *,
         system_instruction: str | None = None,
         max_retries: int = 2,
+        max_tokens: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> TModel:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must not be empty.")
@@ -176,6 +192,15 @@ class OpenAICompatProvider(LLMProvider):
         current_prompt = base_prompt
         last_exc: Exception | None = None
         attempts = max(1, int(max_retries))
+        resolved_max_tokens = (
+            max(1, int(max_tokens))
+            if max_tokens is not None
+            else (
+                max(1, int(max_output_tokens))
+                if max_output_tokens is not None
+                else self.structured_max_tokens
+            )
+        )
 
         for attempt in range(1, attempts + 1):
             payload: dict[str, Any] = {
@@ -185,6 +210,7 @@ class OpenAICompatProvider(LLMProvider):
                     {"role": "user", "content": current_prompt},
                 ],
                 "temperature": 0.1,
+                "max_tokens": resolved_max_tokens,
             }
             if self.supports_json_object:
                 payload["response_format"] = {"type": "json_object"}

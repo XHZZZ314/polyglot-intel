@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -17,9 +18,12 @@ from providers._genai_helpers import (
     build_genai_client,
     resolve_gemini_api_key,
 )
+from providers.antigravity_provider import parse_and_validate_json
 from providers.llm_base import LLMProvider
 
 TModel = TypeVar("TModel", bound=BaseModel)
+
+DEFAULT_STRUCTURED_MAX_OUTPUT_TOKENS = 8192
 
 
 class GeminiAPIProvider(LLMProvider):
@@ -33,6 +37,7 @@ class GeminiAPIProvider(LLMProvider):
         api_key: str | None = None,
         api_version: str = "v1beta",
         max_retries: int = 2,
+        structured_max_output_tokens: int = DEFAULT_STRUCTURED_MAX_OUTPUT_TOKENS,
         client: Any | None = None,
     ) -> None:
         self._settings = settings or get_settings()
@@ -52,6 +57,7 @@ class GeminiAPIProvider(LLMProvider):
         self._explicit_api_key = api_key
         self.api_version = api_version
         self.max_retries = max(1, max_retries)
+        self.structured_max_output_tokens = max(256, int(structured_max_output_tokens))
         self._client = client
         self._pooled_client: Any | None = None
 
@@ -135,30 +141,56 @@ class GeminiAPIProvider(LLMProvider):
         *,
         system_instruction: str | None = None,
         max_retries: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> TModel:
-        del max_retries
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must not be empty.")
-        kwargs: dict[str, Any] = {
-            "model": self.model,
-            "input": prompt,
-            "response_format": {
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": schema_model.model_json_schema(),
-            },
-        }
-        if system_instruction:
-            kwargs["system_instruction"] = system_instruction
+        attempts = max(
+            1, int(max_retries) if max_retries is not None else self.max_retries
+        )
+        resolved_max_tokens = (
+            max(1, int(max_output_tokens))
+            if max_output_tokens is not None
+            else self.structured_max_output_tokens
+        )
+        schema = schema_model.model_json_schema()
+        current_prompt = prompt
+        last_exc: Exception | None = None
 
-        interaction = await self._create_interaction(**kwargs)
-        output_text = getattr(interaction, "output_text", None) or ""
-        try:
-            return schema_model.model_validate_json(output_text)
-        except ValidationError as exc:
-            raise StructuredOutputError(
-                f"GeminiAPIProvider response failed {schema_model.__name__} validation: {exc}"
-            ) from exc
+        for attempt in range(1, attempts + 1):
+            kwargs: dict[str, Any] = {
+                "model": self.model,
+                "input": current_prompt,
+                "response_format": {
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": schema,
+                },
+                "generation_config": {
+                    "max_output_tokens": resolved_max_tokens,
+                },
+            }
+            if system_instruction:
+                kwargs["system_instruction"] = system_instruction
+
+            interaction = await self._create_interaction(**kwargs)
+            output_text = getattr(interaction, "output_text", None) or ""
+            try:
+                return parse_and_validate_json(output_text, schema_model)
+            except (ValidationError, ValueError, json.JSONDecodeError) as exc:
+                last_exc = exc
+                if attempt >= attempts:
+                    break
+                current_prompt = (
+                    f"{prompt}\n\n"
+                    f"Previous JSON output failed {schema_model.__name__} validation ({exc}). "
+                    "Fix all errors and return ONLY a single valid JSON object matching the schema."
+                )
+
+        raise StructuredOutputError(
+            f"GeminiAPIProvider response failed {schema_model.__name__} validation "
+            f"after {attempts} attempt(s): {last_exc}"
+        ) from last_exc
 
     async def describe_figure(
         self,

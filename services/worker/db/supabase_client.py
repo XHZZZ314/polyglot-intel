@@ -42,8 +42,48 @@ except ImportError:  # pragma: no cover - optional in stripped environments
     ClientOptions = None  # type: ignore[assignment]
     create_supabase_sdk_client = None  # type: ignore[assignment]
 
+try:
+    from providers._genai_helpers import (
+        _needs_socks_workaround,
+        resolve_http_proxy_url,
+    )
+except Exception:  # pragma: no cover - defensive fallback
+    def _needs_socks_workaround() -> bool:
+        return False
+
+    def resolve_http_proxy_url() -> str | None:
+        return None
+
 
 _UTC_FMT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+_LEXICAL_CONTEXT_TEXT_COLS: tuple[str, ...] = (
+    "context_sentence",
+    "context_translation_zh",
+    "context_meaning_zh",
+    "base_meaning_zh",
+    "nuance_bridge_zh",
+    "source_article_id",
+    "audio_r2_key",
+)
+_LEXICAL_CONTEXT_REAL_COLS: tuple[str, ...] = (
+    "audio_clip_start_sec",
+    "audio_clip_end_sec",
+)
+_LEXICAL_CONTEXT_COLS: tuple[str, ...] = (
+    *_LEXICAL_CONTEXT_TEXT_COLS,
+    *_LEXICAL_CONTEXT_REAL_COLS,
+)
+
+
+def _get_optional_row_attr(row: Any, name: str) -> Any:
+    val = getattr(row, name, None)
+    if val is not None:
+        return val
+    extra = getattr(row, "model_extra", None)
+    if isinstance(extra, dict):
+        return extra.get(name)
+    return None
 
 
 def normalize_utc_dt(value: datetime | str | None) -> datetime | None:
@@ -289,17 +329,25 @@ class DatabaseStore(ABC):
 
     # --- 7. dossiers ---
     @abstractmethod
-    def get_dossier(self, dossier_id: str, user_id: str) -> DossierRow | None: ...
+    def get_dossier(
+        self, dossier_id: str, user_id: str, *, include_deleted: bool = False
+    ) -> DossierRow | None: ...
 
     @abstractmethod
-    def get_dossier_by_slug(self, user_id: str, slug: str) -> DossierRow | None: ...
+    def get_dossier_by_slug(
+        self, user_id: str, slug: str, *, include_deleted: bool = False
+    ) -> DossierRow | None: ...
 
     @abstractmethod
     def upsert_dossier(self, row: DossierRow) -> DossierRow: ...
 
     @abstractmethod
     def list_dossiers(
-        self, user_id: str, *, domain: str | None = None
+        self,
+        user_id: str,
+        *,
+        domain: str | None = None,
+        include_deleted: bool = False,
     ) -> list[DossierRow]: ...
 
     # --- 8. thesis_cards ---
@@ -307,11 +355,17 @@ class DatabaseStore(ABC):
     def upsert_thesis_card(self, row: ThesisCardRow) -> ThesisCardRow: ...
 
     @abstractmethod
-    def get_thesis_card(self, card_id: str, user_id: str) -> ThesisCardRow | None: ...
+    def get_thesis_card(
+        self, card_id: str, user_id: str, *, include_deleted: bool = False
+    ) -> ThesisCardRow | None: ...
 
     @abstractmethod
     def list_thesis_cards(
-        self, user_id: str, *, dossier_id: str | None = None
+        self,
+        user_id: str,
+        *,
+        dossier_id: str | None = None,
+        include_deleted: bool = False,
     ) -> list[ThesisCardRow]: ...
 
     @abstractmethod
@@ -573,6 +627,15 @@ CREATE TABLE IF NOT EXISTS lexical_ledger (
     error_category_tag TEXT,
     leech_rehab_count INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT,
+    context_sentence TEXT,
+    context_translation_zh TEXT,
+    context_meaning_zh TEXT,
+    base_meaning_zh TEXT,
+    nuance_bridge_zh TEXT,
+    source_article_id TEXT,
+    audio_r2_key TEXT,
+    audio_clip_start_sec REAL,
+    audio_clip_end_sec REAL,
     UNIQUE (user_id, lang, lemma)
 );
 
@@ -772,6 +835,15 @@ class OfflineSupabaseStore(DatabaseStore):
                 ("error_category_tag", "TEXT"),
                 ("leech_rehab_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("updated_at", "TEXT"),
+                ("context_sentence", "TEXT"),
+                ("context_translation_zh", "TEXT"),
+                ("context_meaning_zh", "TEXT"),
+                ("base_meaning_zh", "TEXT"),
+                ("nuance_bridge_zh", "TEXT"),
+                ("source_article_id", "TEXT"),
+                ("audio_r2_key", "TEXT"),
+                ("audio_clip_start_sec", "REAL"),
+                ("audio_clip_end_sec", "REAL"),
             ],
             "commute_flags": [
                 ("claimed_by", "TEXT"),
@@ -908,33 +980,41 @@ class OfflineSupabaseStore(DatabaseStore):
     @staticmethod
     def _row_to_lexical(row: sqlite3.Row) -> LexicalLedgerRow:
         keys = set(row.keys())
-        return LexicalLedgerRow(
-            id=row["id"],
-            user_id=row["user_id"],
-            lang=row["lang"],
-            lemma=row["lemma"],
-            surface_forms=_json_loads(row["surface_forms"], []),
-            pos_or_kind=row["pos_or_kind"],
-            zh_core_gloss=row["zh_core_gloss"],
-            spoken_counterpart=row["spoken_counterpart"],
-            false_friend_note=row["false_friend_note"],
-            scaffold_tier=int(row["scaffold_tier"]),
-            fsrs_state=int(row["fsrs_state"]),
-            fsrs_stability=float(row["fsrs_stability"]),
-            fsrs_difficulty=float(row["fsrs_difficulty"]),
-            reps=int(row["reps"]),
-            lapses=int(row["lapses"]),
-            last_review_at=row["last_review_at"],
-            next_review_at=row["next_review_at"],
-            fsrs_card_raw=_json_loads(row["fsrs_card_raw"], {}),
-            explicit_reps=int(row["explicit_reps"]) if "explicit_reps" in keys and row["explicit_reps"] is not None else 0,
-            implicit_reps=int(row["implicit_reps"]) if "implicit_reps" in keys and row["implicit_reps"] is not None else 0,
-            triage_origin=str(row["triage_origin"]) if "triage_origin" in keys and row["triage_origin"] else "standard",
-            bridge_source_lang=row["bridge_source_lang"] if "bridge_source_lang" in keys else None,
-            error_category_tag=row["error_category_tag"] if "error_category_tag" in keys else None,
-            leech_rehab_count=int(row["leech_rehab_count"]) if "leech_rehab_count" in keys and row["leech_rehab_count"] is not None else 0,
-            updated_at=row["updated_at"] if "updated_at" in keys else None,
-        )
+        data: dict[str, Any] = {
+            "id": row["id"],
+            "user_id": row["user_id"],
+            "lang": row["lang"],
+            "lemma": row["lemma"],
+            "surface_forms": _json_loads(row["surface_forms"], []),
+            "pos_or_kind": row["pos_or_kind"],
+            "zh_core_gloss": row["zh_core_gloss"],
+            "spoken_counterpart": row["spoken_counterpart"],
+            "false_friend_note": row["false_friend_note"],
+            "scaffold_tier": int(row["scaffold_tier"]),
+            "fsrs_state": int(row["fsrs_state"]),
+            "fsrs_stability": float(row["fsrs_stability"]),
+            "fsrs_difficulty": float(row["fsrs_difficulty"]),
+            "reps": int(row["reps"]),
+            "lapses": int(row["lapses"]),
+            "last_review_at": row["last_review_at"],
+            "next_review_at": row["next_review_at"],
+            "fsrs_card_raw": _json_loads(row["fsrs_card_raw"], {}),
+            "explicit_reps": int(row["explicit_reps"]) if "explicit_reps" in keys and row["explicit_reps"] is not None else 0,
+            "implicit_reps": int(row["implicit_reps"]) if "implicit_reps" in keys and row["implicit_reps"] is not None else 0,
+            "triage_origin": str(row["triage_origin"]) if "triage_origin" in keys and row["triage_origin"] else "standard",
+            "bridge_source_lang": row["bridge_source_lang"] if "bridge_source_lang" in keys else None,
+            "error_category_tag": row["error_category_tag"] if "error_category_tag" in keys else None,
+            "leech_rehab_count": int(row["leech_rehab_count"]) if "leech_rehab_count" in keys and row["leech_rehab_count"] is not None else 0,
+            "updated_at": row["updated_at"] if "updated_at" in keys else None,
+        }
+        declared_fields = getattr(LexicalLedgerRow, "model_fields", {})
+        for col in _LEXICAL_CONTEXT_TEXT_COLS:
+            if col in declared_fields and col in keys:
+                data[col] = row[col]
+        for col in _LEXICAL_CONTEXT_REAL_COLS:
+            if col in declared_fields and col in keys:
+                data[col] = float(row[col]) if row[col] is not None else None
+        return LexicalLedgerRow(**data)
 
     @staticmethod
     def _row_to_concept(row: sqlite3.Row) -> ConceptLedgerRow:
@@ -1390,6 +1470,11 @@ class OfflineSupabaseStore(DatabaseStore):
             _utc_now()
         )
         updated_at = normalize_utc_iso(row.updated_at) or normalize_utc_iso(_utc_now())
+        ctx_text_vals = tuple(_get_optional_row_attr(row, col) for col in _LEXICAL_CONTEXT_TEXT_COLS)
+        ctx_real_vals = tuple(
+            float(val) if val is not None else None
+            for val in (_get_optional_row_attr(row, col) for col in _LEXICAL_CONTEXT_REAL_COLS)
+        )
         with self._lock:
             self._assert_row_ownership("lexical_ledger", row.id, row.user_id)
             self._conn.execute(
@@ -1400,8 +1485,14 @@ class OfflineSupabaseStore(DatabaseStore):
                     scaffold_tier, fsrs_state, fsrs_stability, fsrs_difficulty,
                     reps, lapses, last_review_at, next_review_at, fsrs_card_raw,
                     explicit_reps, implicit_reps, triage_origin, bridge_source_lang,
-                    error_category_tag, leech_rehab_count, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_category_tag, leech_rehab_count, updated_at,
+                    context_sentence, context_translation_zh, context_meaning_zh,
+                    base_meaning_zh, nuance_bridge_zh, source_article_id,
+                    audio_r2_key, audio_clip_start_sec, audio_clip_end_sec
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
                 ON CONFLICT(user_id, lang, lemma) DO UPDATE SET
                     surface_forms = excluded.surface_forms,
                     pos_or_kind = excluded.pos_or_kind,
@@ -1423,7 +1514,16 @@ class OfflineSupabaseStore(DatabaseStore):
                     bridge_source_lang = excluded.bridge_source_lang,
                     error_category_tag = excluded.error_category_tag,
                     leech_rehab_count = excluded.leech_rehab_count,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    context_sentence = COALESCE(excluded.context_sentence, lexical_ledger.context_sentence),
+                    context_translation_zh = COALESCE(excluded.context_translation_zh, lexical_ledger.context_translation_zh),
+                    context_meaning_zh = COALESCE(excluded.context_meaning_zh, lexical_ledger.context_meaning_zh),
+                    base_meaning_zh = COALESCE(excluded.base_meaning_zh, lexical_ledger.base_meaning_zh),
+                    nuance_bridge_zh = COALESCE(excluded.nuance_bridge_zh, lexical_ledger.nuance_bridge_zh),
+                    source_article_id = COALESCE(excluded.source_article_id, lexical_ledger.source_article_id),
+                    audio_r2_key = COALESCE(excluded.audio_r2_key, lexical_ledger.audio_r2_key),
+                    audio_clip_start_sec = COALESCE(excluded.audio_clip_start_sec, lexical_ledger.audio_clip_start_sec),
+                    audio_clip_end_sec = COALESCE(excluded.audio_clip_end_sec, lexical_ledger.audio_clip_end_sec)
                 """,
                 (
                     row.id,
@@ -1451,6 +1551,8 @@ class OfflineSupabaseStore(DatabaseStore):
                     row.error_category_tag,
                     row.leech_rehab_count,
                     updated_at,
+                    *ctx_text_vals,
+                    *ctx_real_vals,
                 ),
             )
             saved = self.get_lexical_entry(row.user_id, row.lang, row.lemma)
@@ -1595,8 +1697,9 @@ class OfflineSupabaseStore(DatabaseStore):
                     id, user_id, article_id, paragraph_id, sentence_id,
                     selected_text, audio_sec, track_hint, voice_memo_r2_key,
                     voice_memo_transcript, prewarmed_blue_card,
-                    prewarmed_gold_card, inbox_status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    prewarmed_gold_card, inbox_status, created_at,
+                    claimed_by, claim_expires_at, attempt_count, last_error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     target_row.id,
@@ -1617,6 +1720,10 @@ class OfflineSupabaseStore(DatabaseStore):
                     else None,
                     target_row.inbox_status,
                     created_at,
+                    target_row.claimed_by,
+                    normalize_utc_iso(target_row.claim_expires_at),
+                    int(target_row.attempt_count or 0),
+                    target_row.last_error,
                 ),
             )
             if event_id:
@@ -1684,7 +1791,11 @@ class OfflineSupabaseStore(DatabaseStore):
                     voice_memo_transcript = ?,
                     prewarmed_blue_card = ?,
                     prewarmed_gold_card = ?,
-                    inbox_status = ?
+                    inbox_status = ?,
+                    claimed_by = ?,
+                    claim_expires_at = ?,
+                    attempt_count = ?,
+                    last_error = ?
                 WHERE id = ? AND user_id = ?
                 """,
                 (
@@ -1702,6 +1813,10 @@ class OfflineSupabaseStore(DatabaseStore):
                     if updated.prewarmed_gold_card is not None
                     else None,
                     updated.inbox_status,
+                    updated.claimed_by,
+                    normalize_utc_iso(updated.claim_expires_at),
+                    int(updated.attempt_count or 0),
+                    updated.last_error,
                     flag_id,
                     user_id,
                 ),
@@ -1714,36 +1829,45 @@ class OfflineSupabaseStore(DatabaseStore):
             return saved
 
     # --- 7. dossiers ---
-    def get_dossier(self, dossier_id: str, user_id: str) -> DossierRow | None:
+    def get_dossier(
+        self, dossier_id: str, user_id: str, *, include_deleted: bool = False
+    ) -> DossierRow | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM dossiers WHERE id = ? AND user_id = ?",
-                (dossier_id, user_id),
-            ).fetchone()
+            sql = "SELECT * FROM dossiers WHERE id = ? AND user_id = ?"
+            if not include_deleted:
+                sql += " AND deleted_at IS NULL"
+            row = self._conn.execute(sql, (dossier_id, user_id)).fetchone()
             return self._row_to_dossier(row) if row else None
 
-    def get_dossier_by_slug(self, user_id: str, slug: str) -> DossierRow | None:
+    def get_dossier_by_slug(
+        self, user_id: str, slug: str, *, include_deleted: bool = False
+    ) -> DossierRow | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM dossiers WHERE user_id = ? AND slug = ?",
-                (user_id, slug),
-            ).fetchone()
+            sql = "SELECT * FROM dossiers WHERE user_id = ? AND slug = ?"
+            if not include_deleted:
+                sql += " AND deleted_at IS NULL"
+            row = self._conn.execute(sql, (user_id, slug)).fetchone()
             return self._row_to_dossier(row) if row else None
 
     def upsert_dossier(self, row: DossierRow) -> DossierRow:
         updated_at = normalize_utc_iso(row.updated_at) or normalize_utc_iso(_utc_now())
+        user_edited_at = normalize_utc_iso(row.user_edited_at)
+        deleted_at = normalize_utc_iso(row.deleted_at)
         with self._lock:
             self._assert_row_ownership("dossiers", row.id, row.user_id)
             self._conn.execute(
                 """
                 INSERT INTO dossiers (
-                    id, user_id, slug, title, domain, evolving_synthesis, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    id, user_id, slug, title, domain, evolving_synthesis,
+                    updated_at, user_edited_at, deleted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id, slug) DO UPDATE SET
                     title = excluded.title,
                     domain = excluded.domain,
                     evolving_synthesis = excluded.evolving_synthesis,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    user_edited_at = COALESCE(excluded.user_edited_at, dossiers.user_edited_at),
+                    deleted_at = excluded.deleted_at
                 """,
                 (
                     row.id,
@@ -1753,9 +1877,13 @@ class OfflineSupabaseStore(DatabaseStore):
                     row.domain,
                     row.evolving_synthesis,
                     updated_at,
+                    user_edited_at,
+                    deleted_at,
                 ),
             )
-            saved = self.get_dossier_by_slug(row.user_id, row.slug)
+            saved = self.get_dossier_by_slug(
+                row.user_id, row.slug, include_deleted=True
+            )
             if saved is None:
                 raise RuntimeError(
                     f"Failed to reload dossier {row.slug} for user {row.user_id}"
@@ -1763,10 +1891,16 @@ class OfflineSupabaseStore(DatabaseStore):
             return saved
 
     def list_dossiers(
-        self, user_id: str, *, domain: str | None = None
+        self,
+        user_id: str,
+        *,
+        domain: str | None = None,
+        include_deleted: bool = False,
     ) -> list[DossierRow]:
         clauses = ["user_id = ?"]
         params: list[Any] = [user_id]
+        if not include_deleted:
+            clauses.append("deleted_at IS NULL")
         if domain is not None:
             clauses.append("domain = ?")
             params.append(domain)
@@ -1779,6 +1913,9 @@ class OfflineSupabaseStore(DatabaseStore):
     def upsert_thesis_card(self, row: ThesisCardRow) -> ThesisCardRow:
         now = _utc_now()
         created_at = normalize_utc_iso(row.created_at) or normalize_utc_iso(now)
+        updated_at = normalize_utc_iso(row.updated_at) or normalize_utc_iso(now)
+        user_edited_at = normalize_utc_iso(row.user_edited_at)
+        deleted_at = normalize_utc_iso(row.deleted_at)
         next_review_at = normalize_utc_iso(row.next_review_at) or normalize_utc_iso(
             now + timedelta(days=3)
         )
@@ -1791,8 +1928,9 @@ class OfflineSupabaseStore(DatabaseStore):
                     id, user_id, dossier_id, source_article_id, paragraph_anchor,
                     core_claim, causal_dominoes, counter_steelman,
                     key_foreign_expressions, fsrs_stability, next_review_at,
-                    fsrs_card_raw, exported_md_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    fsrs_card_raw, exported_md_at, created_at,
+                    updated_at, user_edited_at, deleted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     dossier_id = excluded.dossier_id,
                     source_article_id = excluded.source_article_id,
@@ -1804,7 +1942,10 @@ class OfflineSupabaseStore(DatabaseStore):
                     fsrs_stability = excluded.fsrs_stability,
                     next_review_at = excluded.next_review_at,
                     fsrs_card_raw = excluded.fsrs_card_raw,
-                    exported_md_at = excluded.exported_md_at
+                    exported_md_at = excluded.exported_md_at,
+                    updated_at = excluded.updated_at,
+                    user_edited_at = COALESCE(excluded.user_edited_at, thesis_cards.user_edited_at),
+                    deleted_at = excluded.deleted_at
                 WHERE thesis_cards.user_id = excluded.user_id
                 """,
                 (
@@ -1822,28 +1963,39 @@ class OfflineSupabaseStore(DatabaseStore):
                     _json_dumps(row.fsrs_card_raw),
                     exported_md_at,
                     created_at,
+                    updated_at,
+                    user_edited_at,
+                    deleted_at,
                 ),
             )
-            saved = self.get_thesis_card(row.id, row.user_id)
+            saved = self.get_thesis_card(row.id, row.user_id, include_deleted=True)
             if saved is None:
                 raise RuntimeError(
                     f"Failed to reload thesis_card {row.id} for user {row.user_id}"
                 )
             return saved
 
-    def get_thesis_card(self, card_id: str, user_id: str) -> ThesisCardRow | None:
+    def get_thesis_card(
+        self, card_id: str, user_id: str, *, include_deleted: bool = False
+    ) -> ThesisCardRow | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM thesis_cards WHERE id = ? AND user_id = ?",
-                (card_id, user_id),
-            ).fetchone()
+            sql = "SELECT * FROM thesis_cards WHERE id = ? AND user_id = ?"
+            if not include_deleted:
+                sql += " AND deleted_at IS NULL"
+            row = self._conn.execute(sql, (card_id, user_id)).fetchone()
             return self._row_to_thesis(row) if row else None
 
     def list_thesis_cards(
-        self, user_id: str, *, dossier_id: str | None = None
+        self,
+        user_id: str,
+        *,
+        dossier_id: str | None = None,
+        include_deleted: bool = False,
     ) -> list[ThesisCardRow]:
         clauses = ["user_id = ?"]
         params: list[Any] = [user_id]
+        if not include_deleted:
+            clauses.append("deleted_at IS NULL")
         if dossier_id is not None:
             clauses.append("dossier_id = ?")
             params.append(dossier_id)
@@ -2461,7 +2613,7 @@ class OfflineSupabaseStore(DatabaseStore):
                 """
                 SELECT * FROM daily_metrics_snapshots
                 WHERE user_id = ?
-                ORDER BY snapshot_date ASC
+                ORDER BY snapshot_date DESC
                 LIMIT ?
                 """,
                 (user_id, max(1, int(limit))),
@@ -2479,7 +2631,7 @@ class OfflineSupabaseStore(DatabaseStore):
                     ai_stats_json=_json_loads(r["ai_stats_json"], {}),
                     created_at=r["created_at"],
                 )
-                for r in rows
+                for r in reversed(rows)
             ]
 
 
@@ -2511,7 +2663,11 @@ class LiveSupabaseStore(DatabaseStore):
                 raise RuntimeError("supabase package is not installed in current Python env.")
             if ClientOptions is not None:
                 if httpx is not None:
-                    self._httpx_client = httpx.Client(http2=False, timeout=30.0)
+                    httpx_kwargs: dict[str, Any] = {"http2": False, "timeout": 30.0}
+                    if _needs_socks_workaround():
+                        httpx_kwargs["proxy"] = resolve_http_proxy_url()
+                        httpx_kwargs["trust_env"] = False
+                    self._httpx_client = httpx.Client(**httpx_kwargs)
                     opts = ClientOptions(
                         postgrest_client_timeout=30,
                         httpx_client=self._httpx_client,
@@ -2804,7 +2960,21 @@ class LiveSupabaseStore(DatabaseStore):
         return LexicalLedgerRow.model_validate(data[0]) if data else None
 
     def upsert_lexical_entry(self, row: LexicalLedgerRow) -> LexicalLedgerRow:
-        payload = self._dump_row(row, exclude_none_timestamps=("next_review_at",))
+        payload = self._dump_row(
+            row,
+            exclude_none_timestamps=(
+                "next_review_at",
+                "updated_at",
+                *_LEXICAL_CONTEXT_COLS,
+            ),
+        )
+        for col in _LEXICAL_CONTEXT_COLS:
+            if col not in payload:
+                val = _get_optional_row_attr(row, col)
+                if val is not None:
+                    payload[col] = (
+                        float(val) if col in _LEXICAL_CONTEXT_REAL_COLS else val
+                    )
         resp = (
             self._client.table("lexical_ledger")
             .upsert(payload, on_conflict="user_id,lang,lemma")
@@ -2969,9 +3139,13 @@ class LiveSupabaseStore(DatabaseStore):
     def update_commute_flag(
         self, flag_id: str, user_id: str, patch: dict[str, Any]
     ) -> CommuteFlagRow:
+        serialized = {
+            k: (normalize_utc_iso(v) if isinstance(v, datetime) else v)
+            for k, v in patch.items()
+        }
         resp = (
             self._client.table("commute_flags")
-            .update(patch)
+            .update(serialized)
             .eq("id", flag_id)
             .eq("user_id", user_id)
             .execute()
@@ -2982,29 +3156,45 @@ class LiveSupabaseStore(DatabaseStore):
         return CommuteFlagRow.model_validate(data[0])
 
     # --- 7. dossiers ---
-    def get_dossier(self, dossier_id: str, user_id: str) -> DossierRow | None:
-        resp = (
+    def get_dossier(
+        self, dossier_id: str, user_id: str, *, include_deleted: bool = False
+    ) -> DossierRow | None:
+        q = (
             self._client.table("dossiers")
             .select("*")
             .eq("id", dossier_id)
             .eq("user_id", user_id)
-            .limit(1)
-            .execute()
         )
+        if not include_deleted and hasattr(q, "is_"):
+            q = q.is_("deleted_at", "null")
+        resp = q.limit(1).execute()
         data = resp.data or []
-        return DossierRow.model_validate(data[0]) if data else None
+        if not data:
+            return None
+        dossier = DossierRow.model_validate(data[0])
+        if not include_deleted and dossier.deleted_at is not None:
+            return None
+        return dossier
 
-    def get_dossier_by_slug(self, user_id: str, slug: str) -> DossierRow | None:
-        resp = (
+    def get_dossier_by_slug(
+        self, user_id: str, slug: str, *, include_deleted: bool = False
+    ) -> DossierRow | None:
+        q = (
             self._client.table("dossiers")
             .select("*")
             .eq("user_id", user_id)
             .eq("slug", slug)
-            .limit(1)
-            .execute()
         )
+        if not include_deleted and hasattr(q, "is_"):
+            q = q.is_("deleted_at", "null")
+        resp = q.limit(1).execute()
         data = resp.data or []
-        return DossierRow.model_validate(data[0]) if data else None
+        if not data:
+            return None
+        dossier = DossierRow.model_validate(data[0])
+        if not include_deleted and dossier.deleted_at is not None:
+            return None
+        return dossier
 
     def upsert_dossier(self, row: DossierRow) -> DossierRow:
         self._assert_row_ownership("dossiers", row.id, row.user_id)
@@ -3017,19 +3207,28 @@ class LiveSupabaseStore(DatabaseStore):
         return DossierRow.model_validate((resp.data or [payload])[0])
 
     def list_dossiers(
-        self, user_id: str, *, domain: str | None = None
+        self,
+        user_id: str,
+        *,
+        domain: str | None = None,
+        include_deleted: bool = False,
     ) -> list[DossierRow]:
         q = self._client.table("dossiers").select("*").eq("user_id", user_id)
+        if not include_deleted and hasattr(q, "is_"):
+            q = q.is_("deleted_at", "null")
         if domain is not None:
             q = q.eq("domain", domain)
         resp = q.order("updated_at", desc=True).execute()
-        return [DossierRow.model_validate(item) for item in (resp.data or [])]
+        rows = [DossierRow.model_validate(item) for item in (resp.data or [])]
+        if not include_deleted:
+            rows = [r for r in rows if r.deleted_at is None]
+        return rows
 
     # --- 8. thesis_cards ---
     def upsert_thesis_card(self, row: ThesisCardRow) -> ThesisCardRow:
         self._assert_row_ownership("thesis_cards", row.id, row.user_id)
         payload = self._dump_row(
-            row, exclude_none_timestamps=("next_review_at", "created_at")
+            row, exclude_none_timestamps=("next_review_at", "created_at", "updated_at")
         )
         resp = (
             self._client.table("thesis_cards")
@@ -3038,26 +3237,43 @@ class LiveSupabaseStore(DatabaseStore):
         )
         return ThesisCardRow.model_validate((resp.data or [payload])[0])
 
-    def get_thesis_card(self, card_id: str, user_id: str) -> ThesisCardRow | None:
-        resp = (
+    def get_thesis_card(
+        self, card_id: str, user_id: str, *, include_deleted: bool = False
+    ) -> ThesisCardRow | None:
+        q = (
             self._client.table("thesis_cards")
             .select("*")
             .eq("id", card_id)
             .eq("user_id", user_id)
-            .limit(1)
-            .execute()
         )
+        if not include_deleted and hasattr(q, "is_"):
+            q = q.is_("deleted_at", "null")
+        resp = q.limit(1).execute()
         data = resp.data or []
-        return ThesisCardRow.model_validate(data[0]) if data else None
+        if not data:
+            return None
+        card = ThesisCardRow.model_validate(data[0])
+        if not include_deleted and card.deleted_at is not None:
+            return None
+        return card
 
     def list_thesis_cards(
-        self, user_id: str, *, dossier_id: str | None = None
+        self,
+        user_id: str,
+        *,
+        dossier_id: str | None = None,
+        include_deleted: bool = False,
     ) -> list[ThesisCardRow]:
         q = self._client.table("thesis_cards").select("*").eq("user_id", user_id)
+        if not include_deleted and hasattr(q, "is_"):
+            q = q.is_("deleted_at", "null")
         if dossier_id is not None:
             q = q.eq("dossier_id", dossier_id)
         resp = q.order("created_at", desc=True).execute()
-        return [ThesisCardRow.model_validate(item) for item in (resp.data or [])]
+        rows = [ThesisCardRow.model_validate(item) for item in (resp.data or [])]
+        if not include_deleted:
+            rows = [r for r in rows if r.deleted_at is None]
+        return rows
 
     def update_thesis_card(
         self, card_id: str, user_id: str, patch: dict[str, Any]
@@ -3679,11 +3895,12 @@ class LiveSupabaseStore(DatabaseStore):
             self._client.table("daily_metrics_snapshots")
             .select("*")
             .eq("user_id", user_id)
-            .order("metric_date", desc=False)
+            .order("metric_date", desc=True)
             .limit(max(1, int(limit)))
             .execute()
         )
-        return [self._row_to_metrics_snapshot(r) for r in (resp.data or [])]
+        rows = [self._row_to_metrics_snapshot(r) for r in (resp.data or [])]
+        return sorted(rows, key=lambda r: r.snapshot_date)
 
 
 def create_db_client(

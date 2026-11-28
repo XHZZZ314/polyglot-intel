@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import re
 import tempfile
 from typing import Any
+import uuid
 
 from config import DEFAULT_USER_ID, WorkerSettings, get_settings
+
+logger = logging.getLogger(__name__)
 from db.supabase_client import DatabaseStore
 from pipelines.sla_annotator import FALSE_FRIENDS_DE, FALSE_FRIENDS_JA
 from providers.llm_base import LLMProvider
@@ -156,12 +160,34 @@ async def run_flag_prewarmer(
     settings: WorkerSettings | None = None,
     sync_mirror: StorageSyncMirror | None = None,
     limit: int = 50,
+    owner_run_id: str | None = None,
+    claim_seconds: int = 180,
+    max_attempts: int = 3,
 ) -> RunFlagPrewarmerResponse:
-    """Poll pending commute_flags, transcribe voice memos (R2 or sync://) & purge staging, prewarm Blue/Gold cards."""
+    """Atomically claim pending commute_flags, transcribe memos & purge staging, prewarm Blue/Gold cards."""
     cfg = settings or get_settings()
-    pending_flags: list[CommuteFlagRow] = db.list_commute_flags(
-        user_id, inbox_status="pending", limit=limit
-    )
+    run_id = owner_run_id or f"prewarmer-{uuid.uuid4().hex[:12]}"
+    claimed_atomically = False
+    claim_fn = getattr(db, "claim_pending_commute_flags", None)
+    if callable(claim_fn):
+        try:
+            pending_flags: list[CommuteFlagRow] = claim_fn(
+                user_id,
+                run_id,
+                limit=limit,
+                claim_seconds=claim_seconds,
+                max_attempts=max_attempts,
+            )
+            claimed_atomically = True
+        except NotImplementedError:
+            pending_flags = db.list_commute_flags(
+                user_id, inbox_status="pending", limit=limit
+            )
+    else:
+        pending_flags = db.list_commute_flags(
+            user_id, inbox_status="pending", limit=limit
+        )
+
     transcribe_engine = transcribe or TranscribeProvider(settings=cfg)
     mirror = sync_mirror or StorageSyncMirror(settings=cfg)
     scratch_dir = cfg.resolved_local_data_dir / "tmp"
@@ -170,117 +196,163 @@ async def run_flag_prewarmer(
     processed_ids: list[str] = []
 
     for flag in pending_flags:
-        transcript = flag.voice_memo_transcript
-        next_memo_key: str | None = flag.voice_memo_r2_key
+        try:
+            transcript = flag.voice_memo_transcript
+            next_memo_key: str | None = flag.voice_memo_r2_key
 
-        if flag.voice_memo_r2_key:
-            if flag.voice_memo_r2_key.startswith(SYNC_SCHEME_PREFIX):
-                sync_path, memo_bytes = await mirror.fetch_mobile_memo(
-                    flag.voice_memo_r2_key, user_id=user_id
-                )
-                if memo_bytes:
-                    suffix = Path(sync_path).suffix.lower()
-                    if suffix not in {".opus", ".webm", ".m4a"}:
-                        suffix = ".opus"
-                    with tempfile.TemporaryDirectory(dir=scratch_dir) as tmp_str:
-                        memo_path = Path(tmp_str) / f"{flag.id}{suffix}"
-                        memo_path.write_bytes(memo_bytes)
-                        tr_res = await transcribe_engine.transcribe_voice_memo(memo_path)
-                        transcript = tr_res.text.strip() or transcript
-                    await mirror.delete_paths([sync_path])
-                next_memo_key = None
-            else:
-                valid_key = validate_r2_key(flag.voice_memo_r2_key)
-                if not valid_key.startswith(f"users/{user_id}/"):
-                    raise PermissionError(
-                        f"Cross-user voice memo R2 key rejected for user {user_id}: {valid_key!r}"
+            if flag.voice_memo_r2_key:
+                if flag.voice_memo_r2_key.startswith(SYNC_SCHEME_PREFIX):
+                    sync_path, memo_bytes = await mirror.fetch_mobile_memo(
+                        flag.voice_memo_r2_key, user_id=user_id
                     )
-                try:
-                    memo_bytes = r2.get_bytes(valid_key)
-                    with tempfile.TemporaryDirectory(dir=scratch_dir) as tmp_str:
-                        memo_path = Path(tmp_str) / f"{flag.id}.opus"
-                        memo_path.write_bytes(memo_bytes)
-                        tr_res = await transcribe_engine.transcribe_voice_memo(memo_path)
-                        transcript = tr_res.text.strip() or transcript
-                    # Clean up R2 memo object only after successful transcription
-                    r2.delete_object(valid_key)
+                    if memo_bytes:
+                        suffix = Path(sync_path).suffix.lower()
+                        if suffix not in {".opus", ".webm", ".m4a"}:
+                            suffix = ".opus"
+                        with tempfile.TemporaryDirectory(dir=scratch_dir) as tmp_str:
+                            memo_path = Path(tmp_str) / f"{flag.id}{suffix}"
+                            memo_path.write_bytes(memo_bytes)
+                            tr_res = await transcribe_engine.transcribe_voice_memo(memo_path)
+                            transcript = tr_res.text.strip() or transcript
+                        await mirror.delete_paths([sync_path])
                     next_memo_key = None
-                except FileNotFoundError:
-                    next_memo_key = None
+                else:
+                    valid_key = validate_r2_key(flag.voice_memo_r2_key)
+                    if not valid_key.startswith(f"users/{user_id}/"):
+                        raise PermissionError(
+                            f"Cross-user voice memo R2 key rejected for user {user_id}: {valid_key!r}"
+                        )
+                    try:
+                        memo_bytes = r2.get_bytes(valid_key)
+                        with tempfile.TemporaryDirectory(dir=scratch_dir) as tmp_str:
+                            memo_path = Path(tmp_str) / f"{flag.id}.opus"
+                            memo_path.write_bytes(memo_bytes)
+                            tr_res = await transcribe_engine.transcribe_voice_memo(memo_path)
+                            transcript = tr_res.text.strip() or transcript
+                        # Clean up R2 memo object only after successful transcription
+                        r2.delete_object(valid_key)
+                        next_memo_key = None
+                    except FileNotFoundError:
+                        next_memo_key = None
 
-        article = db.get_article(flag.article_id, user_id)
-        lang: CoreLang = (
-            article.lang if article and article.lang in ("en", "ja", "de") else "en"
-        )
-        domain: Domain = article.domain if article else "finance"
-        ctx_text = _extract_bundle_context(
-            r2,
-            article.r2_bundle_key if article else None,
-            flag.paragraph_id,
-            flag.sentence_id,
-        )
-        anchor_text = (flag.selected_text or "").strip() or ctx_text or (
-            article.title if article else "Flagged segment"
-        )
+            article = db.get_article(flag.article_id, user_id)
+            lang: CoreLang = (
+                article.lang if article and article.lang in ("en", "ja", "de") else "en"
+            )
+            domain: Domain = article.domain if article else "finance"
+            ctx_text = _extract_bundle_context(
+                r2,
+                article.r2_bundle_key if article else None,
+                flag.paragraph_id,
+                flag.sentence_id,
+            )
+            anchor_text = (flag.selected_text or "").strip() or ctx_text or (
+                article.title if article else "Flagged segment"
+            )
 
-        blue_card: dict[str, Any] | None = None
-        gold_card: dict[str, Any] | None = None
+            blue_card: dict[str, Any] | None = None
+            gold_card: dict[str, Any] | None = None
 
-        if flag.track_hint in ("track_a_lang", "both"):
-            track_a: TrackAResponse | None = None
-            if llm is not None and llm.is_available():
-                prompt_a = (
-                    f"Analyze Track A (written vs spoken register + syntax + false friends) for {lang}.\n"
-                    f"Passage: {anchor_text}\n"
-                    f"Context: {ctx_text}\n"
-                    f"User voice memo: {transcript or 'none'}"
-                )
+            if flag.track_hint in ("track_a_lang", "both"):
+                track_a: TrackAResponse | None = None
+                if llm is not None and llm.is_available():
+                    prompt_a = (
+                        f"Analyze Track A (written vs spoken register + syntax + false friends) for {lang}.\n"
+                        f"Passage: {anchor_text}\n"
+                        f"Context: {ctx_text}\n"
+                        f"User voice memo: {transcript or 'none'}"
+                    )
+                    try:
+                        track_a = await llm.generate_structured(prompt_a, TrackAResponse)
+                    except Exception:
+                        track_a = None
+                if track_a is None:
+                    track_a = build_offline_track_a(
+                        selected_text=anchor_text,
+                        lang=lang,
+                        transcript=transcript,
+                    )
+                blue_card = track_a.model_dump(mode="json")
+
+            if flag.track_hint in ("track_b_domain", "both"):
+                track_b: TrackBResponse | None = None
+                if llm is not None and llm.is_available():
+                    prompt_b = (
+                        f"Analyze Track B ({domain} causal transmission, Steelman counter, hidden assumptions).\n"
+                        f"Passage: {anchor_text}\n"
+                        f"Context: {ctx_text}\n"
+                        f"User voice memo: {transcript or 'none'}"
+                    )
+                    try:
+                        track_b = await llm.generate_structured(prompt_b, TrackBResponse)
+                    except Exception:
+                        track_b = None
+                if track_b is None:
+                    track_b = build_offline_track_b(
+                        domain=domain,
+                        selected_text=anchor_text,
+                        transcript=transcript,
+                        context_text=ctx_text,
+                    )
+                gold_card = track_b.model_dump(mode="json")
+
+            db.update_commute_flag(
+                flag.id,
+                user_id,
+                {
+                    "voice_memo_r2_key": next_memo_key,
+                    "voice_memo_transcript": transcript,
+                    "prewarmed_blue_card": blue_card,
+                    "prewarmed_gold_card": gold_card,
+                    "inbox_status": "prewarmed",
+                    "claimed_by": None,
+                    "claim_expires_at": None,
+                    "last_error": None,
+                },
+            )
+            processed_ids.append(flag.id)
+        except PermissionError as exc:
+            # Preserve strict security rejection for cross-user key attempts
+            if claimed_atomically:
                 try:
-                    track_a = await llm.generate_structured(prompt_a, TrackAResponse)
+                    db.update_commute_flag(
+                        flag.id,
+                        user_id,
+                        {
+                            "inbox_status": "pending",
+                            "claimed_by": None,
+                            "claim_expires_at": None,
+                            "last_error": str(exc)[:240],
+                        },
+                    )
                 except Exception:
-                    track_a = None
-            if track_a is None:
-                track_a = build_offline_track_a(
-                    selected_text=anchor_text,
-                    lang=lang,
-                    transcript=transcript,
+                    pass
+            raise
+        except Exception as exc:
+            logger.warning("Failed prewarming commute_flag %s: %s", flag.id, exc)
+            next_attempt_count = (
+                int(flag.attempt_count or 0)
+                if claimed_atomically
+                else int(flag.attempt_count or 0) + 1
+            )
+            try:
+                db.update_commute_flag(
+                    flag.id,
+                    user_id,
+                    {
+                        "inbox_status": "failed",
+                        "claimed_by": None,
+                        "claim_expires_at": None,
+                        "attempt_count": max(1, next_attempt_count),
+                        "last_error": str(exc)[:240],
+                    },
                 )
-            blue_card = track_a.model_dump(mode="json")
-
-        if flag.track_hint in ("track_b_domain", "both"):
-            track_b: TrackBResponse | None = None
-            if llm is not None and llm.is_available():
-                prompt_b = (
-                    f"Analyze Track B ({domain} causal transmission, Steelman counter, hidden assumptions).\n"
-                    f"Passage: {anchor_text}\n"
-                    f"Context: {ctx_text}\n"
-                    f"User voice memo: {transcript or 'none'}"
+            except Exception as upd_exc:
+                logger.warning(
+                    "Failed recording failed status for commute_flag %s: %s",
+                    flag.id,
+                    upd_exc,
                 )
-                try:
-                    track_b = await llm.generate_structured(prompt_b, TrackBResponse)
-                except Exception:
-                    track_b = None
-            if track_b is None:
-                track_b = build_offline_track_b(
-                    domain=domain,
-                    selected_text=anchor_text,
-                    transcript=transcript,
-                    context_text=ctx_text,
-                )
-            gold_card = track_b.model_dump(mode="json")
-
-        db.update_commute_flag(
-            flag.id,
-            user_id,
-            {
-                "voice_memo_r2_key": next_memo_key,
-                "voice_memo_transcript": transcript,
-                "prewarmed_blue_card": blue_card,
-                "prewarmed_gold_card": gold_card,
-                "inbox_status": "prewarmed",
-            },
-        )
-        processed_ids.append(flag.id)
 
     return RunFlagPrewarmerResponse(
         processed_count=len(processed_ids),
