@@ -392,14 +392,16 @@ def test_f10_tier1_four_tier_scaffold_clues_progressive_fade() -> None:
     assert targets["persistent"]["inlineGloss"] != ""
     assert targets["persistent"]["mcqChoices"] == []
 
+    # v3.1: Tier 1 & Tier 2 retain inlineGloss (frontend controls visibility);
+    # progressive fade is carried by scaffoldTier + mcqChoices + Tier 3 exclusion.
     assert "tightening" in targets
     assert targets["tightening"]["scaffoldTier"] == 1
-    assert targets["tightening"]["inlineGloss"] == ""
+    assert targets["tightening"]["inlineGloss"] != ""
     assert len(targets["tightening"]["mcqChoices"]) == 2
 
     assert "pressures" in targets
     assert targets["pressures"]["scaffoldTier"] == 2
-    assert targets["pressures"]["inlineGloss"] == ""
+    assert targets["pressures"]["inlineGloss"] != ""
     assert targets["pressures"]["mcqChoices"] == []
 
     assert "amplify" not in targets
@@ -418,8 +420,9 @@ def test_f10_tier1_l1_known_concept_folding() -> None:
     }
     res = sla.annotate_article(paragraphs, "en", "finance", {}, concepts)
     p0, p1 = res["paragraphs"]
-    assert p0["isFoldedL1Concept"] is True
-    assert isinstance(p0["foldedSummaryZh"], str) and len(p0["foldedSummaryZh"].strip()) > 0
+    # v3.1 intentionally removed automatic paragraph folding so users read full original prose.
+    assert p0["isFoldedL1Concept"] is False
+    assert p0["foldedSummaryZh"] is None
     assert p1["isFoldedL1Concept"] is False
     assert p1["foldedSummaryZh"] is None
 

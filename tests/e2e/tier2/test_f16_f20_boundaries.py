@@ -23,7 +23,9 @@ from harness.target_adapter import (
     get_magazine_adapter,
     get_target_mode,
     repo_root,
+    resolve_client_node_modules,
     resolve_subsystem,
+    trigger_pipeline_and_wait,
     validate_study_bundle,
 )
 
@@ -49,14 +51,7 @@ def _run_ts_probe(
     node_bin = shutil.which("node")
     assert node_bin is not None, "node executable is required to run TypeScript E2E probes"
 
-    repo_client_dir = Path(__file__).resolve().parents[3] / "apps" / "client"
-    target_esbuild = (
-        target_ts.parents[2] / "node_modules" / "esbuild"
-        if len(target_ts.parents) > 2
-        else Path("__nonexistent__")
-    )
-    esbuild_dir = target_esbuild if target_esbuild.is_dir() else (repo_client_dir / "node_modules" / "esbuild")
-    assert esbuild_dir.is_dir(), f"esbuild package directory not found: {esbuild_dir}"
+    esbuild_dir, node_paths = resolve_client_node_modules(target_ts)
 
     target_contracts = (
         target_ts.parents[4] / "packages" / "contracts" / "types.ts"
@@ -66,15 +61,6 @@ def _run_ts_probe(
     fallback_contracts = Path(__file__).resolve().parents[3] / "packages" / "contracts" / "types.ts"
     contracts_ts = target_contracts if target_contracts.is_file() else fallback_contracts
     assert contracts_ts.is_file(), f"contracts types.ts not found: {contracts_ts}"
-
-    node_paths = [
-        str(p)
-        for p in (
-            target_ts.parents[2] / "node_modules" if len(target_ts.parents) > 2 else Path("__nonexistent__"),
-            repo_client_dir / "node_modules",
-        )
-        if p.is_dir()
-    ]
 
     probe_dir = tmp_path / f"ts_probe_{uuid.uuid4().hex[:8]}"
     probe_dir.mkdir(parents=True, exist_ok=True)
@@ -324,9 +310,10 @@ export default async function run() {
         assert probe["overAudioSize"] == 0
         assert probe["overBundleKept"] is True
 
-        metab = api_client.post("/api/pipelines/metabolize", json={"user_id": default_user_id})
-        assert metab.status_code == 200
-        assert isinstance(metab.json()["archived_ids"], list)
+        _, metab_body = trigger_pipeline_and_wait(
+            api_client, "/api/pipelines/metabolize", {"user_id": default_user_id}
+        )
+        assert isinstance(metab_body["archived_ids"], list)
     else:
         exact_id = str(uuid.uuid4())
         over_id = str(uuid.uuid4())
@@ -540,9 +527,10 @@ def test_f16_tier2_pinned_and_in_progress_articles_immune_to_cold_archive(
     assert ingest.status_code == 200
     aid = ingest.json()["article"]["id"]
 
-    metab = api_client.post("/api/pipelines/metabolize", json={"user_id": default_user_id})
-    assert metab.status_code == 200
-    assert aid not in metab.json()["archived_ids"]
+    _, metab_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/metabolize", {"user_id": default_user_id}
+    )
+    assert aid not in metab_body["archived_ids"]
 
     bundle_res = api_client.get(f"/api/articles/{aid}/bundle", params={"user_id": default_user_id})
     assert bundle_res.status_code == 200
@@ -1457,6 +1445,52 @@ def test_f20_tier2_escape_curve_and_leverage_bounds(
         for i in range(4)
     ]
     api_client.post("/api/fsrs/events", json={"user_id": default_user_id, "events": events})
+
+    ing = api_client.post(
+        "/api/ingest/bookmarklet",
+        json={
+            "user_id": default_user_id,
+            "url": "https://www.bis.org/publ/qtrpdf/wpm-telemetry-bound.htm",
+            "lang": "en",
+            "domain": "finance",
+            "title": "WPM Telemetry Bound Check",
+            "content_text": "Sovereign bond spreads adjust across major central bank liquidity regimes.",
+        },
+    )
+    assert ing.status_code == 200
+    aid = ing.json()["article"]["id"]
+
+    # v3.1 honest WPM: 0.0 before silent reading telemetry; audio-playing sessions must not inflate WPM.
+    before_metrics = api_client.get("/api/dashboard/metrics", params={"user_id": default_user_id}).json()
+    assert before_metrics["scissors_metrics"][0]["reading_wpm"] == 0.0
+
+    audio_tel = api_client.post(
+        "/api/telemetry/reading-session",
+        json={
+            "user_id": default_user_id,
+            "article_id": aid,
+            "lang": "en",
+            "words_read": 300,
+            "active_reading_sec": 60.0,
+            "audio_playing": True,
+        },
+    )
+    assert audio_tel.status_code == 200
+    after_audio = api_client.get("/api/dashboard/metrics", params={"user_id": default_user_id}).json()
+    assert after_audio["scissors_metrics"][0]["reading_wpm"] == 0.0
+
+    silent_tel = api_client.post(
+        "/api/telemetry/reading-session",
+        json={
+            "user_id": default_user_id,
+            "article_id": aid,
+            "lang": "en",
+            "words_read": 240,
+            "active_reading_sec": 60.0,
+            "audio_playing": False,
+        },
+    )
+    assert silent_tel.status_code == 200
 
     metrics = api_client.get("/api/dashboard/metrics", params={"user_id": default_user_id}).json()
     cov = metrics["escape_curve"][0]["coverage_pct"]

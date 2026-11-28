@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import statistics
 from typing import Any
 
-from config import DEFAULT_USER_ID
+from config import DEFAULT_USER_ID, UserCognitiveProfile
 from db.supabase_client import DatabaseStore, normalize_utc_dt
 from pipelines.coverage_baseline import EXPLICIT_SAMPLE_THRESHOLD, estimate_article_coverage
 from pipelines.sla_annotator import count_words_for_budget
@@ -34,6 +34,8 @@ def record_reading_session(
     now: datetime | None = None,
 ) -> DailyMetricsSnapshotRow:
     """Persist real reading session telemetry (audio_playing excluded from WPM calculation)."""
+    if db.get_user_profile(user_id) is None:
+        db.ensure_default_profile(UserCognitiveProfile(user_id=user_id))
     now_utc = normalize_utc_dt(now) or datetime.now(timezone.utc)
     today_str = now_utc.strftime("%Y-%m-%d")
     existing = db.get_daily_metrics_snapshot(user_id, today_str)
@@ -84,6 +86,8 @@ def refresh_daily_metrics_snapshot(
     today_str = now_utc.strftime("%Y-%m-%d")
 
     profile = db.get_user_profile(user_id)
+    if profile is None:
+        profile = db.ensure_default_profile(UserCognitiveProfile(user_id=user_id))
     lang_profile = profile.lang_profile if profile else {}
     lexical = db.list_lexical_entries(user_id)
     articles = db.list_articles(user_id, limit=50)

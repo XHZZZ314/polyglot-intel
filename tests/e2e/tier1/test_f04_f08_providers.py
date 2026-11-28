@@ -126,7 +126,7 @@ def test_f05_tier1_bootstrap_default_user_profile(
 ) -> None:
     profile = supabase_adapter.ensure_default_profile(default_user_id)
     assert profile["user_id"] == default_user_id
-    assert profile["lang_profile"]["en"]["stage"] == "L2_FULL"
+    assert profile["lang_profile"]["en"]["stage"] == "L1_SKELETON"
     assert profile["commute_prefs"]["auto_archive_hours"] == 72
     assert profile["byok_settings"] == {}
 

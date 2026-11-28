@@ -10,9 +10,11 @@ from typing import Any
 
 import pytest
 
+from harness.fixtures import count_digest_words
 from harness.target_adapter import (
     get_digest_adapter,
     get_prewarmer_adapter,
+    trigger_pipeline_and_wait,
 )
 
 # ---------------------------------------------------------------------------
@@ -85,7 +87,7 @@ def test_f13_tier2_zero_due_words_uses_safe_fallback_and_keeps_220_280_bounds(
     res = digest.generate_morning_digest(default_user_id)
     assert len(res["target_lemmas"]) >= 1
     spoken = _extract_digest_spoken_text(digest, res)
-    assert 220 <= len(spoken) <= 280
+    assert 180 <= count_digest_words(spoken, "en") <= 250
     opus = isolated_state.r2.download_bytes(res["article"]["r2_audio_key"])
     assert opus.startswith(b"OggS")
 
@@ -108,7 +110,7 @@ def test_f13_tier2_over_15_due_words_capped_at_15_and_length_bounded(
     res = digest.generate_morning_digest(default_user_id, now_iso=now_iso)
     assert len(res["target_lemmas"]) <= 15
     spoken = _extract_digest_spoken_text(digest, res)
-    assert 220 <= len(spoken) <= 280
+    assert 180 <= count_digest_words(spoken, "en") <= 250
 
 
 @pytest.mark.tier2
@@ -158,18 +160,19 @@ def test_f13_tier2_digest_unpinned_subject_to_72h_metabolism(
     assert isolated_state.supabase.get_article(art["id"], default_user_id)["funnel_stage"] == "COLD_ARCHIVE"
     assert isolated_state.r2.exists(audio_key) is False
 
-    # Mode-agnostic HTTP API verification
-    api_res = api_client.post("/api/pipelines/run-morning-digest", json={"user_id": default_user_id})
-    assert api_res.status_code == 200
-    api_art = api_res.json()["article"]
+    # Mode-agnostic HTTP API verification (v3.1 async 202 JobRunner)
+    _, api_digest_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-morning-digest", {"user_id": default_user_id}
+    )
+    api_art = api_digest_body["article"]
     api_audio_key = api_art["r2_audio_key"]
     assert api_art["is_pinned"] is False
     assert api_art["expires_at"] is not None
     assert api_client.get(f"/api/media/{api_audio_key}", params={"user_id": default_user_id}).status_code == 200
 
-    met = api_client.post("/api/pipelines/metabolize", json={"user_id": default_user_id})
-    assert met.status_code == 200
-    met_body = met.json()
+    _, met_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/metabolize", {"user_id": default_user_id}
+    )
     assert isinstance(met_body["archived_ids"], list)
     assert isinstance(met_body["purged_audio_keys"], list)
     assert api_art["id"] not in met_body["archived_ids"]
@@ -199,7 +202,7 @@ def test_f13_tier2_96_percent_known_and_tier3_excluded_under_high_tier3_populati
     res = digest.generate_morning_digest(default_user_id, now_iso=now_iso)
     assert set(res["target_lemmas"]) == set(due_targets)
     spoken = _extract_digest_spoken_text(digest, res)
-    assert 220 <= len(spoken) <= 280
+    assert 180 <= count_digest_words(spoken, "en") <= 250
 
 
 @pytest.mark.tier2
@@ -283,9 +286,10 @@ def test_f14_tier2_blind_audio_flag_without_selected_text_fallback(
     assert flagged.status_code == 200
     fid = flagged.json()["flag"]["id"]
 
-    pw = api_client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": default_user_id})
-    assert pw.status_code == 200
-    assert fid in pw.json()["flag_ids"]
+    _, pw_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-flag-prewarmer", {"user_id": default_user_id}
+    )
+    assert fid in pw_body["flag_ids"]
 
     inbox = api_client.get(
         "/api/commute/inbox", params={"user_id": default_user_id, "inbox_status": "prewarmed"}
@@ -367,7 +371,7 @@ def test_f14_tier2_malformed_memo_base64_and_empty_memo_rejected(
     )
     empty_key = isolated_state.r2.build_memo_key(default_user_id, "empty-memo")
     isolated_state.r2.upload_bytes(empty_key, b"", "audio/ogg")
-    isolated_state.supabase.create_flag(
+    empty_flag = isolated_state.supabase.create_flag(
         {
             "user_id": default_user_id,
             "article_id": art["id"],
@@ -380,8 +384,15 @@ def test_f14_tier2_malformed_memo_base64_and_empty_memo_rejected(
         r2=isolated_state.r2,
         transcribe=isolated_state.transcribe,
     )
-    with pytest.raises(ValueError):
-        pw.process_pending_flags(default_user_id)
+    # v3.1 flag_prewarmer isolates per-flag errors (marks inbox_status='failed' with last_error)
+    # instead of aborting the whole prewarmer batch.
+    res = pw.process_pending_flags(default_user_id)
+    assert res["processed_count"] == 0
+    assert res["flag_ids"] == []
+    failed_flag = isolated_state.supabase.get_flag(empty_flag["id"], default_user_id)
+    assert failed_flag is not None
+    assert failed_flag["inbox_status"] == "failed"
+    assert "empty" in (failed_flag.get("last_error") or "").lower()
 
 
 @pytest.mark.tier2
@@ -414,9 +425,10 @@ def test_f14_tier2_cross_user_prewarm_isolation(
         },
     ).json()["flag"]
 
-    pw = api_client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": default_user_id})
-    assert pw.status_code == 200
-    assert pw.json()["processed_count"] == 1
+    _, pw_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-flag-prewarmer", {"user_id": default_user_id}
+    )
+    assert pw_body["processed_count"] == 1
 
     alt_pending = api_client.get(
         "/api/commute/inbox", params={"user_id": alt_user_id, "inbox_status": "pending"}

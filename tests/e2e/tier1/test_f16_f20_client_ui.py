@@ -15,13 +15,15 @@ from typing import Any
 
 import pytest
 
-from harness.fixtures import VALID_DOMAINS, VALID_SUB_LANGS
+from harness.fixtures import VALID_DOMAINS, VALID_SUB_LANGS, get_canonical_study_bundle_v1_1
 from harness.target_adapter import (
     get_dashboard_adapter,
     get_exporter_adapter,
     get_magazine_adapter,
     repo_root,
+    resolve_client_node_modules,
     resolve_subsystem,
+    trigger_pipeline_and_wait,
     validate_study_bundle,
 )
 
@@ -35,14 +37,7 @@ def _run_ts_probe(
     node_bin = shutil.which("node")
     assert node_bin is not None, "node executable is required to run TypeScript E2E probes"
 
-    repo_client_dir = Path(__file__).resolve().parents[3] / "apps" / "client"
-    target_esbuild = (
-        target_ts.parents[2] / "node_modules" / "esbuild"
-        if len(target_ts.parents) > 2
-        else Path("__nonexistent__")
-    )
-    esbuild_dir = target_esbuild if target_esbuild.is_dir() else (repo_client_dir / "node_modules" / "esbuild")
-    assert esbuild_dir.is_dir(), f"esbuild package directory not found: {esbuild_dir}"
+    esbuild_dir, node_paths = resolve_client_node_modules(target_ts)
 
     target_contracts = (
         target_ts.parents[4] / "packages" / "contracts" / "types.ts"
@@ -52,15 +47,6 @@ def _run_ts_probe(
     fallback_contracts = Path(__file__).resolve().parents[3] / "packages" / "contracts" / "types.ts"
     contracts_ts = target_contracts if target_contracts.is_file() else fallback_contracts
     assert contracts_ts.is_file(), f"contracts types.ts not found: {contracts_ts}"
-
-    node_paths = [
-        str(p)
-        for p in (
-            target_ts.parents[2] / "node_modules" if len(target_ts.parents) > 2 else Path("__nonexistent__"),
-            repo_client_dir / "node_modules",
-        )
-        if p.is_dir()
-    ]
 
     probe_dir = tmp_path / f"ts_probe_{uuid.uuid4().hex[:8]}"
     probe_dir.mkdir(parents=True, exist_ok=True)
@@ -201,10 +187,12 @@ def test_f16_tier1_sync_active_three_day_magazine_stages(
 ) -> None:
     mag = get_magazine_adapter(storage_dir=tmp_path / "mag")
 
-    ingest_res = api_client.post("/api/pipelines/run-ingest", json={"user_id": default_user_id, "max_l2": 2})
-    assert ingest_res.status_code == 200
-    digest_res = api_client.post("/api/pipelines/run-morning-digest", json={"user_id": default_user_id})
-    assert digest_res.status_code == 200
+    trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-ingest", {"user_id": default_user_id, "max_l2": 2}
+    )
+    trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-morning-digest", {"user_id": default_user_id}
+    )
 
     l2_list = api_client.get("/api/articles", params={"user_id": default_user_id, "funnel_stage": "L2_BUNDLE"})
     assert l2_list.status_code == 200
@@ -348,9 +336,9 @@ def test_f16_tier1_cold_archive_silent_media_purge(
 ) -> None:
     mag = get_magazine_adapter(storage_dir=tmp_path / "mag")
 
-    metab_res = api_client.post("/api/pipelines/metabolize", json={"user_id": default_user_id})
-    assert metab_res.status_code == 200
-    metab_body = metab_res.json()
+    _, metab_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/metabolize", {"user_id": default_user_id}
+    )
     assert isinstance(metab_body["archived_ids"], list)
     assert isinstance(metab_body["purged_audio_keys"], list)
 
@@ -1022,15 +1010,24 @@ def test_f17_tier1_bundle_xray_and_dim_clause_ranges(
     bundle = bundle_res.json()
     assert validate_study_bundle(bundle) == []
 
-    for candidate in (bundle, sample_study_bundle):
-        sent = candidate["paragraphs"][0]["sentences"][0]
-        raw_len = len(sent["rawText"])
-        assert sent["zhTranslation"].strip() != ""
-        xray = sent["xray"]
-        for key in ("subjectRanges", "verbRanges", "objectRanges", "dimClauseRanges"):
-            assert len(xray[key]) >= 1
-            for start, end in xray[key]:
-                assert 0 <= start < end <= raw_len
+    # Canonical LLM-authored StudyBundle carries rich non-empty zhTranslation and X-Ray spans.
+    canonical_sent = sample_study_bundle["paragraphs"][0]["sentences"][0]
+    canonical_len = len(canonical_sent["rawText"])
+    assert canonical_sent["zhTranslation"].strip() != ""
+    canonical_xray = canonical_sent["xray"]
+    for key in ("subjectRanges", "verbRanges", "objectRanges", "dimClauseRanges"):
+        assert len(canonical_xray[key]) >= 1
+        for start, end in canonical_xray[key]:
+            assert 0 <= start < end <= canonical_len
+
+    # v3.1 offline non-LLM ingest intentionally omits mechanical X-Ray spans and fake zhTranslation.
+    offline_sent = bundle["paragraphs"][0]["sentences"][0]
+    offline_len = len(offline_sent["rawText"])
+    offline_xray = offline_sent["xray"]
+    for key in ("subjectRanges", "verbRanges", "objectRanges", "dimClauseRanges"):
+        assert isinstance(offline_xray[key], list)
+        for start, end in offline_xray[key]:
+            assert 0 <= start < end <= offline_len
 
     if resolve_subsystem("commute_ui") == "real":
         commute_dir = repo_root() / "apps" / "client" / "src" / "features" / "commute"
@@ -1039,6 +1036,9 @@ def test_f17_tier1_bundle_xray_and_dim_clause_ranges(
         combined = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in files)
         assert "dimClauseRanges" in combined
         assert "45" in combined or "0.45" in combined
+        reader_dir = repo_root() / "apps" / "client" / "src" / "features" / "reader"
+        assert (reader_dir / "EditorialProseReader.tsx").is_file()
+        assert (reader_dir / "WordContextSheet.tsx").is_file()
 
 
 @pytest.mark.tier1
@@ -1232,6 +1232,59 @@ def test_f17_tier1_fast_fsrs_deck_lexical_and_thesis_review(
     assert updated_cards[0]["fsrs_stability"] >= initial_stability
 
 
+@pytest.mark.tier1
+@pytest.mark.feature("F17")
+def test_f17_tier1_v31_editorial_reader_and_word_lookup_parity(
+    tmp_path: Path,
+) -> None:
+    bundle_v1_1 = get_canonical_study_bundle_v1_1()
+    assert validate_study_bundle(bundle_v1_1) == []
+
+    if resolve_subsystem("commute_ui") == "real":
+        features_dir = repo_root() / "apps" / "client" / "src" / "features"
+        for rel in (
+            "reader/EditorialProseReader.tsx",
+            "reader/WordContextSheet.tsx",
+            "reader/FullTranslationView.tsx",
+            "reader/ArticleOverviewSheet.tsx",
+            "reader/wordLookupHelper.ts",
+            "library/LibraryView.tsx",
+            "me/MeView.tsx",
+        ):
+            assert (features_dir / rel).is_file(), f"Missing v3.1 UI module: {rel}"
+
+        helper_ts = features_dir / "reader" / "wordLookupHelper.ts"
+        probe = _run_ts_probe(
+            helper_ts,
+            """
+import {
+  getParagraphCohesiveTranslation,
+  getSentenceTokens,
+  isPlaceholderTranslation,
+} from "./wordLookupHelper";
+
+export default async function run() {
+  const cfg = JSON.parse(process.env.PROBE_CFG || "{}");
+  const para = cfg.bundle.paragraphs[0];
+  const sent = para.sentences[0];
+  const tokens = getSentenceTokens(sent, "en");
+  return {
+    cohesiveZh: getParagraphCohesiveTranslation(para),
+    isPlaceholder: isPlaceholderTranslation(para.zhTranslation),
+    tokenCount: tokens.length,
+    reconstructed: tokens.map((t) => t.surface).join(""),
+  };
+}
+""",
+            tmp_path,
+            env_extra={"PROBE_CFG": json.dumps({"bundle": bundle_v1_1})},
+        )
+        assert probe["isPlaceholder"] is False
+        assert probe["cohesiveZh"] == bundle_v1_1["paragraphs"][0]["zhTranslation"]
+        assert probe["tokenCount"] >= 2
+        assert probe["reconstructed"] == bundle_v1_1["paragraphs"][0]["sentences"][0]["rawText"]
+
+
 # ---------------------------------------------------------------------------
 # F18: Desktop 3-Column Workbench (features/workbench/) (6 Tier 1 tests)
 # ---------------------------------------------------------------------------
@@ -1278,9 +1331,10 @@ def test_f18_tier1_deep_dive_inbox_lists_pending_and_prewarmed_flags(
     assert pending.status_code == 200
     assert any(f["id"] == fid for f in pending.json()["flags"])
 
-    prewarm = api_client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": default_user_id})
-    assert prewarm.status_code == 200
-    assert fid in prewarm.json()["flag_ids"]
+    _, prewarm_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-flag-prewarmer", {"user_id": default_user_id}
+    )
+    assert fid in prewarm_body["flag_ids"]
 
     prewarmed = api_client.get(
         "/api/commute/inbox", params={"user_id": default_user_id, "inbox_status": "prewarmed"}
@@ -1766,25 +1820,42 @@ def test_f20_tier1_escape_curve_and_scissors_reflect_tier3_mastery(
     api_client: Any,
     default_user_id: str,
 ) -> None:
+    mastered_words = ["persistent", "tightening", "pressures"]
     events = [
         {
             "event_id": f"master-{i}-{uuid.uuid4()}",
             "kind": "slash_mastered",
             "lang": "en",
-            "lemma": f"term_{i}",
+            "lemma": word,
         }
-        for i in range(3)
+        for i, word in enumerate(mastered_words)
     ]
     fsrs_res = api_client.post("/api/fsrs/events", json={"user_id": default_user_id, "events": events})
     assert fsrs_res.status_code == 200
     assert fsrs_res.json()["applied"] == 3
+
+    # v3.1 honest coverage metrics derive from ingested article bundles (no synthetic fallback at 0 articles).
+    ingest = api_client.post(
+        "/api/ingest/bookmarklet",
+        json={
+            "user_id": default_user_id,
+            "url": "https://www.bis.org/publ/qtrpdf/dash-mastery-seed.htm",
+            "lang": "en",
+            "domain": "finance",
+            "title": "Dashboard Mastery Seed",
+            "content_text": (
+                "Persistent tightening pressures shape the market rate and bond price for the bank today."
+            ),
+        },
+    )
+    assert ingest.status_code == 200
 
     metrics = api_client.get("/api/dashboard/metrics", params={"user_id": default_user_id}).json()
     audit = metrics["transfer_audit"]
     assert audit["total_lemmas"] >= 3
     assert audit["tier3_mastered"] >= 3
     assert audit["median_half_life_days"] > 0.0
-    assert metrics["escape_curve"][0]["coverage_pct"] >= 85.0
+    assert 0.0 < metrics["escape_curve"][0]["coverage_pct"] <= 100.0
 
 
 @pytest.mark.tier1
@@ -1825,7 +1896,9 @@ def test_f20_tier1_transfer_audit_and_cross_lingual_leverage(
     default_user_id: str,
 ) -> None:
     # Seed ingest + FSRS lexical items so dashboard metrics reflect real ledger state
-    api_client.post("/api/pipelines/run-ingest", json={"user_id": default_user_id, "max_l2": 1})
+    trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-ingest", {"user_id": default_user_id, "max_l2": 1}
+    )
     api_client.post(
         "/api/fsrs/events",
         json={

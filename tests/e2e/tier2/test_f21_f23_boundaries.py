@@ -20,6 +20,7 @@ from harness.target_adapter import (
     get_contract_path,
     get_target_mode,
     repo_root,
+    resolve_client_node_modules,
     resolve_subsystem,
 )
 
@@ -40,14 +41,7 @@ def _run_ts_probe(target_ts: Path, entry_body: str, tmp_path: Path) -> dict[str,
     node_bin = shutil.which("node")
     assert node_bin is not None, "node executable is required to run TypeScript E2E probes"
 
-    repo_client_dir = Path(__file__).resolve().parents[3] / "apps" / "client"
-    target_esbuild = (
-        target_ts.parents[2] / "node_modules" / "esbuild"
-        if len(target_ts.parents) > 2
-        else Path("__nonexistent__")
-    )
-    esbuild_dir = target_esbuild if target_esbuild.is_dir() else (repo_client_dir / "node_modules" / "esbuild")
-    assert esbuild_dir.is_dir(), f"esbuild package directory not found: {esbuild_dir}"
+    esbuild_dir, node_paths = resolve_client_node_modules(target_ts)
 
     target_contracts = (
         target_ts.parents[4] / "packages" / "contracts" / "types.ts"
@@ -57,15 +51,6 @@ def _run_ts_probe(target_ts: Path, entry_body: str, tmp_path: Path) -> dict[str,
     fallback_contracts = Path(__file__).resolve().parents[3] / "packages" / "contracts" / "types.ts"
     contracts_ts = target_contracts if target_contracts.is_file() else fallback_contracts
     assert contracts_ts.is_file(), f"contracts types.ts not found: {contracts_ts}"
-
-    node_paths = [
-        str(p)
-        for p in (
-            target_ts.parents[2] / "node_modules" if len(target_ts.parents) > 2 else Path("__nonexistent__"),
-            repo_client_dir / "node_modules",
-        )
-        if p.is_dir()
-    ]
 
     probe_dir = tmp_path / f"ts_probe_{uuid.uuid4().hex[:8]}"
     probe_dir.mkdir(parents=True, exist_ok=True)

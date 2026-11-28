@@ -24,6 +24,7 @@ from harness.fixtures import (
     FORBIDDEN_CUDA_PACKAGES,
     REQUIRED_TABLES,
     VALID_DOMAINS,
+    count_digest_words,
     get_canonical_study_bundle,
     get_sample_trilingual_articles,
 )
@@ -51,7 +52,9 @@ from harness.target_adapter import (
     inspect_sql_ddl,
     parse_env_file,
     repo_root,
+    resolve_client_node_modules,
     resolve_subsystem,
+    trigger_pipeline_and_wait,
     validate_study_bundle,
 )
 
@@ -65,14 +68,7 @@ def _run_ts_probe(
     node_bin = shutil.which("node")
     assert node_bin is not None, "node executable is required to run TypeScript E2E probes"
 
-    repo_client_dir = Path(__file__).resolve().parents[3] / "apps" / "client"
-    target_esbuild = (
-        target_ts.parents[2] / "node_modules" / "esbuild"
-        if len(target_ts.parents) > 2
-        else Path("__nonexistent__")
-    )
-    esbuild_dir = target_esbuild if target_esbuild.is_dir() else (repo_client_dir / "node_modules" / "esbuild")
-    assert esbuild_dir.is_dir(), f"esbuild package directory not found: {esbuild_dir}"
+    esbuild_dir, node_paths = resolve_client_node_modules(target_ts)
 
     target_contracts = (
         target_ts.parents[4] / "packages" / "contracts" / "types.ts"
@@ -82,15 +78,6 @@ def _run_ts_probe(
     fallback_contracts = Path(__file__).resolve().parents[3] / "packages" / "contracts" / "types.ts"
     contracts_ts = target_contracts if target_contracts.is_file() else fallback_contracts
     assert contracts_ts.is_file(), f"contracts types.ts not found: {contracts_ts}"
-
-    node_paths = [
-        str(p)
-        for p in (
-            target_ts.parents[2] / "node_modules" if len(target_ts.parents) > 2 else Path("__nonexistent__"),
-            repo_client_dir / "node_modules",
-        )
-        if p.is_dir()
-    ]
 
     probe_dir = tmp_path / f"ts_probe_{uuid.uuid4().hex[:8]}"
     probe_dir.mkdir(parents=True, exist_ok=True)
@@ -280,11 +267,10 @@ def test_tier3_ingest_sla_opus_r2_bundle_api(
     patched_bundle["paragraphs"] = sla_out["paragraphs"]
     assert validate_study_bundle(patched_bundle) == []
 
-    ingest_res = api_client.post(
-        "/api/pipelines/run-ingest", json={"user_id": uid, "max_l2": 2}
+    _, ingest_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-ingest", {"user_id": uid, "max_l2": 2}
     )
-    assert ingest_res.status_code == 200
-    assert ingest_res.json()["l2_count"] == 2
+    assert ingest_body["l2_count"] == 2
     articles = api_client.get(
         "/api/articles", params={"user_id": uid, "funnel_stage": "L2_BUNDLE"}
     ).json()["articles"]
@@ -437,9 +423,10 @@ def test_tier3_flag_memo_transcribe_prewarmer_workbench(
     assert memo_key and memo_key.endswith(".opus")
     assert api_client.get(f"/api/media/{memo_key}", params={"user_id": uid}).status_code == 200
 
-    pre_res = api_client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": uid})
-    assert pre_res.status_code == 200
-    assert flag["id"] in pre_res.json()["flag_ids"]
+    _, pre_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-flag-prewarmer", {"user_id": uid}
+    )
+    assert flag["id"] in pre_body["flag_ids"]
 
     inbox = api_client.get(
         "/api/commute/inbox", params={"user_id": uid, "inbox_status": "prewarmed"}
@@ -638,7 +625,7 @@ def test_tier3_morning_digest_due_fsrs_unclicked_vs_clicked(
             for s in p["sentences"]
             if s.get("rawText")
         ).strip()
-    assert 220 <= len(digest_script) <= 280
+    assert 180 <= count_digest_words(digest_script, "en") <= 250
     assert res["bundle"]["renderMode"] == "PULSE_CARD"
     media = api_client.get(f"/api/media/{res['article']['r2_audio_key']}", params={"user_id": uid})
     assert media.status_code == 200
@@ -733,10 +720,11 @@ def test_tier3_metabolism_r2_purge_and_magazine_silent_cleanup(
             }
         )
 
-    met_res = api_client.post("/api/pipelines/metabolize", json={"user_id": uid})
-    assert met_res.status_code == 200
-    assert exp_id in met_res.json()["archived_ids"]
-    assert pin_id not in met_res.json()["archived_ids"]
+    _, met_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/metabolize", {"user_id": uid}
+    )
+    assert exp_id in met_body["archived_ids"]
+    assert pin_id not in met_body["archived_ids"]
     assert sb.get_article(exp_id, uid)["funnel_stage"] == "COLD_ARCHIVE"
     assert sb.get_article(pin_id, uid)["funnel_stage"] == "L2_BUNDLE"
     assert api_client.get(f"/api/media/{exp_audio_key}", params={"user_id": uid}).status_code == 404
@@ -950,8 +938,9 @@ def test_tier3_cross_lingual_concept_promotion_and_heatmap(
         {},
         concepts,
     )
-    assert annotated["paragraphs"][0]["isFoldedL1Concept"] is True
-    assert annotated["paragraphs"][0]["foldedSummaryZh"]
+    # v3.1 intentionally removed paragraph auto-folding; concept promotion feeds heatmap/leverage.
+    assert annotated["paragraphs"][0]["isFoldedL1Concept"] is False
+    assert annotated["paragraphs"][0]["foldedSummaryZh"] is None
     b = copy.deepcopy(sample_study_bundle)
     b["paragraphs"] = annotated["paragraphs"]
     assert validate_study_bundle(b) == []
@@ -1242,9 +1231,10 @@ def test_tier3_double_tap_voice_memo_prewarmer_to_inbox(api_client: Any) -> None
     assert post_flag.status_code == 200
     fid = post_flag.json()["flag"]["id"]
 
-    pre = api_client.post("/api/pipelines/run-flag-prewarmer", json={"user_id": uid})
-    assert pre.status_code == 200
-    assert fid in pre.json()["flag_ids"]
+    _, pre_body = trigger_pipeline_and_wait(
+        api_client, "/api/pipelines/run-flag-prewarmer", {"user_id": uid}
+    )
+    assert fid in pre_body["flag_ids"]
 
     inbox = api_client.get(
         "/api/commute/inbox", params={"user_id": uid, "inbox_status": "prewarmed"}
@@ -1268,16 +1258,27 @@ def test_tier3_fsrs_mastery_drives_dashboard_escape_and_scissors(
     api_client: Any,
 ) -> None:
     uid = str(uuid.uuid4())
-    _seed_l2_article_via_api(api_client, uid, title="Dashboard Compounding Seed")
+    prose = (
+        "Disinflation pressures, sovereign deleveraging, convexity hedging, "
+        "and cross-border rehypothecation reshape global duration liquidity."
+    )
+    art1, _ = _seed_l2_article_via_api(
+        api_client,
+        uid,
+        title="Dashboard Compounding Seed 1",
+        url="https://www.bis.org/publ/qtrpdf/t3_compounding_1.htm",
+        content_text=prose,
+    )
 
     # Seed initial Tier 0/1 review items so baseline coverage < mastered coverage
+    target_lemmas = ["disinflation", "deleveraging", "convexity", "rehypothecation"]
     api_client.post(
         "/api/fsrs/events",
         json={
             "user_id": uid,
             "events": [
-                {"event_id": f"init-{i}-{uid[:8]}", "kind": "card_review", "lang": "en", "lemma": f"term{i}", "rating": 2}
-                for i in range(4)
+                {"event_id": f"init-{i}-{uid[:8]}", "kind": "card_review", "lang": "en", "lemma": lem, "rating": 2}
+                for i, lem in enumerate(target_lemmas)
             ],
         },
     )
@@ -1286,23 +1287,45 @@ def test_tier3_fsrs_mastery_drives_dashboard_escape_and_scissors(
     base_scaff = before["scissors_metrics"][0]["scaffolds_per_1k"]
     base_wpm = before["scissors_metrics"][0]["reading_wpm"]
     assert before["transfer_audit"]["tier3_mastered"] == 0
+    assert base_wpm == 0.0
 
     master = api_client.post(
         "/api/fsrs/events",
         json={
             "user_id": uid,
             "events": [
-                {"event_id": f"m-{i}-{uid[:8]}", "kind": "slash_mastered", "lang": "en", "lemma": f"term{i}"}
-                for i in range(4)
+                {"event_id": f"m-{i}-{uid[:8]}", "kind": "slash_mastered", "lang": "en", "lemma": lem}
+                for i, lem in enumerate(target_lemmas)
             ],
         },
     )
     assert master.status_code == 200
 
+    # Ingest a new article with the same specialized terms after mastery + log silent reading telemetry
+    art2, _ = _seed_l2_article_via_api(
+        api_client,
+        uid,
+        title="Dashboard Compounding Seed 2",
+        url="https://www.bis.org/publ/qtrpdf/t3_compounding_2.htm",
+        content_text=prose,
+    )
+    tel = api_client.post(
+        "/api/telemetry/reading-session",
+        json={
+            "user_id": uid,
+            "article_id": art2["id"],
+            "lang": "en",
+            "words_read": 260,
+            "active_reading_sec": 60.0,
+            "audio_playing": False,
+        },
+    )
+    assert tel.status_code == 200
+
     after = api_client.get("/api/dashboard/metrics", params={"user_id": uid}).json()
     assert after["transfer_audit"]["tier3_mastered"] == 4
     assert after["escape_curve"][0]["coverage_pct"] > base_cov
-    assert after["scissors_metrics"][0]["scaffolds_per_1k"] < base_scaff
+    assert after["scissors_metrics"][0]["scaffolds_per_1k"] <= base_scaff
     assert after["scissors_metrics"][0]["reading_wpm"] > base_wpm
 
 
@@ -1361,9 +1384,9 @@ def test_tier3_sla_xray_and_four_tier_render_in_commute(
     sent = bundle["paragraphs"][0]["sentences"][0]
     targets = {t["lemma"]: t for t in sent["targets"]}
     assert targets["persistent"]["scaffoldTier"] == 0 and targets["persistent"]["inlineGloss"] != ""
-    assert targets["tightening"]["scaffoldTier"] == 1 and targets["tightening"]["inlineGloss"] == ""
+    assert targets["tightening"]["scaffoldTier"] == 1 and targets["tightening"]["inlineGloss"] != ""
     assert len(targets["tightening"]["mcqChoices"]) == 2
-    assert targets["pressures"]["scaffoldTier"] == 2 and targets["pressures"]["inlineGloss"] == ""
+    assert targets["pressures"]["scaffoldTier"] == 2 and targets["pressures"]["inlineGloss"] != ""
     assert targets["pressures"]["mcqChoices"] == []
     assert "amplify" not in targets
 

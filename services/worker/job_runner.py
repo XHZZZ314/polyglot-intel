@@ -8,7 +8,7 @@ import time
 from typing import Any, Awaitable, Callable
 import uuid
 
-from config import WorkerSettings
+from config import UserCognitiveProfile, WorkerSettings
 from db.supabase_client import DatabaseStore
 from schemas import JobAcceptedResponse, WorkerJobRunRow
 
@@ -94,6 +94,8 @@ class JobRunner:
         initial_checkpoint: dict[str, Any] | None = None,
     ) -> JobAcceptedResponse:
         """Acquire distributed lease and schedule background execution immediately."""
+        if hasattr(self._db, "ensure_default_profile"):
+            self._db.ensure_default_profile(UserCognitiveProfile(user_id=user_id))
         acquired, job_row = self._db.acquire_job_lease(
             user_id=user_id,
             job_key=job_key,
