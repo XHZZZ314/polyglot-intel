@@ -1,6 +1,9 @@
 import type { CommuteFlagRow } from "@polyglot-intel/contracts";
 import * as api from "@/lib/api";
-import { isWorkerReachableConfigured } from "@/lib/appSettings";
+import {
+  isWorkerReachableConfigured,
+  probeBestWorkerNode,
+} from "@/lib/appSettings";
 import { loadPersistedLocalState } from "@/lib/localPersistence";
 import {
   flushOutbox as flushOutboxLib,
@@ -12,10 +15,14 @@ import {
   type FlushOutboxSender,
 } from "@/lib/offlineMagazine";
 import {
+  downloadActiveBundleFromSupabaseSync,
+  downloadActiveMediaFromSupabaseSync,
+  fetchActiveMagazineFromSupabase,
   fetchCommuteFlagsFromSupabase,
   fetchDossiersFromSupabase,
   fetchLexicalLedgerFromSupabase,
   fetchUserKanaPhonicsFromSupabase,
+  fetchWorkerNodesFromSupabase,
   isSupabaseConfigured,
   USER_ID,
 } from "@/lib/supabase";
@@ -159,23 +166,65 @@ export function createSyncSlice(
       const canFetchRemoteMedia =
         !state.isOfflineSimulated &&
         (isWorkerReachableConfigured() ||
+          isSupabaseConfigured() ||
           Boolean(import.meta.env.VITE_R2_PUBLIC_OR_SIGNED_ENDPOINT?.trim()));
 
       const result = await syncMagazine(articlesForSync, {
         bundlesById: state.bundlesById,
-        fetchBundle:
-          !state.isOfflineSimulated && isWorkerReachableConfigured()
-            ? (art) =>
-                isBuiltInSeedArticleId(art.id)
-                  ? Promise.resolve(state.bundlesById[art.id] ?? null)
-                  : api.fetchArticleBundle(art.id, USER_ID)
-            : undefined,
+        fetchBundle: !state.isOfflineSimulated
+          ? async (art) => {
+              if (isBuiltInSeedArticleId(art.id)) {
+                return state.bundlesById[art.id] ?? null;
+              }
+              if (isWorkerReachableConfigured()) {
+                try {
+                  return await api.fetchArticleBundle(art.id, USER_ID);
+                } catch {
+                  // Fall through to polyglot-sync active cache if Worker is temporarily asleep
+                }
+              }
+              if (isSupabaseConfigured()) {
+                return downloadActiveBundleFromSupabaseSync(art.id, USER_ID);
+              }
+              return null;
+            }
+          : undefined,
         fetchAssetBytes: canFetchRemoteMedia
           ? async (r2Key) => {
               if (isBuiltInSeedAssetKey(r2Key)) {
                 return null;
               }
-              return api.fetchMediaBytes(r2Key);
+              if (
+                isWorkerReachableConfigured() ||
+                Boolean(import.meta.env.VITE_R2_PUBLIC_OR_SIGNED_ENDPOINT?.trim())
+              ) {
+                try {
+                  return await api.fetchMediaBytes(r2Key);
+                } catch {
+                  // Fall through to polyglot-sync active mirror
+                }
+              }
+              if (isSupabaseConfigured()) {
+                const matchedArt = articlesForSync.find(
+                  (a) =>
+                    a.r2_audio_key === r2Key ||
+                    r2Key.includes(`/${a.id}.opus`) ||
+                    r2Key.includes(`/${a.id}_primer.opus`)
+                );
+                if (matchedArt) {
+                  const file = r2Key.endsWith("_primer.opus")
+                    ? "primer.opus"
+                    : r2Key.endsWith(".opus")
+                    ? "narration.opus"
+                    : `assets/${r2Key.split("/").pop() ?? ""}`;
+                  return downloadActiveMediaFromSupabaseSync(
+                    matchedArt.id,
+                    file,
+                    USER_ID
+                  );
+                }
+              }
+              return null;
             }
           : undefined,
         userId: USER_ID,
@@ -295,6 +344,16 @@ export function createSyncSlice(
       });
 
       if (!get().isOfflineSimulated) {
+        // M4: Silently probe online worker_nodes sorted by priority (Mac mini -> Windows laptop -> cloud)
+        if (!isWorkerReachableConfigured() && isSupabaseConfigured()) {
+          const nodes = await fetchWorkerNodesFromSupabase(USER_ID).catch(
+            () => []
+          );
+          if (nodes.length > 0) {
+            await probeBestWorkerNode(nodes, 2000).catch(() => null);
+          }
+        }
+
         if (isWorkerReachableConfigured()) {
           await flushPendingStatusPatches(
             {
@@ -310,12 +369,14 @@ export function createSyncSlice(
           );
         }
 
-        const [sbLedger, sbFlags, sbDossiers, sbKana] = await Promise.all([
-          fetchLexicalLedgerFromSupabase(USER_ID),
-          fetchCommuteFlagsFromSupabase(USER_ID),
-          fetchDossiersFromSupabase(USER_ID),
-          fetchUserKanaPhonicsFromSupabase(USER_ID),
-        ]);
+        const [sbArticles, sbLedger, sbFlags, sbDossiers, sbKana] =
+          await Promise.all([
+            fetchActiveMagazineFromSupabase(USER_ID),
+            fetchLexicalLedgerFromSupabase(USER_ID),
+            fetchCommuteFlagsFromSupabase(USER_ID),
+            fetchDossiersFromSupabase(USER_ID),
+            fetchUserKanaPhonicsFromSupabase(USER_ID),
+          ]);
         const remainingPatches = await listPendingStatusPatches(
           undefined,
           USER_ID
@@ -334,8 +395,12 @@ export function createSyncSlice(
             baseFlags,
             remainingPatches
           );
+          const mergedArticles =
+            sbArticles && sbArticles.length > 0
+              ? mergeArticlesPreservingLocal(sbArticles, prev.articles)
+              : prev.articles;
           const nextArticles = applyPendingArticlePatches(
-            prev.articles,
+            mergedArticles,
             remainingPatches
           );
           const nextDossiers = sbDossiers?.dossiers.length

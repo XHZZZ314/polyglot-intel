@@ -36,6 +36,7 @@ from providers.storage_r2 import (
     build_bundle_json_key,
     build_bundle_primer_audio_key,
 )
+from providers.storage_sync import StorageSyncMirror
 from providers.transcribe_provider import TranscribeProvider
 from providers.tts_provider import (
     TTSProvider,
@@ -726,6 +727,7 @@ async def promote_item_to_l2(
     podcast_audio_url: str | None = None,
     audio_fetcher: AudioFetcher | None = None,
     http_client: httpx.AsyncClient | None = None,
+    sync_mirror: StorageSyncMirror | None = None,
     now: datetime | None = None,
 ) -> ArticleBundleResponse:
     """Compile an article into a full StudyBundle v1.0 + .opus audio, upload to R2, and save L2_BUNDLE."""
@@ -918,7 +920,38 @@ async def promote_item_to_l2(
             narration_audio_key=audio_key,
             narration_duration_sec=tts_res.duration_sec,
         )
-        r2.put_json(bundle_key, bundle.model_dump(mode="json", by_alias=True))
+        bundle_dump = bundle.model_dump(mode="json", by_alias=True)
+        r2.put_json(bundle_key, bundle_dump)
+
+        # M4 Dual-Storage Sync: R2 first (done above), then mirror 72h active cache to polyglot-sync
+        mirror = sync_mirror or StorageSyncMirror(settings=cfg)
+        try:
+            primer_bytes: bytes | None = None
+            if bundle.preReadingPrimer and bundle.preReadingPrimer.primerAudioKey:
+                try:
+                    primer_bytes = r2.get_bytes(bundle.preReadingPrimer.primerAudioKey)
+                except FileNotFoundError:
+                    primer_bytes = None
+            webp_map: dict[str, bytes] = {}
+            for p in bundle.paragraphs:
+                for asset in p.inlineAssets:
+                    if asset.r2ImageKey:
+                        try:
+                            webp_map[Path(asset.r2ImageKey).name] = r2.get_bytes(asset.r2ImageKey)
+                        except FileNotFoundError:
+                            pass
+            import json as _json_mod
+
+            await mirror.mirror_article_active_cache(
+                user_id=user_id,
+                article_id=article.id,
+                bundle_json_bytes=_json_mod.dumps(bundle_dump, ensure_ascii=False).encode("utf-8"),
+                narration_opus_bytes=tts_res.opus_bytes,
+                primer_opus_bytes=primer_bytes,
+                webp_assets=webp_map,
+            )
+        except Exception as exc:
+            logger.warning("polyglot-sync mirror failed for %s: %s", article.id, exc)
 
     updated_article = db.update_article(
         article.id,

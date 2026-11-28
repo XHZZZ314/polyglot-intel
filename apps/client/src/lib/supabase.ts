@@ -2,13 +2,20 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import {
   DEFAULT_USER_ID,
   type CommuteFlagRow,
+  type DailyStudyPlanRow,
   type DossierRow,
+  type FsrsEventItem,
   type InboxStatus,
   type LexicalLedgerRow,
   type ReadStatus,
   type StudyArticleRow,
+  type StudyBundle,
+  type StudyPlanMode,
   type ThesisCardRow,
+  type WorkerNodeRow,
 } from "@polyglot-intel/contracts";
+
+export const SYNC_STORAGE_BUCKET = "polyglot-sync";
 
 export const USER_ID: string =
   import.meta.env.VITE_USER_ID?.trim() || DEFAULT_USER_ID;
@@ -55,6 +62,7 @@ export async function fetchActiveMagazineFromSupabase(
       .from("study_articles")
       .select("*")
       .eq("user_id", userId)
+      .is("deleted_at", null)
       .in("funnel_stage", ["MORNING_DIGEST", "L1_PULSE", "L2_BUNDLE"])
       .order("published_at", { ascending: false });
     if (error) return null;
@@ -111,11 +119,13 @@ export async function fetchDossiersFromSupabase(
         .from("dossiers")
         .select("*")
         .eq("user_id", userId)
+        .is("deleted_at", null)
         .order("updated_at", { ascending: false }),
       client
         .from("thesis_cards")
         .select("*")
         .eq("user_id", userId)
+        .is("deleted_at", null)
         .order("created_at", { ascending: false }),
     ]);
     if (dossiersRes.error || cardsRes.error) return null;
@@ -356,23 +366,197 @@ export async function updateArticleStatusInSupabase(
     read_status?: ReadStatus;
     is_pinned?: boolean;
     expires_at?: string | null;
+    deleted_at?: string | null;
   },
   userId = USER_ID
 ): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;
   try {
+    // Prefer M1/M4 field-level RPC `patch_article_user_fields` so stale client copies NEVER overwrite funnel_stage / r2 keys!
+    if (typeof client.rpc === "function") {
+      const { error: rpcError } = await client.rpc("patch_article_user_fields", {
+        p_user_id: userId,
+        p_article_id: articleId,
+        p_read_status: patch.read_status ?? null,
+        p_is_pinned: patch.is_pinned ?? null,
+        p_deleted_at: patch.deleted_at ?? null,
+        p_user_edited_at: new Date().toISOString(),
+      });
+      if (!rpcError) return true;
+    }
+
     const updateBody: Record<string, unknown> = {};
     if (patch.read_status !== undefined) updateBody.read_status = patch.read_status;
     if (patch.is_pinned !== undefined) updateBody.is_pinned = patch.is_pinned;
     if (patch.expires_at !== undefined) updateBody.expires_at = patch.expires_at;
+    if (patch.deleted_at !== undefined) updateBody.deleted_at = patch.deleted_at;
     if (Object.keys(updateBody).length === 0) return true;
+    updateBody.user_edited_at = new Date().toISOString();
 
     const { error } = await client
       .from("study_articles")
       .update(updateBody)
       .eq("id", articleId)
       .eq("user_id", userId);
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function enqueueFsrsEventsToSupabaseInbox(
+  events: FsrsEventItem[],
+  userId = USER_ID
+): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client || events.length === 0) return false;
+  try {
+    const rows = events.map((evt) => ({
+      user_id: userId,
+      event_id: evt.event_id,
+      payload_json: evt,
+    }));
+    const { error } = await client
+      .from("fsrs_event_inbox")
+      .upsert(rows, { onConflict: "user_id,event_id", ignoreDuplicates: true });
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchWorkerNodesFromSupabase(
+  userId = USER_ID
+): Promise<WorkerNodeRow[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+  try {
+    const { data, error } = await client
+      .from("worker_nodes")
+      .select("*")
+      .eq("user_id", userId)
+      .order("priority", { ascending: true });
+    if (error || !data) return [];
+    return data as WorkerNodeRow[];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchDailyStudyPlanFromSupabase(
+  planDate: string,
+  mode: StudyPlanMode = "FOCUS_20M",
+  userId = USER_ID
+): Promise<DailyStudyPlanRow | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const { data, error } = await client
+      .from("daily_study_plans")
+      .select("*")
+      .eq("user_id", userId)
+      .eq("plan_date", planDate)
+      .eq("mode", mode)
+      .maybeSingle();
+    if (error || !data) return null;
+    return data as DailyStudyPlanRow;
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadActiveBundleFromSupabaseSync(
+  articleId: string,
+  userId = USER_ID
+): Promise<StudyBundle | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const path = `users/${userId}/active/${articleId}/bundle.json`;
+    const { data, error } = await client.storage
+      .from(SYNC_STORAGE_BUCKET)
+      .download(path);
+    if (error || !data) return null;
+    const text = await data.text();
+    const parsed = JSON.parse(text) as StudyBundle;
+    const ver = (parsed as { bundleVersion?: string })?.bundleVersion;
+    if (ver !== "1.0" && ver !== "1.1") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadActiveMediaFromSupabaseSync(
+  articleId: string,
+  filename: string,
+  userId = USER_ID
+): Promise<Uint8Array | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const cleanName = filename.replace(/^\/+/, "");
+    const path = `users/${userId}/active/${articleId}/${cleanName}`;
+    const { data, error } = await client.storage
+      .from(SYNC_STORAGE_BUCKET)
+      .download(path);
+    if (error || !data) return null;
+    const buf = await data.arrayBuffer();
+    return new Uint8Array(buf);
+  } catch {
+    return null;
+  }
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export async function uploadMobileMemoToSupabaseSync(
+  flagId: string,
+  base64Audio: string,
+  userId = USER_ID
+): Promise<string | null> {
+  const client = getSupabaseClient();
+  if (!client || !base64Audio) return null;
+  try {
+    const objectPath = `users/${userId}/mobile_uploads/memos/${flagId}.opus`;
+    const bytes = decodeBase64ToBytes(base64Audio);
+    const { error } = await client.storage
+      .from(SYNC_STORAGE_BUCKET)
+      .upload(objectPath, bytes, {
+        contentType: "audio/ogg",
+        upsert: true,
+      });
+    if (error) return null;
+    return `sync://${objectPath}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function uploadMobileBundleToSupabaseSync(
+  articleId: string,
+  bundle: StudyBundle,
+  userId = USER_ID
+): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  try {
+    const objectPath = `users/${userId}/mobile_uploads/bundles/${articleId}.json`;
+    const bytes = new TextEncoder().encode(JSON.stringify(bundle));
+    const { error } = await client.storage
+      .from(SYNC_STORAGE_BUCKET)
+      .upload(objectPath, bytes, {
+        contentType: "application/json",
+        upsert: true,
+      });
     return !error;
   } catch {
     return false;

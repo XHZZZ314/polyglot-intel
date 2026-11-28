@@ -18,6 +18,7 @@ from providers.storage_r2 import (
     build_bundle_json_key,
     build_morning_radio_key,
 )
+from providers.storage_sync import StorageSyncMirror
 from providers.tts_provider import TTSProvider, TTSSegmentInput
 from schemas import (
     ArticleBundleResponse,
@@ -630,7 +631,20 @@ async def run_morning_digest(
     )
 
     r2.put_bytes(radio_key, tts_res.opus_bytes, content_type="audio/ogg")
-    r2.put_json(bundle_key, validated_bundle.model_dump(mode="json", by_alias=True))
+    bundle_dict = validated_bundle.model_dump(mode="json", by_alias=True)
+    r2.put_json(bundle_key, bundle_dict)
+    try:
+        import json as _json_mod
+
+        mirror = StorageSyncMirror(settings=cfg)
+        await mirror.mirror_article_active_cache(
+            user_id=user_id,
+            article_id=article_id,
+            bundle_json_bytes=_json_mod.dumps(bundle_dict, ensure_ascii=False).encode("utf-8"),
+            narration_opus_bytes=tts_res.opus_bytes,
+        )
+    except Exception:
+        pass
 
     article_row = db.upsert_article(
         StudyArticleRow(

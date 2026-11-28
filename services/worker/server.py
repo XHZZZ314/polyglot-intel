@@ -67,6 +67,7 @@ from providers.storage_r2 import (
     create_r2_store,
     validate_r2_key,
 )
+from providers.storage_sync import StorageSyncMirror
 from providers.transcribe_provider import TranscribeProvider
 from providers.tts_provider import TTSProvider
 from scheduler import WorkerScheduler
@@ -342,6 +343,7 @@ def create_app(
         backend="offline" if cfg.is_offline_mode else "auto",
     )
     transcribe_provider = transcribe or TranscribeProvider(settings=cfg)
+    sync_mirror = StorageSyncMirror(settings=cfg)
     model_router = ModelRouter(
         settings=cfg,
         tts_provider=tts_provider,
@@ -403,6 +405,11 @@ def create_app(
                     purged_keys = _get_r2().delete_objects(audio_keys)
                 except Exception:
                     purged_keys = []
+            for archived_id, _ in expired:
+                try:
+                    await sync_mirror.purge_article_active_cache(uid, archived_id)
+                except Exception:
+                    pass
             ctx.update_checkpoint(stage="podcast_feed")
             podcast_url: str | None = None
             try:
@@ -440,6 +447,12 @@ def create_app(
         return _run_daily
 
     async def _periodic_prewarm(uid: str, _owner_run_id: str) -> int:
+        try:
+            await sync_mirror.consume_mobile_uploaded_bundles(
+                _get_db(), _get_r2(), user_id=uid
+            )
+        except Exception:
+            pass
         res = await run_flag_prewarmer(
             _get_db(),
             _get_r2(),
@@ -447,6 +460,7 @@ def create_app(
             llm=llm_provider,
             transcribe=transcribe_provider,
             settings=cfg,
+            sync_mirror=sync_mirror,
         )
         return res.processed_count
 
@@ -844,7 +858,7 @@ def create_app(
             req.user_id if req else None, default=cfg.user_id, label="user_id"
         )
 
-        def _do_metabolize() -> MetabolizeResponse:
+        async def _do_metabolize() -> MetabolizeResponse:
             expired = _get_db().metabolize_expired_articles(uid)
             archived_ids = [item[0] for item in expired]
             audio_keys = [item[1] for item in expired if item[1]]
@@ -854,18 +868,23 @@ def create_app(
                     purged_keys = _get_r2().delete_objects(audio_keys)
                 except Exception:
                     purged_keys = []
+            for archived_id, _ in expired:
+                try:
+                    await sync_mirror.purge_article_active_cache(uid, archived_id)
+                except Exception:
+                    pass
             return MetabolizeResponse(
                 archived_ids=archived_ids, purged_audio_keys=purged_keys
             )
 
         if sync:
             return JSONResponse(
-                status_code=200, content=_do_metabolize().model_dump(mode="json")
+                status_code=200, content=(await _do_metabolize()).model_dump(mode="json")
             )
 
         async def _exec(ctx: JobContext) -> dict[str, Any]:
             ctx.update_checkpoint(stage="metabolize")
-            res = _do_metabolize()
+            res = await _do_metabolize()
             ctx.update_checkpoint(stage="done", archived=len(res.archived_ids))
             return res.model_dump(mode="json")
 
@@ -1376,6 +1395,13 @@ def create_app(
 
         markdown = _build_dossier_markdown(dossier, cards, articles_by_id, exported_at)
         target_path.write_text(markdown, encoding="utf-8")
+        try:
+            import asyncio
+
+            loop = asyncio.get_running_loop()
+            loop.create_task(sync_mirror.mirror_vault_markdown(uid, safe_slug, markdown))
+        except RuntimeError:
+            pass
 
         for card in cards:
             _get_db().update_thesis_card(

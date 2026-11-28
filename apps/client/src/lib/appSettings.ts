@@ -7,6 +7,7 @@ export type AiProviderKind = "none" | "gemini" | "openai";
 
 export interface AppSettings {
   workerUrl: string;
+  workerBearerToken?: string;
   aiProvider: AiProviderKind;
   aiBaseUrl: string;
   aiApiKey: string;
@@ -15,11 +16,22 @@ export interface AppSettings {
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   workerUrl: "",
+  workerBearerToken: "",
   aiProvider: "none",
   aiBaseUrl: "",
   aiApiKey: "",
   aiModel: "",
 };
+
+let discoveredWorkerNodeUrl = "";
+
+export function setDiscoveredWorkerUrl(url: string): void {
+  discoveredWorkerNodeUrl = normalizeUrlString(url);
+}
+
+export function getDiscoveredWorkerUrl(): string {
+  return discoveredWorkerNodeUrl;
+}
 
 export interface WorkerConnectionTestResult {
   ok: boolean;
@@ -105,6 +117,10 @@ export function loadAppSettings(): AppSettings {
         : "none";
     return {
       workerUrl: normalizeUrlString(parsed.workerUrl),
+      workerBearerToken:
+        typeof parsed.workerBearerToken === "string"
+          ? parsed.workerBearerToken.trim()
+          : "",
       aiProvider,
       aiBaseUrl: normalizeUrlString(parsed.aiBaseUrl),
       aiApiKey: typeof parsed.aiApiKey === "string" ? parsed.aiApiKey.trim() : "",
@@ -128,6 +144,10 @@ export function saveAppSettings(patch: Partial<AppSettings>): AppSettings {
       patch.workerUrl !== undefined
         ? normalizeUrlString(patch.workerUrl)
         : current.workerUrl,
+    workerBearerToken:
+      patch.workerBearerToken !== undefined
+        ? patch.workerBearerToken.trim()
+        : current.workerBearerToken ?? "",
     aiProvider: nextProvider,
     aiBaseUrl:
       patch.aiBaseUrl !== undefined
@@ -174,6 +194,9 @@ export function getEffectiveWorkerUrl(settings?: AppSettings): string {
   if (resolved.workerUrl) {
     return resolved.workerUrl;
   }
+  if (discoveredWorkerNodeUrl) {
+    return discoveredWorkerNodeUrl;
+  }
   const envUrl = getEnvWorkerUrl();
   if (envUrl && !isLoopbackUrl(envUrl)) {
     return envUrl;
@@ -185,6 +208,72 @@ export function getEffectiveWorkerUrl(settings?: AppSettings): string {
     return envUrl || DEFAULT_LOCAL_WORKER;
   }
   return "";
+}
+
+export function getWorkerBearerToken(settings?: AppSettings): string {
+  const resolved = settings ?? loadAppSettings();
+  return (
+    resolved.workerBearerToken?.trim() ||
+    import.meta.env.VITE_WORKER_BEARER_TOKEN?.trim() ||
+    ""
+  );
+}
+
+export async function probeBestWorkerNode(
+  nodes: Array<{
+    node_id: string;
+    tailscale_url?: string | null;
+    priority: number;
+    status?: string;
+    last_heartbeat_at?: string;
+  }>,
+  timeoutMs = 2000
+): Promise<{ nodeId: string; url: string; latencyMs: number } | null> {
+  const nowMs = Date.now();
+  const candidates = [...nodes]
+    .filter((n) => {
+      if (!n.tailscale_url) return false;
+      if (n.status === "offline") return false;
+      if (n.last_heartbeat_at) {
+        const hb = Date.parse(n.last_heartbeat_at);
+        if (Number.isFinite(hb) && nowMs - hb > 10 * 60 * 1000) return false;
+      }
+      const norm = normalizeUrlString(n.tailscale_url);
+      if (Capacitor.isNativePlatform() && !norm.startsWith("https://")) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => a.priority - b.priority);
+
+  for (const node of candidates) {
+    const url = normalizeUrlString(node.tailscale_url);
+    const started = Date.now();
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(`${url}/health`, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          setDiscoveredWorkerUrl(url);
+          return {
+            nodeId: node.node_id,
+            url,
+            latencyMs: Date.now() - started,
+          };
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // Silently try next priority node or fall back to cloud standalone mode
+    }
+  }
+  return null;
 }
 
 export function isWorkerReachableConfigured(settings?: AppSettings): boolean {

@@ -55,8 +55,10 @@ import {
   computeDynamicDashboardMetrics,
 } from "@/lib/seedData";
 import {
+  enqueueFsrsEventsToSupabaseInbox,
   updateArticleStatusInSupabase,
   updateCommuteFlagStatusInSupabase,
+  uploadMobileMemoToSupabaseSync,
   upsertCommuteFlagToSupabase,
   upsertLexicalRowToSupabase,
   upsertThesisCardToSupabase,
@@ -905,6 +907,19 @@ export function createSliceContext(
   const buildSupabaseOutboxSender = (): FlushOutboxSender => ({
     ...buildSupabaseStatusPatchSender(),
     postFsrsEvents: async (events, userId = USER_ID) => {
+      // M4: Prefer append-only fsrs_event_inbox so Python FSRS6Engine stays the sole writer of FSRS state
+      const enqueuedInbox = await enqueueFsrsEventsToSupabaseInbox(
+        events,
+        userId
+      );
+      if (enqueuedInbox) {
+        return {
+          applied: events.length,
+          skipped_duplicates: 0,
+          updated_items: [],
+        };
+      }
+      // Fallback for legacy/mocked Supabase clients without fsrs_event_inbox
       const state = get();
       let applied = 0;
       for (const evt of events) {
@@ -952,24 +967,37 @@ export function createSliceContext(
         ? deterministicFlagId(uid, req.event_id)
         : makeUuid();
       const existing = get().commuteFlags.find((f) => f.id === fid);
-      const flag: CommuteFlagRow = existing ?? {
-        id: fid,
-        user_id: uid,
-        article_id: req.article_id,
-        paragraph_id: req.paragraph_id,
-        sentence_id: req.sentence_id ?? null,
-        selected_text: req.selected_text ?? null,
-        audio_sec: req.audio_sec ?? null,
-        track_hint: req.track_hint ?? "both",
-        voice_memo_r2_key: null,
-        voice_memo_transcript: req.voice_memo_base64
-          ? "[语音备忘待转写]"
-          : null,
-        prewarmed_blue_card: null,
-        prewarmed_gold_card: null,
-        inbox_status: "pending",
-        created_at: new Date().toISOString(),
-      };
+      let stagedMemoRef: string | null = existing?.voice_memo_r2_key ?? null;
+      if (req.voice_memo_base64 && !stagedMemoRef) {
+        stagedMemoRef = await uploadMobileMemoToSupabaseSync(
+          fid,
+          req.voice_memo_base64,
+          uid
+        );
+      }
+      const flag: CommuteFlagRow = existing
+        ? {
+            ...existing,
+            voice_memo_r2_key: stagedMemoRef ?? existing.voice_memo_r2_key,
+          }
+        : {
+            id: fid,
+            user_id: uid,
+            article_id: req.article_id,
+            paragraph_id: req.paragraph_id,
+            sentence_id: req.sentence_id ?? null,
+            selected_text: req.selected_text ?? null,
+            audio_sec: req.audio_sec ?? null,
+            track_hint: req.track_hint ?? "both",
+            voice_memo_r2_key: stagedMemoRef,
+            voice_memo_transcript: req.voice_memo_base64
+              ? "[语音备忘待转写]"
+              : null,
+            prewarmed_blue_card: null,
+            prewarmed_gold_card: null,
+            inbox_status: "pending",
+            created_at: new Date().toISOString(),
+          };
       const ok = await upsertCommuteFlagToSupabase(flag, uid);
       if (!ok) {
         throw new api.ApiError("Supabase commute flag sync failed", 503, true);
